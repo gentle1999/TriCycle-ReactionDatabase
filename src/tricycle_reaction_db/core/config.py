@@ -58,6 +58,7 @@ class RuntimeSettings(_TricycleSettingsBase):
     debug: bool = False
     api_host: str = "0.0.0.0"
     api_port: int = Field(default=8000, ge=1, le=65535)
+    frame_index_directory: Path | None = None
     geometry_match_input_batch_size: int = Field(default=128, ge=1, le=100_000)
     analytics_histogram_bin_count: int = Field(default=12, ge=1, le=1_000)
     analytics_max_scatter_points: int = Field(default=1_000, ge=1, le=1_000_000)

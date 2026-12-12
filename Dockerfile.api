@@ -67,6 +67,7 @@ WORKDIR /app
 COPY --from=builder --chown=tricycle:tricycle /app/.venv /app/.venv
 COPY --chown=tricycle:tricycle alembic.ini ./alembic.ini
 COPY --chown=tricycle:tricycle migrations ./migrations
+RUN install -d -m 0700 -o tricycle -g tricycle /var/cache/tricycle/frame-index
 
 WORKDIR /tmp
 

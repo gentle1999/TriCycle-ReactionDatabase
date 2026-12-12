@@ -18,7 +18,7 @@ x-api-service: &api-service
   env_file:
     - path: .env
       required: false
-  environment:
+  environment: &api-environment
     TRICYCLE_API_HOST: 0.0.0.0
     TRICYCLE_API_PORT: 8000
     TRICYCLE_DATABASE_URL: ${TRICYCLE_COMPOSE_DATABASE_URL:-postgresql+psycopg://example_user:example-local-password@postgres:5432/example_reaction_db}
@@ -155,6 +155,11 @@ services:
 
   api:
     <<: *api-service
+    environment:
+      <<: *api-environment
+      TRICYCLE_FRAME_INDEX_DIRECTORY: /var/cache/tricycle/frame-index
+    volumes:
+      - frame-index:/var/cache/tricycle/frame-index
     restart: unless-stopped
     depends_on:
       bootstrap:
@@ -303,6 +308,7 @@ services:
     stop_grace_period: 30s
 
 volumes:
+  frame-index:
   keycloak-data:
   caddy-config:
   caddy-data:

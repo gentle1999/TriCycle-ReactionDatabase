@@ -91,7 +91,7 @@ def test_application_settings_domains_load_independently() -> None:
         StorageClientSettings,
     )
     field_sets = [set(domain.model_fields) for domain in domains]
-    assert sum(map(len, field_sets)) == len(set.union(*field_sets)) == 151
+    assert sum(map(len, field_sets)) == len(set.union(*field_sets)) == 152
     application = load_application_settings(_env_file=None)
     assert isinstance(application, ApplicationSettings)
     assert not hasattr(application, "database_url")
