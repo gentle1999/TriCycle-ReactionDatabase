@@ -24,7 +24,7 @@ from tricycle_reaction_db.application.services._persistence import (
 )
 from tricycle_reaction_db.application.services.geometry_energy import (
     GeometryEnergyComposite,
-    geometry_energy_composites,
+    geometry_profile_composites,
 )
 from tricycle_reaction_db.application.services.mapped_reaction_runtime import (
     load_mapped_reaction_runtimes,
@@ -109,7 +109,7 @@ class _MappedReactionThermodynamicsInput:
     binding_rows: tuple[tuple[MappedReactionNode, MappedReactionNodeGeometry, Geometry], ...]
     endpoint_geometries_by_participant: dict[UUID, tuple[Geometry, ...]]
     transition_state_node_ids: frozenset[UUID]
-    composites: dict[UUID, GeometryEnergyComposite]
+    composites: dict[UUID, list[GeometryEnergyComposite]]
     running_times: dict[str, float | None]
     eligible_source_frame_ids: frozenset[UUID]
 
@@ -405,7 +405,7 @@ def _load_mapped_reaction_thermodynamics_input(
         binding_rows=tuple(binding_rows),
         endpoint_geometries_by_participant=endpoint_geometries_by_participant,
         transition_state_node_ids=transition_state_node_ids,
-        composites=geometry_energy_composites(
+        composites=geometry_profile_composites(
             geometry_ids,
             calculation_rows,
             source_frame_ids_by_geometry=source_frame_ids_by_geometry,
@@ -425,7 +425,7 @@ def _build_mapped_reaction_thermodynamics(
     binding_rows: Sequence[tuple[MappedReactionNode, MappedReactionNodeGeometry, Geometry]],
     endpoint_geometries_by_participant: Mapping[UUID, Sequence[Geometry]] | None = None,
     transition_state_node_ids: frozenset[UUID],
-    composites: dict[UUID, GeometryEnergyComposite],
+    composites: dict[UUID, list[GeometryEnergyComposite]],
 ) -> MappedReactionThermodynamics:
     """Build one reaction's profiles from already-loaded source rows."""
 
@@ -463,12 +463,13 @@ def _build_mapped_reaction_thermodynamics(
             and (binding_participant_id, geometry_id) not in seen_endpoints
         ):
             seen_endpoints.add((binding_participant_id, geometry_id))
-            candidates_by_component.setdefault(binding_participant_id, []).append(
+            candidates_by_component.setdefault(binding_participant_id, []).extend(
                 GeometryThermodynamicCandidate(
                     geometry_id=geometry_id,
                     topology_id=geometry.topology_id,
-                    composite=composites[geometry_id],
+                    composite=composite,
                 )
+                for composite in composites[geometry_id]
             )
         node_id = _require_id(node, label="MappedReactionNode")
         if (
@@ -477,12 +478,13 @@ def _build_mapped_reaction_thermodynamics(
             and geometry_id not in seen_transition_states
         ):
             seen_transition_states.add(geometry_id)
-            transition_state_candidates.append(
+            transition_state_candidates.extend(
                 GeometryThermodynamicCandidate(
                     geometry_id=geometry_id,
                     topology_id=geometry.topology_id,
-                    composite=composites[geometry_id],
+                    composite=composite,
                 )
+                for composite in composites[geometry_id]
             )
 
     for participant_id, endpoint_geometries in (endpoint_geometries_by_participant or {}).items():
@@ -491,12 +493,13 @@ def _build_mapped_reaction_thermodynamics(
             if (participant_id, geometry_id) in seen_endpoints:
                 continue
             seen_endpoints.add((participant_id, geometry_id))
-            candidates_by_component.setdefault(participant_id, []).append(
+            candidates_by_component.setdefault(participant_id, []).extend(
                 GeometryThermodynamicCandidate(
                     geometry_id=geometry_id,
                     topology_id=geometry.topology_id,
-                    composite=composites[geometry_id],
+                    composite=composite,
                 )
+                for composite in composites[geometry_id]
             )
 
     return build_mapped_reaction_thermodynamics(
@@ -1127,7 +1130,7 @@ def refresh_mapped_reactions_thermodynamics(
             runtimes_by_geometry,
             eligible_source_frame_ids,
         ) = _index_calculation_source_rows(source_rows)
-    composites = geometry_energy_composites(
+    composites = geometry_profile_composites(
         geometry_ids,
         calculation_rows,
         thermodynamic_only_geometry_ids=transition_state_geometry_ids,

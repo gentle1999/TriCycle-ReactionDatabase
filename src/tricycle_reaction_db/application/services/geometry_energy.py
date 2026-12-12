@@ -583,6 +583,7 @@ def geometry_energy_composite(
 def _thermodynamic_only_composite(
     geometry_id: UUID,
     candidates: Sequence[GeometryEnergyCandidate],
+    composite: GeometryEnergyComposite,
 ) -> GeometryEnergyComposite:
     """Select one complete source frame for TS thermochemistry.
 
@@ -605,7 +606,7 @@ def _thermodynamic_only_composite(
         and candidate.thermochemistry.pressure_atm is not None
     ]
     if not complete_candidates:
-        return geometry_energy_composite(geometry_id, candidates)
+        return composite
     thermal_contexts = {
         (
             item.thermochemistry.temperature_kelvin,
@@ -670,6 +671,44 @@ def _thermodynamic_only_composite(
     )
 
 
+def _select_geometry_composite(
+    geometry_id: UUID,
+    candidates: Sequence[GeometryEnergyCandidate],
+    *,
+    transition_state: bool,
+    electronic_id: UUID | None = None,
+    thermal_id: UUID | None = None,
+) -> GeometryEnergyComposite:
+    composite = geometry_energy_composite(
+        geometry_id,
+        candidates,
+        electronic_source_frame_id=electronic_id,
+        thermochemistry_source_frame_id=thermal_id,
+    )
+    view = composite.view
+    # Use the same cross-frame selection and corrections as the endpoints.
+    # For a TS without a complete composite, retain the observed frequency
+    # totals under their own protocol. Explicit source bindings take precedence.
+    has_cross_frame_thermochemistry = (
+        view.electronic_energy_source_frame_id is not None
+        and view.thermochemistry_source_frame_id is not None
+        and view.electronic_energy_source_frame_id != view.thermochemistry_source_frame_id
+        and view.enthalpy_hartree is not None
+        and view.gibbs_free_energy_hartree is not None
+        and view.entropy_cal_mol_k is not None
+        and view.temperature_kelvin is not None
+        and view.pressure_atm is not None
+    )
+    if (
+        transition_state
+        and electronic_id is None
+        and thermal_id is None
+        and not has_cross_frame_thermochemistry
+    ):
+        composite = _thermodynamic_only_composite(geometry_id, candidates, composite)
+    return composite
+
+
 def geometry_energy_composites(
     geometry_ids: Iterable[UUID],
     rows: Iterable[
@@ -685,28 +724,67 @@ def geometry_energy_composites(
             GeometryEnergyCandidate(frame, protocol, thermochemistry)
         )
     thermodynamic_only_ids = set(thermodynamic_only_geometry_ids)
-    return {
-        geometry_id: geometry_energy_composite(
-            geometry_id,
-            candidates_by_geometry.get(geometry_id, []),
-            electronic_source_frame_id=(
-                source_frame_ids_by_geometry.get(geometry_id, (None, None))[0]
-                if source_frame_ids_by_geometry is not None
-                else None
-            ),
-            thermochemistry_source_frame_id=(
-                source_frame_ids_by_geometry.get(geometry_id, (None, None))[1]
-                if source_frame_ids_by_geometry is not None
-                else None
-            ),
+    composites = {}
+    for geometry_id in geometry_ids:
+        candidates = candidates_by_geometry.get(geometry_id, [])
+        electronic_id, thermal_id = (source_frame_ids_by_geometry or {}).get(
+            geometry_id, (None, None)
         )
-        if geometry_id not in thermodynamic_only_ids
-        else _thermodynamic_only_composite(
+        composites[geometry_id] = _select_geometry_composite(
             geometry_id,
-            candidates_by_geometry.get(geometry_id, []),
+            candidates,
+            transition_state=geometry_id in thermodynamic_only_ids,
+            electronic_id=electronic_id,
+            thermal_id=thermal_id,
         )
-        for geometry_id in geometry_ids
-    }
+    return composites
+
+
+def geometry_profile_composites(
+    geometry_ids: Iterable[UUID],
+    rows: Sequence[
+        tuple[CalculationFrame, CalculationProtocol | None, ThermochemistryResult | None]
+    ],
+    *,
+    source_frame_ids_by_geometry: Mapping[UUID, tuple[UUID | None, UUID | None]] | None = None,
+    thermodynamic_only_geometry_ids: Iterable[UUID] = (),
+) -> dict[UUID, list[GeometryEnergyComposite]]:
+    """Offer native thermal levels alongside the preferred composite for reaction profiles."""
+    ts_ids = set(thermodynamic_only_geometry_ids)
+    bindings = source_frame_ids_by_geometry or {}
+    preferred = geometry_energy_composites(
+        geometry_ids,
+        rows,
+        source_frame_ids_by_geometry=bindings,
+        thermodynamic_only_geometry_ids=ts_ids,
+    )
+    profiles = {gid: [composite] for gid, composite in preferred.items()}
+    native_groups: dict[tuple[UUID, tuple[object, ...]], list[GeometryEnergyCandidate]] = (
+        defaultdict(list)
+    )
+    for frame, protocol, thermal in rows:
+        gid = frame.geometry_id
+        level = _protocol_identity(protocol)
+        if gid not in preferred or level is None or any(bindings.get(gid, ())):
+            continue
+        primary = preferred[gid]
+        if (
+            primary.electronic_level == level
+            and (primary.thermochemistry_level or ())[: len(level)] == level
+        ):
+            continue
+        native_groups[gid, level].append(GeometryEnergyCandidate(frame, protocol, thermal))
+
+    for (gid, _level), candidates in native_groups.items():
+        if any(candidate.thermochemistry is not None for candidate in candidates):
+            profiles[gid].append(
+                _select_geometry_composite(
+                    gid,
+                    candidates,
+                    transition_state=gid in ts_ids,
+                )
+            )
+    return profiles
 
 
 __all__ = [
@@ -715,6 +793,7 @@ __all__ = [
     "GeometryEnergyComposite",
     "geometry_energy_composite",
     "geometry_energy_composites",
+    "geometry_profile_composites",
     "protocol_level_view",
     "protocol_dominates",
     "protocol_level",

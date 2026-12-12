@@ -6,6 +6,7 @@ from tricycle_reaction_db.application.services.geometry_energy import (
     GeometryEnergyCandidate,
     geometry_energy_composite,
     geometry_energy_composites,
+    geometry_profile_composites,
     protocol_level_view,
 )
 from tricycle_reaction_db.application.services.queries import (
@@ -109,6 +110,64 @@ def test_geometry_energy_prefers_higher_level_single_point_and_adds_thermal_corr
     assert aggregate.source_levels_compatible is True
     assert aggregate.electronic_energy_hartree == -200.0
     assert aggregate.gibbs_free_energy_hartree == pytest.approx(-199.9)
+
+
+def test_ts_composes_single_point_with_frequency_corrections() -> None:
+    geometry_id = uuid4()
+    gaussian = _protocol("B3LYP", "def2-SVP", software="gaussian")
+    orca = _protocol("wB97M-V", "def2-TZVPP", software="orca")
+    frequency = _frame(geometry_id, -99.0)
+    single_point = _frame(geometry_id, -100.0)
+    thermal = ThermochemistryResult(
+        temperature_kelvin=298.15,
+        pressure_atm=1.0,
+        enthalpy_hartree=-98.94,
+        gibbs_free_energy_hartree=-98.95,
+        thermal_enthalpy_correction_hartree=0.06,
+        thermal_gibbs_correction_hartree=0.05,
+        entropy_cal_mol_k=12.5,
+    )
+    rows = [(frequency, gaussian, thermal), (single_point, orca, None)]
+    result = geometry_energy_composites(
+        [geometry_id], rows, thermodynamic_only_geometry_ids=[geometry_id]
+    )[geometry_id]
+    assert not result.thermodynamic_only
+    assert result.view.electronic_energy_source_frame_id == single_point.id
+    assert result.view.thermochemistry_source_frame_id == frequency.id
+    assert result.view.enthalpy_hartree == pytest.approx(-99.94)
+    assert result.view.gibbs_free_energy_hartree == pytest.approx(-99.95)
+
+    for ts_ids in ([], [geometry_id]):
+        profiles = geometry_profile_composites(
+            [geometry_id], rows, thermodynamic_only_geometry_ids=ts_ids
+        )[geometry_id]
+        assert [p.view.electronic_energy_source_frame_id for p in profiles] == [
+            single_point.id,
+            frequency.id,
+        ]
+        assert [p.view.thermochemistry_source_frame_id for p in profiles] == [
+            frequency.id,
+            frequency.id,
+        ]
+        assert [p.view.gibbs_free_energy_hartree for p in profiles] == pytest.approx(
+            [-99.95, -98.95]
+        )
+
+    pinned = geometry_profile_composites(
+        [geometry_id],
+        rows,
+        source_frame_ids_by_geometry={geometry_id: (single_point.id, frequency.id)},
+    )[geometry_id]
+    assert len(pinned) == 1
+    assert pinned[0].view.electronic_energy_source_frame_id == single_point.id
+
+    single_point.multiplicity = 3
+    fallback = geometry_energy_composites(
+        [geometry_id], rows, thermodynamic_only_geometry_ids=[geometry_id]
+    )[geometry_id]
+    assert fallback.thermodynamic_only
+    assert fallback.view.electronic_energy_source_frame_id == frequency.id
+    assert fallback.view.gibbs_free_energy_hartree == pytest.approx(-98.95)
 
 
 def test_same_protocol_single_point_and_frequency_frames_are_compatible() -> None:
