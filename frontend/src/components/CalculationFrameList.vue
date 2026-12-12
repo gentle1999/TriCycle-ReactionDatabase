@@ -8,16 +8,21 @@ import { formatDurationSeconds, formatEnergy, labelFor } from "@/format";
 import { withoutAccessState } from "@/routeAccessState";
 import type { CalculationFrameSummary } from "@/types";
 
-defineProps<{
+const props = defineProps<{
   frames: CalculationFrameSummary[];
   loading?: boolean;
   error?: string;
   compact?: boolean;
+  projectId?: string;
 }>();
 
 const emit = defineEmits<{ open: [id: string] }>();
 const route = useRoute();
-const navigationQuery = computed(() => withoutAccessState(route.query));
+const navigationQuery = computed(() => {
+  const query = withoutAccessState(route.query);
+  if (props.projectId) query.project_id = props.projectId;
+  return query;
+});
 </script>
 
 <template>

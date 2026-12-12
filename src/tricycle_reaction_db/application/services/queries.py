@@ -88,12 +88,14 @@ from tricycle_reaction_db.application.services.artifact_content import (
     artifact_preview_available,
 )
 from tricycle_reaction_db.application.services.authorization import ProjectPermission
+from tricycle_reaction_db.application.services.da_reaction_center import da_center_predicate
 from tricycle_reaction_db.application.services.geometry_energy import (
     GeometryEnergyComposite,
     geometry_energy_composites,
     protocol_level_view,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
+    QueryVisibilityScope,
     formula_id_is_visible,
     frame_id_is_visible,
     geometry_id_is_visible,
@@ -135,6 +137,7 @@ from tricycle_reaction_db.db.models import (
     MolecularTopology,
     MolecularTopologyDerivation,
     ParseRevision,
+    ParseRevisionFrameCount,
     ProjectGeometryCatalog,
     ScientificArray,
     ScientificArrayAssignment,
@@ -537,7 +540,7 @@ def _logical_reaction_totals_statement(scope: Any, predicates: Sequence[Any]) ->
         .where(
             col(MappedReaction.logical_reaction_id).in_(select(matched_logical_ids.c.id)),
             (
-                col(MappedReaction.project_id) == scope.requested_project_id
+                scope.owns(col(MappedReaction.project_id))
                 if scope.uses_project_owned_fast_path
                 else mapped_reaction_id_is_visible(scope, col(MappedReaction.id))
             ),
@@ -568,7 +571,7 @@ def _logical_reaction_totals_statement(scope: Any, predicates: Sequence[Any]) ->
         transition_state_count = transition_state_count.join(
             ProjectGeometryCatalog,
             col(ProjectGeometryCatalog.geometry_id) == col(MappedReactionNodeGeometry.geometry_id),
-        ).where(col(ProjectGeometryCatalog.project_id) == scope.requested_project_id)
+        ).where(scope.owns(col(ProjectGeometryCatalog.project_id)))
     else:
         transition_state_count = transition_state_count.where(
             geometry_id_is_visible(scope, col(MappedReactionNodeGeometry.geometry_id))
@@ -1058,6 +1061,7 @@ def _reaction_summary(
 ) -> LogicalReactionSummary:
     return LogicalReactionSummary(
         id=_required_uuid(reaction.id, "LogicalReaction"),
+        project_id=reaction.project_id,
         reaction_key=reaction.reaction_key,
         label=reaction.label,
         reaction_class=_optional_enum_value(reaction.reaction_class),
@@ -1307,6 +1311,145 @@ def _frame_select(*, lightweight: bool = False) -> Any:
     return statement
 
 
+def _visible_revision_counts(scope: QueryVisibilityScope) -> Any:
+    """Count the same source frames as visible_calculation_frame_ingestion_predicate.
+
+    The geometry catalogue counts occurrences regardless of ingestion status.
+    Revision counts keep a partial ingestion's complete subset separately, so
+    changing an ingestion or retiring a file takes effect on the next read.
+    """
+    count = case(
+        (
+            col(ArtifactIngestion.status) == ArtifactIngestionStatus.SUCCEEDED,
+            col(ParseRevisionFrameCount.frame_count),
+        ),
+        else_=col(ParseRevisionFrameCount.complete_frame_count),
+    )
+    return (
+        select(col(ArtifactFile.original_filename), count.label("frame_count"))
+        .select_from(ParseRevisionFrameCount)
+        .join(
+            ParseRevision, col(ParseRevision.id) == col(ParseRevisionFrameCount.parse_revision_id)
+        )
+        .join(ArtifactFile, col(ArtifactFile.id) == col(ParseRevision.artifact_file_id))
+        .join(ArtifactIngestion, col(ArtifactIngestion.artifact_file_id) == col(ArtifactFile.id))
+        .where(
+            scope.derived_artifact_predicate(),
+            col(ParseRevision.status) == ParseStatus.SUCCEEDED,
+            col(ArtifactIngestion.status).in_(
+                (ArtifactIngestionStatus.SUCCEEDED, ArtifactIngestionStatus.PARTIAL)
+            ),
+        )
+    )
+
+
+def visible_frame_count_statement(scope: QueryVisibilityScope) -> Any:
+    counts = _visible_revision_counts(scope).subquery()
+    return select(func.coalesce(func.sum(counts.c.frame_count), 0))
+
+
+# Sorting every visible filename costs more than a short indexed scan.
+_FRAME_SEEK_OFFSET = 10_000
+
+
+def _frame_page_bounds(scope: QueryVisibilityScope, offset: int, limit: int) -> Any:
+    """Locate a page in the filename order without traversing preceding frames."""
+    counts = _visible_revision_counts(scope).subquery()
+    name = counts.c.original_filename
+    # Frames from revisions with the same filename interleave by frame index.
+    # Keep the entire group for the final sort, even across page boundaries.
+    size = func.sum(counts.c.frame_count)
+    stop = func.sum(size).over(order_by=name, rows=(None, 0))
+    groups = (
+        select(name, (stop - size).label("start"), stop.label("stop"))
+        .group_by(name)
+        .having(size > 0)
+        .subquery()
+    )
+    overlaps = (groups.c.stop > offset) & (groups.c.start < offset + limit)
+    return select(
+        func.coalesce(func.max(groups.c.stop), 0),
+        func.min(groups.c.start).filter(overlaps),
+        func.max(groups.c.stop).filter(overlaps),
+        func.min(groups.c.original_filename).filter(overlaps),
+        func.max(groups.c.original_filename).filter(overlaps),
+    )
+
+
+def _frame_candidates(scope: QueryVisibilityScope, predicates: Sequence[Any]) -> Any:
+    """Apply source visibility and all filters to a narrow set of frame IDs."""
+    candidates = (
+        select(col(CalculationFrame.id))
+        .select_from(CalculationFrame)
+        .join(ParseRevision, col(CalculationFrame.parse_revision_id) == col(ParseRevision.id))
+        .join(ArtifactFile, col(ParseRevision.artifact_file_id) == col(ArtifactFile.id))
+        .where(scope.derived_artifact_predicate(), *predicates)
+    )
+    if scope.uses_project_owned_fast_path:
+        # The project isolation triggers require a frame's geometry and
+        # derivation to belong to its source project. Visibility still depends
+        # on the individual frame when an ingestion only partially succeeded.
+        candidates = candidates.join(
+            ArtifactIngestion, col(ArtifactIngestion.artifact_file_id) == col(ArtifactFile.id)
+        ).where(
+            col(ParseRevision.status) == ParseStatus.SUCCEEDED,
+            visible_calculation_frame_ingestion_predicate(),
+            col(CalculationFrame.geometry_id).is_not(None),
+        )
+    else:
+        candidates = candidates.where(frame_id_is_visible(scope, col(CalculationFrame.id)))
+
+    return candidates
+
+
+def _frame_page_statement(
+    scope: QueryVisibilityScope,
+    candidates: Any,
+    *,
+    single_file: bool,
+    total: int,
+    limit: int,
+    offset: int,
+) -> Any:
+    """Select a page of frame IDs before joining molecular and protocol data."""
+    # Identical filenames in different files/revisions must not shuffle rows
+    # between pages. (parse_revision_id, file_frame_index) is unique.
+    order: tuple[Any, ...]
+    if single_file:
+        order = (col(ParseRevision.revision_number), col(CalculationFrame.file_frame_index))
+    else:
+        order = (
+            col(ArtifactFile.original_filename),
+            col(CalculationFrame.file_frame_index),
+            col(CalculationFrame.parse_revision_id),
+        )
+    # For deep pages skip from the nearer end. Restore ascending order on
+    # the small outer result, including a possibly short final page.
+    size = min(limit, total - offset)
+    from_end = total - offset - size
+    if from_end < offset:
+        keys = candidates.order_by(*(column.desc() for column in order)).offset(from_end)
+    else:
+        keys = candidates.order_by(*order).offset(offset)
+    page = keys.limit(size).subquery("frame_page")
+    statement = _frame_select(lightweight=True).join(page, page.c.id == col(CalculationFrame.id))
+    if scope.uses_project_owned_fast_path:
+        # Check both owners on the selected rows. Looking up each derivation by
+        # PK avoids a project-wide derivation scan when its statistics are stale.
+        derivation_owner = (
+            select(col(MolecularTopologyDerivation.project_id))
+            .where(
+                col(MolecularTopologyDerivation.id) == col(CalculationFrame.topology_derivation_id)
+            )
+            .scalar_subquery()
+        )
+        statement = statement.where(
+            col(Geometry.project_id) == scope.requested_project_id,
+            derivation_owner == scope.requested_project_id,
+        )
+    return statement.order_by(*order)
+
+
 def _artifact_summary(
     artifact: ArtifactFile,
     *,
@@ -1395,6 +1538,37 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
         """List artifact catalogue entries without exposing RustFS credentials."""
 
         scope = await query_visibility_scope(ProjectPermission.ARTIFACT_READ, project_id=project_id)
+        return await ArtifactQueryService.list_for_scope(
+            scope,
+            artifact_id=artifact_id,
+            artifact_kind=artifact_kind,
+            content_sha256=content_sha256,
+            storage_status=storage_status,
+            ingestion_status=ingestion_status,
+            original_filename_contains=original_filename_contains,
+            limit=limit,
+            offset=offset,
+            cursor=cursor,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+        )
+
+    @staticmethod
+    async def list_for_scope(
+        scope: QueryVisibilityScope,
+        *,
+        artifact_id: UUID | None = None,
+        artifact_kind: ArtifactKind | None = None,
+        content_sha256: str | None = None,
+        storage_status: StorageStatus | None = None,
+        ingestion_status: ArtifactIngestionStatus | None = None,
+        original_filename_contains: str | None = None,
+        limit: PageLimit = 50,
+        offset: PageOffset = 0,
+        cursor: str | None = None,
+        sort_by: str = "created_at",
+        sort_direction: str = "desc",
+    ) -> ArtifactPage:
         include_derived_metadata = scope.unrestricted or scope.requested_project_permitted
         latest_running_time = (
             (
@@ -1422,7 +1596,7 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
             "storage_status": col(ArtifactFile.storage_status),
             "running_time_seconds": latest_running_time,
         }
-        sort_expression = artifact_sort_fields.get(sort_by)
+        sort_expression: Any = artifact_sort_fields.get(sort_by)
         if sort_expression is None:
             raise ValueError(
                 "sort_by must be created_at, original_filename, size_bytes, artifact_kind, "
@@ -1431,7 +1605,12 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
         if cursor is not None and (sort_by != "created_at" or sort_direction != "desc"):
             raise ValueError("cursor pagination only supports created_at descending order")
 
-        count_statement = sqlmodel_select(func.count()).select_from(ArtifactFile)
+        count_expression = (
+            func.count(func.distinct(col(ArtifactFile.content_sha256)))
+            if scope.workspace
+            else func.count()
+        )
+        count_statement = sqlmodel_select(count_expression).select_from(ArtifactFile)
         statement = sqlmodel_select(ArtifactFile, latest_running_time)
         if sort_by == "latest_parse_at" and include_derived_metadata:
             statement = statement.outerjoin(
@@ -1452,7 +1631,7 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
             statement = statement.where(criterion)
         for exact_field, exact_value in (
             (ArtifactFile.id, artifact_id),
-            (ArtifactFile.project_id, project_id),
+            (ArtifactFile.project_id, scope.requested_project_id),
             (ArtifactFile.content_sha256, content_sha256),
             (ArtifactFile.storage_status, storage_status),
         ):
@@ -1482,6 +1661,28 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
             criterion = col(ArtifactFile.original_filename).ilike(f"%{original_filename_contains}%")
             count_statement = count_statement.where(criterion)
             statement = statement.where(criterion)
+        if scope.workspace:
+            # Choose the first matching source under the selected order, then
+            # paginate unique files. Load metadata only for this page.
+            digest = col(ArtifactFile.content_sha256)
+            first_sources = (
+                statement.with_only_columns(
+                    col(ArtifactFile.id), digest, sort_expression.label("rank")
+                )
+                .distinct(digest)
+                .order_by(
+                    digest,
+                    _ordered_sort_expression(sort_expression, sort_direction),
+                    col(ArtifactFile.id),
+                )
+                .subquery()
+            )
+            statement = (
+                sqlmodel_select(ArtifactFile, latest_running_time)
+                .join(first_sources, first_sources.c.id == col(ArtifactFile.id))
+                .options(joinedload(cast(Any, ArtifactFile.ingestion)))
+            )
+            sort_expression = first_sources.c.rank
         # Presence of the cursor parameter selects keyset mode.  An empty value
         # represents its first page and therefore avoids an exact COUNT query.
         cursor_mode = cursor is not None
@@ -2170,6 +2371,79 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         never used as the source of a reaction structure match.
         """
 
+        scope = await query_visibility_scope(project_id=project_id)
+        return await LogicalReactionQueryService.list_for_scope(
+            scope,
+            topology_id=topology_id,
+            reaction_key=reaction_key,
+            label=label,
+            reaction_hash=reaction_hash,
+            reaction_class=reaction_class,
+            reaction_smarts=reaction_smarts,
+            similarity_reaction_smiles=similarity_reaction_smiles,
+            similarity_metric=similarity_metric,
+            reactant_mol_block=reactant_mol_block,
+            product_mol_block=product_mol_block,
+            minimum_activation_gibbs_free_energy_kcal_mol=minimum_activation_gibbs_free_energy_kcal_mol,
+            maximum_activation_gibbs_free_energy_kcal_mol=maximum_activation_gibbs_free_energy_kcal_mol,
+            minimum_reaction_gibbs_free_energy_kcal_mol=minimum_reaction_gibbs_free_energy_kcal_mol,
+            maximum_reaction_gibbs_free_energy_kcal_mol=maximum_reaction_gibbs_free_energy_kcal_mol,
+            minimum_mapped_reaction_count=minimum_mapped_reaction_count,
+            maximum_mapped_reaction_count=maximum_mapped_reaction_count,
+            has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
+            has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,
+            reactant_product_changed=reactant_product_changed,
+            has_compatibility_endpoints=has_compatibility_endpoints,
+            has_single_endpoint_fallback=has_single_endpoint_fallback,
+            has_dual_endpoint_fallback=has_dual_endpoint_fallback,
+            created_after=created_after,
+            created_before=created_before,
+            limit=limit,
+            offset=offset,
+            filter_expression=filter_expression,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            include_totals=include_totals,
+            totals_only=totals_only,
+        )
+
+    @staticmethod
+    async def list_for_scope(
+        scope: QueryVisibilityScope,
+        *,
+        topology_id: UUID | None = None,
+        reaction_key: str | None = None,
+        label: str | None = None,
+        reaction_hash: str | None = None,
+        reaction_class: ReactionClass | None = None,
+        reaction_smarts: str | None = None,
+        similarity_reaction_smiles: str | None = None,
+        similarity_metric: SimilarityMetric = SimilarityMetric.tanimoto,
+        reactant_mol_block: str | None = None,
+        product_mol_block: str | None = None,
+        minimum_activation_gibbs_free_energy_kcal_mol: float | None = None,
+        maximum_activation_gibbs_free_energy_kcal_mol: float | None = None,
+        minimum_reaction_gibbs_free_energy_kcal_mol: float | None = None,
+        maximum_reaction_gibbs_free_energy_kcal_mol: float | None = None,
+        minimum_mapped_reaction_count: int | None = None,
+        maximum_mapped_reaction_count: int | None = None,
+        has_activation_gibbs_free_energy: bool | None = None,
+        has_reaction_gibbs_free_energy: bool | None = None,
+        reactant_product_changed: bool | None = None,
+        has_compatibility_endpoints: bool | None = None,
+        has_single_endpoint_fallback: bool | None = None,
+        has_dual_endpoint_fallback: bool | None = None,
+        created_after: datetime | None = None,
+        created_before: datetime | None = None,
+        limit: PageLimit = 50,
+        offset: PageOffset = 0,
+        filter_expression: str | None = None,
+        sort_by: str = "default",
+        sort_direction: str = "asc",
+        include_totals: bool = True,
+        totals_only: bool = False,
+        da_reaction_center: bool = False,
+    ) -> LogicalReactionPage:
         if sort_direction not in {"asc", "desc"}:
             raise ValueError("sort_direction must be asc or desc")
         reaction_sort_fields = {
@@ -2237,7 +2511,6 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
             reactant_mol_block,
             product_mol_block,
         )
-        scope = await query_visibility_scope(project_id=project_id)
         predicates: list[Any] = [logical_reaction_id_is_visible(scope, col(LogicalReaction.id))]
         for field, value in (
             ("has_compatibility_endpoints", has_compatibility_endpoints),
@@ -2247,9 +2520,22 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
             if value is not None:
                 predicates.append(fallback_predicate(field) == value)
         if topology_id is not None:
+            # A topology has exactly one owner. Resolve it once instead of
+            # expanding the participant/endpoint union for every project.
+            topology_owner: Any = scope.requested_project_id
+            if scope.workspace:
+                topology_owner = (
+                    select(col(MolecularTopology.project_id))
+                    .where(
+                        col(MolecularTopology.id) == topology_id,
+                        scope.owns(col(MolecularTopology.project_id)),
+                    )
+                    .correlate(None)
+                    .scalar_subquery()
+                )
             predicates.append(
                 col(LogicalReaction.id).in_(
-                    _logical_reaction_ids_for_topology(topology_id, project_id=project_id)
+                    _logical_reaction_ids_for_topology(topology_id, project_id=topology_owner)
                 )
             )
         if reaction_key is not None:
@@ -2431,6 +2717,15 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         if created_before is not None:
             predicates.append(col(LogicalReaction.created_at) <= created_before)
         async with session_factory() as session:
+            if da_reaction_center:
+                center = await da_center_predicate(
+                    session, mapped_reaction_id_is_visible(scope, col(MappedReaction.id))
+                )
+                predicates.append(
+                    col(LogicalReaction.id).in_(
+                        select(col(MappedReaction.logical_reaction_id)).where(center)
+                    )
+                )
             for reaction_structure_predicate in reaction_structure_predicates:
                 await _enforce_candidate_limit(
                     sqlmodel_select(col(MappedReaction.id))
@@ -2943,6 +3238,7 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
         has_compatibility_endpoints: bool | None = None,
         has_single_endpoint_fallback: bool | None = None,
         has_dual_endpoint_fallback: bool | None = None,
+        da_reaction_center: bool = False,
     ) -> MappedReactionPage:
         """List mapped paths, including topology and geometry reverse lookups."""
 
@@ -3225,6 +3521,11 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
             .limit(limit)
         )
         async with session_factory() as session:
+            if da_reaction_center:
+                center = await da_center_predicate(session, predicates[0])
+                statement = statement.where(center)
+                count_statement = count_statement.where(center)
+                candidate_predicates.append(center)
             if similarity_threshold_setting is not None and minimum_similarity is not None:
                 await session.exec(
                     sqlmodel_select(
@@ -3818,25 +4119,7 @@ class CalculationQueryService(UseCaseService):  # type: ignore[misc]
     ) -> CalculationFramePage:
         """List frame summaries with composable identity and calculation filters."""
 
-        # The list response never needs source payloads or the RDKit molecule
-        # stored on MolecularTopology.  Keep this query column-limited.
-        statement = _frame_select(lightweight=True)
         scope = await query_visibility_scope(project_id=project_id)
-        visibility_criterion = scope.derived_artifact_predicate()
-        frame_visibility_criterion = frame_id_is_visible(scope, col(CalculationFrame.id))
-        count_statement = (
-            select(func.count())
-            .select_from(CalculationFrame)
-            .join(
-                ParseRevision,
-                col(CalculationFrame.parse_revision_id) == col(ParseRevision.id),
-            )
-            .join(
-                ArtifactFile,
-                col(ParseRevision.artifact_file_id) == col(ArtifactFile.id),
-            )
-            .where(visibility_criterion)
-        )
         predicates: list[Any] = []
         if artifact_file_id is not None:
             # The query already joins ParseRevision and ArtifactFile.  Keep
@@ -3932,79 +4215,40 @@ class CalculationQueryService(UseCaseService):  # type: ignore[misc]
             predicates.append(
                 frequency_column.is_not(None) if has_frequencies else frequency_column.is_(None)
             )
-        # The statement joins ArtifactFile directly, so its visibility
-        # predicate both enforces authorization and gives PostgreSQL a
-        # selective artifact/revision/frame join order.  The revision-level
-        # visibility expression is equivalent here and would introduce a
-        # broad semi-join over all visible frames.
-        if scope.uses_project_owned_fast_path:
-            # The outer statement already has the artifact, revision, and
-            # geometry rows needed for the project-owned visibility contract.
-            # Joining the source tables directly avoids evaluating a
-            # correlated ``EXISTS`` over the complete frame table for every
-            # count/list row.  That correlated form becomes especially bad
-            # when an artifact filter is present: PostgreSQL may scan every
-            # frame before applying the selective artifact equality.
-            frame_visibility_criterion = and_(
-                visible_calculation_frame_ingestion_predicate(),
-                col(ParseRevision.status) == ParseStatus.SUCCEEDED,
-                col(Geometry.project_id) == scope.requested_project_id,
-                col(MolecularTopologyDerivation.project_id) == scope.requested_project_id,
-                col(CalculationFrame.geometry_id).is_not(None),
-            )
-            statement = statement.join(
-                ArtifactIngestion,
-                col(ArtifactIngestion.artifact_file_id) == col(ArtifactFile.id),
-            ).join(
-                MolecularTopologyDerivation,
-                col(CalculationFrame.topology_derivation_id) == col(MolecularTopologyDerivation.id),
-            )
-            count_statement = (
-                count_statement.join(
-                    ArtifactIngestion,
-                    col(ArtifactIngestion.artifact_file_id) == col(ArtifactFile.id),
-                )
-                .join(
-                    Geometry,
-                    col(CalculationFrame.geometry_id) == col(Geometry.id),
-                )
-                .join(
-                    MolecularTopologyDerivation,
-                    col(CalculationFrame.topology_derivation_id)
-                    == col(MolecularTopologyDerivation.id),
-                )
-            )
-
-        statement = statement.where(visibility_criterion, frame_visibility_criterion, *predicates)
-        count_statement = count_statement.where(*predicates, frame_visibility_criterion)
-        if artifact_file_id is not None:
-            # A file has one stable filename.  Ordering directly by the
-            # revision/file index avoids sorting the joined topology rows and
-            # keeps pagination deterministic when a file has been reparsed.
-            statement = statement.order_by(
-                col(ParseRevision.revision_number),
-                col(CalculationFrame.file_frame_index),
-            )
-        else:
-            statement = statement.order_by(
-                col(ArtifactFile.original_filename),
-                col(CalculationFrame.file_frame_index),
-            )
-        statement = statement.offset(offset).limit(limit)
+        candidates = _frame_candidates(scope, predicates)
+        use_counts = scope.uses_project_owned_fast_path and not predicates
         async with session_factory() as session:
-            if scope.uses_project_geometry_catalog and not predicates:
-                # The project catalogue already maintains one frame count per
-                # visible Geometry.  Avoid joining every frame to its artifact
-                # merely to populate the catalogue totals panel.
-                total_statement = select(
-                    func.coalesce(func.sum(ProjectGeometryCatalog.frame_count), 0)
-                ).where(
-                    col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
-                )
-                total = int((await session.execute(total_statement)).scalar_one())
+            # Counts, filename ranges and page rows must use the same snapshot
+            # even as other sessions ingest files.
+            await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            start = 0
+            if use_counts and offset >= _FRAME_SEEK_OFFSET:
+                bounds = await session.execute(_frame_page_bounds(scope, offset, limit))
+                count, first, last, low, high = bounds.one()
+                total = stop = int(count)
+                if offset < total:
+                    start, stop = int(first), int(last)
+                    candidates = candidates.where(
+                        col(ArtifactFile.original_filename).between(low, high)
+                    )
             else:
-                total = int((await session.execute(count_statement)).scalar_one())
-            rows = (await session.execute(statement)).all()
+                count_statement = (
+                    visible_frame_count_statement(scope)
+                    if use_counts
+                    else select(func.count()).select_from(candidates.subquery())
+                )
+                total = stop = int((await session.execute(count_statement)).scalar_one())
+            rows: Sequence[Any] = []
+            if offset < total:
+                statement = _frame_page_statement(
+                    scope,
+                    candidates,
+                    single_file=artifact_file_id is not None,
+                    total=stop - start,
+                    limit=limit,
+                    offset=offset - start,
+                )
+                rows = (await session.execute(statement)).all()
         return CalculationFramePage(
             items=[_frame_summary(*row) for row in rows],
             page=PageInfo(total=total, limit=limit, offset=offset),

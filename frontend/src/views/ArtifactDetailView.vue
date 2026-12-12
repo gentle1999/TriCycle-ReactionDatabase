@@ -353,6 +353,7 @@ const frameError = computed(() => frameQuery.error.value instanceof Error ? fram
           <div><dt>计算帧</dt><dd>{{ artifact.source_frame_count ?? "—" }}</dd></div>
           <div><dt>过渡态帧</dt><dd>{{ artifact.transition_state_frame_count ?? "—" }}</dd></div>
           <div><dt>SHA-256</dt><dd><code :title="artifact.content_sha256">{{ shortId(artifact.content_sha256) }}</code></dd></div>
+          <div v-if="latestParseRevision?.shared_result_id"><dt>共享解析结果</dt><dd><code :title="latestParseRevision.shared_result_id">{{ shortId(latestParseRevision.shared_result_id) }}</code></dd></div>
           <div><dt>项目 ID</dt><dd><code>{{ artifact.project_id }}</code></dd></div>
           <div><dt>最新解析时间</dt><dd>{{ artifact.latest_parse_at ? new Date(artifact.latest_parse_at).toLocaleString("zh-CN") : "—" }}</dd></div>
         </dl>

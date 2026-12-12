@@ -42,6 +42,7 @@ export interface MolecularTopologyDetail {
 }
 
 export interface LogicalReactionSummary {
+  project_id?: string | null;
   has_compatibility_endpoints?: boolean;
   has_single_endpoint_fallback?: boolean;
   has_dual_endpoint_fallback?: boolean;
@@ -151,6 +152,7 @@ export interface CalculationFrameSummary {
 }
 
 export interface GeometrySummary {
+  project_id?: string | null;
   id: string;
   topology_id: string;
   canonical_isomeric_smiles: string | null;
@@ -254,6 +256,7 @@ export interface ThermodynamicDistributionCategory {
 }
 
 export interface ThermodynamicScatterPoint {
+  project_id?: string | null;
   mapped_reaction_id: string;
   mapped_reaction_smiles: string;
   activation_gibbs_free_energy_kcal_mol: number;
@@ -491,7 +494,10 @@ export interface ScientificArraySummary {
   metadata_json?: string;
 }
 
+export interface WorkspaceSource { id: string; project_id: string; label: string }
+
 export interface ArtifactSummary {
+  sources?: WorkspaceSource[];
   id: string;
   project_id: string;
   created_by_user_id: string;
@@ -516,6 +522,7 @@ export interface ArtifactSummary {
 }
 
 export interface ParseRevisionSummary {
+  shared_result_id?: string | null;
   id: string;
   artifact_file_id: string;
   revision_number: number;

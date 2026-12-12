@@ -223,6 +223,7 @@ async def test_export_csv_uses_the_same_visible_profile_predicate(
 
     stream = await ReactionThermodynamicAnalyticsService.export_csv(
         requested_project_id,
+        da_reaction_center=True,
         filter_expression='{"field":"reaction_hash","value":"test"}',
         limit=10,
         offset=20,
@@ -233,6 +234,7 @@ async def test_export_csv_uses_the_same_visible_profile_predicate(
         "project_id": requested_project_id,
         "scope": scope,
         "filters": {
+            "da_reaction_center": True,
             "filter_expression": '{"field":"reaction_hash","value":"test"}',
             "has_activation_gibbs_free_energy": None,
             "has_reaction_gibbs_free_energy": None,

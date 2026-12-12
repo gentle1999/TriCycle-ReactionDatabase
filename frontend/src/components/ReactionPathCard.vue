@@ -13,6 +13,7 @@ import ReactionCompatibilityBadge from "./ReactionCompatibilityBadge.vue";
 const props = defineProps<{
   reaction: LogicalReactionSummary;
   projectId: string | null;
+  projectName?: string;
 }>();
 
 const route = useRoute();
@@ -20,7 +21,7 @@ const navigationQuery = computed(() => withoutAccessState(route.query));
 const detailRoute = computed(() => ({
   name: "reaction-detail",
   params: { logicalReactionId: props.reaction.id },
-  query: navigationQuery.value,
+  query: { ...navigationQuery.value, project_id: props.projectId ?? undefined },
 }));
 const cardRoot = ref<HTMLElement | null>(null);
 const isVisible = ref(false);
@@ -51,7 +52,7 @@ onBeforeUnmount(() => observer?.disconnect());
   <article ref="cardRoot" class="reaction-path-card">
     <header class="reaction-card-header">
       <div>
-        <span class="eyebrow">LogicalReaction · {{ reaction.cycloaddition_pattern || labelFor(reaction.reaction_class) }}</span>
+        <span class="eyebrow">LogicalReaction · {{ reaction.cycloaddition_pattern || labelFor(reaction.reaction_class) }}<template v-if="projectName"> · {{ projectName }}</template></span>
         <h3>{{ reaction.label || reaction.reaction_key }}</h3>
       </div>
     </header>

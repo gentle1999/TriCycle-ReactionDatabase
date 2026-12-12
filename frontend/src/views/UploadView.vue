@@ -22,7 +22,6 @@ import { randomUUID } from "@/uuid";
 
 import { ApiError, api } from "@/api";
 import { useProjectContext } from "@/composables/useProjectContext";
-import { useSession } from "@/composables/useSession";
 import { UiButton, UiDrawer, UiIconButton } from "@/components/ui";
 import { formatBytes, shortId } from "@/format";
 import {
@@ -86,7 +85,6 @@ const UPLOAD_PROGRESS_POLL_INTERVAL_MS = 1_500;
 const UPLOAD_PROGRESS_UPDATE_INTERVAL_MS = 100;
 const route = useRoute();
 const router = useRouter();
-const session = useSession();
 const projectContext = useProjectContext();
 const { t } = useI18n();
 const fileInput = ref<HTMLInputElement | null>(null);
@@ -100,6 +98,8 @@ const metadataRows = ref<MetadataRow[]>([{ id: randomUUID(), key: "", value: "" 
 const tasks = ref<QueueTask[]>([]);
 const batch = ref<UploadBatch | null>(null);
 const recentBatches = ref<UploadBatch[]>([]);
+const historyOffset = ref(0);
+const historyTotal = ref(0);
 const remoteItems = ref<QueueTask[]>([]);
 const remoteTotal = ref(0);
 const remoteMode = ref(false);
@@ -127,7 +127,7 @@ onBeforeRouteLeave(() => {
 });
 
 const uploadProjects = computed(() =>
-  (session.user.value?.projects ?? []).filter((project) => project.permissions.includes("artifact:upload")),
+  projectContext.scopedProjects.value.filter((project) => project.permissions.includes("artifact:upload")),
 );
 const settingsLocked = computed(() => batch.value !== null);
 const localFilteredTasks = computed(() => statusFilter.value === "all"
@@ -385,13 +385,16 @@ function sharedMetadata(): Record<string, string> | null {
   return metadata;
 }
 
-async function refreshRecentBatches(): Promise<void> {
-  if (!selectedProjectId.value) return;
+async function refreshRecentBatches(offset = historyOffset.value): Promise<void> {
+  const scope = projectContext.catalogScope.value;
+  if (!scope && !selectedProjectId.value) return;
   try {
-    recentBatches.value = (await api.uploadBatches({
-      projectId: selectedProjectId.value,
-      limit: 8,
-    })).items;
+    const result = scope
+      ? await api.workspaceUploads(scope.scope, offset)
+      : await api.uploadBatches({ projectId: selectedProjectId.value, limit: 8 });
+    recentBatches.value = result.items;
+    historyOffset.value = result.offset;
+    historyTotal.value = result.total;
   } catch {
     recentBatches.value = [];
   }
@@ -481,13 +484,13 @@ async function refreshLocalItems(updatedAfter: string | null = null): Promise<vo
   }
 }
 
-async function openBatch(batchId: string): Promise<void> {
+async function openBatch(batchId: string, owner = selectedProjectId.value): Promise<void> {
   loadingBatch.value = true;
   queueError.value = "";
   queueRunId += 1;
   try {
-    if (!selectedProjectId.value) throw new Error("请选择项目");
-    batch.value = await api.uploadBatch(batchId, selectedProjectId.value);
+    if (!owner) throw new Error("请选择项目");
+    batch.value = await api.uploadBatch(batchId, owner);
     selectedProjectId.value = batch.value.project_id;
     artifactKind.value = batch.value.artifact_kind;
     remoteMode.value = true;
@@ -999,8 +1002,8 @@ onMounted(async () => {
   await refreshRecentBatches();
   const routeBatch = typeof route.query.batch === "string" ? route.query.batch : null;
   const lastBatch = window.localStorage.getItem("tricycle.lastUploadBatch");
-  if (routeBatch) await openBatch(routeBatch);
-  else if (lastBatch && recentBatches.value.some((item) => item.id === lastBatch)) await openBatch(lastBatch);
+  if (routeBatch) await openBatch(routeBatch, recentBatches.value.find(item => item.id === routeBatch)?.project_id);
+  else if (!projectContext.catalogScope.value && lastBatch && recentBatches.value.some((item) => item.id === lastBatch)) await openBatch(lastBatch);
 });
 
 onBeforeUnmount(() => {
@@ -1027,7 +1030,7 @@ onBeforeUnmount(() => {
         <UiButton v-if="batch" variant="secondary" :disabled="queueRunning" @click="newBatch">
           <Plus :size="16" aria-hidden="true" />新建批次
         </UiButton>
-        <RouterLink class="command-button command-button-secondary" :to="{ name: 'artifacts', query: { project_id: selectedProjectId } }">
+        <RouterLink class="command-button command-button-secondary" :to="{ name: 'artifacts', query: { scope: route.query.scope, project_id: projectContext.catalogScope.value ? undefined : selectedProjectId } }">
           <FileStack :size="16" aria-hidden="true" />文件目录
         </RouterLink>
       </div>
@@ -1039,6 +1042,7 @@ onBeforeUnmount(() => {
         <label>
           <span>项目</span>
           <select v-model="selectedProjectId" :disabled="settingsLocked" aria-label="上传项目">
+            <option v-if="projectContext.catalogScope.value" value="" disabled>选择上传目标项目</option>
             <option v-for="project in uploadProjects" :key="project.project_id" :value="project.project_id">
               {{ project.organization_name }} / {{ project.project_name }}
             </option>
@@ -1220,9 +1224,13 @@ onBeforeUnmount(() => {
 
     <section class="upload-history" aria-labelledby="upload-history-title">
       <header><div><span class="eyebrow">Recent batches</span><h2 id="upload-history-title">最近批次</h2></div></header>
+      <nav v-if="projectContext.catalogScope.value && historyTotal > 8" class="pagination-controls" aria-label="上传批次分页">
+        <button class="command-button command-button-muted" :disabled="historyOffset === 0" @click="refreshRecentBatches(historyOffset - 8)">上一页</button>
+        <button class="command-button command-button-muted" :disabled="historyOffset + 8 >= historyTotal" @click="refreshRecentBatches(historyOffset + 8)">下一页</button>
+      </nav>
       <div class="upload-history-list">
-        <button v-for="item in recentBatches" :key="item.id" type="button" :class="{ 'is-active': item.id === batch?.id }" @click="openBatch(item.id)">
-          <span><strong>{{ shortId(item.id) }}</strong><small>{{ new Date(item.created_at).toLocaleString() }}</small></span>
+        <button v-for="item in recentBatches" :key="item.id" type="button" :class="{ 'is-active': item.id === batch?.id }" @click="openBatch(item.id, item.project_id)">
+          <span><strong><template v-if="projectContext.catalogScope.value">{{ projectContext.projectNames.value.get(item.project_id) }} · </template>{{ shortId(item.id) }}</strong><small>{{ new Date(item.created_at).toLocaleString() }}</small></span>
           <span>{{ item.succeeded_count.toLocaleString() }} / {{ item.total_count.toLocaleString() }}</span>
           <span :class="`status-${item.status}`">{{ batchStatusLabel(item.status) }}</span>
         </button>

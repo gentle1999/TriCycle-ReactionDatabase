@@ -70,6 +70,7 @@ from tricycle_reaction_db.application.services.queries import (
     _validate_range,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
+    QueryVisibilityScope,
     calculation_protocol_id_is_visible,
     calculation_segment_id_is_visible,
     derived_artifact_id_is_visible,
@@ -196,6 +197,7 @@ def _geometry_summary(
     )
     return GeometrySummary(
         id=_required_uuid(geometry.id, "Geometry"),
+        project_id=geometry.project_id,
         topology_id=geometry.topology_id,
         canonical_isomeric_smiles=topology.canonical_isomeric_smiles,
         atom_count=topology.atom_count,
@@ -270,7 +272,7 @@ def _transition_state_geometry_ids(scope: Any) -> Any:
         statement = statement.join(
             MappedReaction,
             col(MappedReactionNode.mapped_reaction_id) == col(MappedReaction.id),
-        ).where(col(MappedReaction.project_id) == scope.requested_project_id)
+        ).where(scope.owns(col(MappedReaction.project_id)))
     else:
         statement = statement.where(
             mapped_reaction_id_is_visible(scope, col(MappedReactionNode.mapped_reaction_id))
@@ -291,7 +293,7 @@ def _transition_state_catalog_page(
             col(ProjectGeometryCatalog.has_thermodynamic_property),
         )
         .where(
-            col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
+            scope.owns(col(ProjectGeometryCatalog.project_id)),
             col(ProjectGeometryCatalog.geometry_id) == candidates.c.geometry_id,
             col(ProjectGeometryCatalog.has_thermodynamic_property)
             if thermodynamic_only
@@ -521,6 +523,7 @@ def _ingestion_summary(ingestion: ArtifactIngestion) -> ArtifactIngestionSummary
 
 def _parse_revision_summary(revision: ParseRevision) -> ParseRevisionSummary:
     return ParseRevisionSummary(
+        shared_result_id=revision.shared_result_id,
         id=_required_uuid(revision.id, "ParseRevision"),
         artifact_file_id=revision.artifact_file_id,
         revision_number=revision.revision_number,
@@ -793,6 +796,56 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
         sort_by: str = "default",
         sort_direction: str = "asc",
     ) -> GeometryPage:
+        scope = await query_visibility_scope(project_id=project_id)
+        return await GeometryQueryService.list_for_scope(
+            scope,
+            topology_id=topology_id,
+            geometry_hash=geometry_hash,
+            internal_coordinate_hash=internal_coordinate_hash,
+            canonicalization_version=canonicalization_version,
+            topology_derivation_id=topology_derivation_id,
+            reaction_node_role=reaction_node_role,
+            topology_smiles=topology_smiles,
+            topology_mol_block=topology_mol_block,
+            topology_smarts=topology_smarts,
+            similarity_smiles=similarity_smiles,
+            similarity_metric=similarity_metric,
+            thermodynamic_only=thermodynamic_only,
+            imaginary_frequency_status=imaginary_frequency_status,
+            minimum_atom_count=minimum_atom_count,
+            maximum_atom_count=maximum_atom_count,
+            limit=limit,
+            offset=offset,
+            filter_expression=filter_expression,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+        )
+
+    @staticmethod
+    async def list_for_scope(
+        scope: QueryVisibilityScope,
+        *,
+        topology_id: UUID | None = None,
+        geometry_hash: str | None = None,
+        internal_coordinate_hash: str | None = None,
+        canonicalization_version: str | None = None,
+        topology_derivation_id: UUID | None = None,
+        reaction_node_role: str | None = None,
+        topology_smiles: str | None = None,
+        topology_mol_block: str | None = None,
+        topology_smarts: str | None = None,
+        similarity_smiles: str | None = None,
+        similarity_metric: SimilarityMetric = SimilarityMetric.tanimoto,
+        thermodynamic_only: bool = False,
+        imaginary_frequency_status: str | None = None,
+        minimum_atom_count: int | None = None,
+        maximum_atom_count: int | None = None,
+        limit: QueryLimit = 50,
+        offset: QueryOffset = 0,
+        filter_expression: str | None = None,
+        sort_by: str = "default",
+        sort_direction: str = "asc",
+    ) -> GeometryPage:
         if sort_direction not in {"asc", "desc"}:
             raise ValueError("sort_direction must be asc or desc")
         if sort_by not in {
@@ -850,15 +903,14 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
         ):
             raise ValueError("filter_expression conflicts with flat geometry filters")
 
-        scope = await query_visibility_scope(project_id=project_id)
         if sort_by == "calculation_count" and not scope.uses_project_geometry_catalog:
             raise ValueError("calculation_count sorting requires an authorized project scope")
         visibility_criterion = geometry_id_is_visible(scope, col(Geometry.id))
         uses_catalog_summary = scope.uses_project_geometry_catalog
         listing_visibility_criterion = (
             and_(
-                col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
-                col(Geometry.project_id) == scope.requested_project_id,
+                scope.owns(col(ProjectGeometryCatalog.project_id)),
+                col(Geometry.project_id) == col(ProjectGeometryCatalog.project_id),
             )
             if uses_catalog_summary
             else visibility_criterion
@@ -1042,13 +1094,13 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
             count_statement = (
                 select(func.count())
                 .select_from(ProjectGeometryCatalog)
-                .where(col(ProjectGeometryCatalog.project_id) == scope.requested_project_id)
+                .where(scope.owns(col(ProjectGeometryCatalog.project_id)))
             )
             if requires_geometry_count_join or requires_topology_count_join or topology_predicates:
                 count_statement = count_statement.join(
                     Geometry,
                     col(ProjectGeometryCatalog.geometry_id) == col(Geometry.id),
-                ).where(col(Geometry.project_id) == scope.requested_project_id)
+                ).where(col(Geometry.project_id) == col(ProjectGeometryCatalog.project_id))
             if requires_topology_count_join or topology_predicates:
                 count_statement = count_statement.join(
                     MolecularTopology,
@@ -1110,7 +1162,7 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
             base_statement = base_statement.join(
                 ProjectGeometryCatalog,
                 and_(
-                    col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
+                    scope.owns(col(ProjectGeometryCatalog.project_id)),
                     col(ProjectGeometryCatalog.geometry_id) == col(Geometry.id),
                 ),
             )
@@ -1127,7 +1179,10 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
         fast_catalogue_page = (
             sort_by == "default"
             and not scope.unrestricted
-            and not predicates
+            and (
+                not predicates
+                or (thermodynamic_only and len(predicates) == 1 and uses_catalog_summary)
+            )
             and not topology_predicates
             and similarity_fingerprint is None
         )
@@ -1171,7 +1226,7 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                 thermodynamic_catalog = (
                     select(col(ProjectGeometryCatalog.geometry_id))
                     .where(
-                        col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
+                        scope.owns(col(ProjectGeometryCatalog.project_id)),
                         col(ProjectGeometryCatalog.has_thermodynamic_property),
                     )
                     .order_by(
@@ -1182,7 +1237,7 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                 non_thermodynamic_catalog = (
                     select(col(ProjectGeometryCatalog.geometry_id))
                     .where(
-                        col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
+                        scope.owns(col(ProjectGeometryCatalog.project_id)),
                         ~col(ProjectGeometryCatalog.has_thermodynamic_property),
                     )
                     .order_by(
@@ -1196,8 +1251,7 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                             select(func.count())
                             .select_from(ProjectGeometryCatalog)
                             .where(
-                                col(ProjectGeometryCatalog.project_id)
-                                == scope.requested_project_id,
+                                scope.owns(col(ProjectGeometryCatalog.project_id)),
                                 col(ProjectGeometryCatalog.has_thermodynamic_property),
                             )
                         )
@@ -1210,12 +1264,14 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                     ).order_by(*catalogue_order_by)
                     rows = list((await session.execute(thermodynamic_statement)).all())
                     remaining = limit - len(rows)
-                    if remaining:
+                    if remaining and not thermodynamic_only:
                         page_ids = non_thermodynamic_catalog.limit(remaining)
                         non_thermodynamic_statement = filtered_statement.where(
                             col(Geometry.id).in_(page_ids)
                         ).order_by(*catalogue_order_by)
                         rows.extend((await session.execute(non_thermodynamic_statement)).all())
+                elif thermodynamic_only:
+                    rows = []
                 else:
                     page_ids = non_thermodynamic_catalog.offset(offset - thermodynamic_total).limit(
                         limit
@@ -1314,7 +1370,7 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                 page_ids = (
                     select(col(ProjectGeometryCatalog.geometry_id))
                     .where(
-                        col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
+                        scope.owns(col(ProjectGeometryCatalog.project_id)),
                         *predicates,
                     )
                     .order_by(page_order, page_id_order)

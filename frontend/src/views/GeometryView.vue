@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from "vue";
-import { useQuery } from "@tanstack/vue-query";
+import WorkspaceCatalog from "./WorkspaceCatalog.vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 import { ArrowUpRight, CircleHelp, ListFilter, LoaderCircle, RotateCcw, Search } from "@lucide/vue";
 
+import DatabaseTotals from "@/components/DatabaseTotals.vue";
 import GeometryCatalogCard from "@/components/GeometryCatalogCard.vue";
 import GeometryDetailContent from "@/components/GeometryDetailContent.vue";
 import GeometryAdvancedQueryModal from "@/components/GeometryAdvancedQueryModal.vue";
@@ -56,29 +57,9 @@ let quickValidationController: AbortController | null = null;
 let quickValidationGeneration = 0;
 
 const selectedGeometryId = computed(() => typeof route.query.preview_geometry === "string" ? route.query.preview_geometry : null);
-const queries = useGeometryQueries(currentProjectId, selectedGeometryId, offset, pageSize, geometrySort, topologySmiles, advancedFilters, thermodynamicOnly);
-const databaseTotals = useQuery({
-  queryKey: computed(() => ["catalog", "geometry-totals", { projectId: currentProjectId.value }]),
-  queryFn: async ({ signal }) => {
-    const projectId = currentProjectId.value ?? undefined;
-    const [reactions, mappedReactions, geometries, artifacts, frames] = await Promise.all([
-      api.reactions({ projectId, limit: 1, offset: 0 }, signal),
-      api.mappedReactions({ projectId, limit: 1, offset: 0 }, signal),
-      api.geometries({ projectId, thermodynamicOnly: false, limit: 1, offset: 0 }, signal),
-      api.artifacts({ projectId, limit: 1, offset: 0 }, signal),
-      api.frames({ projectId, limit: 1, offset: 0 }, signal),
-    ]);
-    return {
-      reactions: reactions.page.total,
-      mappedReactions: mappedReactions.page.total,
-      geometries: geometries.page.total,
-      artifacts: artifacts.page.total,
-      frames: frames.page.total,
-    };
-  },
-  enabled: computed(() => currentProjectId.value !== null),
-  staleTime: 30_000,
-});
+const scope = projectContext.catalogScope;
+const showTopologies = computed(() => !!scope.value && route.query.catalog === "topologies");
+const queries = useGeometryQueries(currentProjectId, selectedGeometryId, offset, pageSize, geometrySort, topologySmiles, advancedFilters, thermodynamicOnly, scope, showTopologies);
 const selectedGeometry = computed<GeometryDetail | null>(() => queries.detail.data.value ?? null);
 const geometries = computed(() => queries.list.data.value?.items ?? []);
 const page = computed(() => queries.list.data.value?.page ?? { total: 0, limit: pageSize.value, offset: offset.value });
@@ -94,7 +75,7 @@ const catalogQuerying = computed(() =>
 const detailError = computed(() => queries.detail.error.value instanceof Error ? queries.detail.error.value.message : "");
 const advancedConditionCount = computed(() => advancedFilters.value?.filterExpression?.conditions.length ?? 0);
 
-watch(currentProjectId, () => { offset.value = 0; });
+watch(currentProjectId, () => { if (!scope.value) offset.value = 0; });
 watch(thermodynamicOnly, () => { offset.value = 0; });
 watch(geometrySort, () => { offset.value = 0; }, { deep: true });
 watch(() => route.query.topology, (value) => {
@@ -203,8 +184,18 @@ function clearAdvancedQuery(): void {
   geometrySort.value = { sortBy: "default", sortDirection: "asc" };
   offset.value = 0;
 }
-function openGeometry(id: string): void { void router.replace({ name: "geometries", query: { ...withoutAccessState(route.query), preview_geometry: id } }); }
-function closeGeometry(): void { const query = { ...withoutAccessState(route.query) }; delete query.preview_geometry; void router.replace({ name: "geometries", query }); }
+function openGeometry(id: string): void {
+  const query = withoutAccessState(route.query);
+  const owner = geometries.value.find(item => item.id === id)?.project_id;
+  if (scope.value && owner) query.project_id = owner;
+  void router.replace({ name: "geometries", query: { ...query, preview_geometry: id } });
+}
+function closeGeometry(): void {
+  const query = withoutAccessState(route.query);
+  delete query.preview_geometry;
+  if (scope.value) delete query.project_id;
+  void router.replace({ name: "geometries", query });
+}
 function nextPage(): void { if (page.value.offset + page.value.limit < page.value.total) offset.value += page.value.limit; }
 function previousPage(): void { if (page.value.offset > 0) offset.value = Math.max(0, offset.value - page.value.limit); }
 function jumpPage(nextOffset: number): void { offset.value = nextOffset; }
@@ -237,15 +228,10 @@ onBeforeUnmount(() => {
 
 <template>
   <main class="workspace-main" aria-labelledby="geometry-view-title">
-    <section class="metrics-band" aria-label="当前项目数据库概览">
-      <div><span>逻辑反应总数</span><strong>{{ databaseTotals.data.value?.reactions ?? "—" }}</strong></div>
-      <div><span>映射方案总数</span><strong>{{ databaseTotals.data.value?.mappedReactions ?? "—" }}</strong></div>
-      <div><span>几何构象总数</span><strong>{{ databaseTotals.data.value?.geometries ?? "—" }}</strong></div>
-      <div><span>原始文件总数</span><strong>{{ databaseTotals.data.value?.artifacts ?? "—" }}</strong></div>
-      <div><span>计算帧总数</span><strong>{{ databaseTotals.data.value?.frames ?? "—" }}</strong></div>
-    </section>
+    <DatabaseTotals :project-id="currentProjectId" :scope="scope" />
 
-    <section class="geometry-browser">
+    <WorkspaceCatalog v-if="showTopologies" resource="topologies" />
+    <section v-else class="geometry-browser">
     <aside class="geometry-filter-sidebar">
       <header class="panel-heading"><span class="eyebrow">Geometry</span><h1 id="geometry-view-title">几何构象</h1><p>输入 SMILES 快速查询，复杂条件使用高级查询。</p></header>
       <form class="geometry-filter-form" @submit.prevent="submitSearch">
@@ -261,6 +247,7 @@ onBeforeUnmount(() => {
         <button class="icon-button" type="button" title="清除高级查询" aria-label="清除高级查询" @click="clearAdvancedQuery"><X :size="14" aria-hidden="true" /></button>
       </div>
       <div class="filter-result-count"><strong>{{ page.total }}</strong><span>个匹配构象</span></div>
+      <RouterLink v-if="scope" class="command-button command-button-muted" :to="{ name: 'geometries', query: { scope: scope.scope, catalog: 'topologies' } }">分子拓扑</RouterLink>
     </aside>
 
     <section class="geometry-results" :aria-busy="catalogQuerying">
@@ -281,7 +268,7 @@ onBeforeUnmount(() => {
       <div v-if="catalogLoading" class="geometry-card-grid"><div v-for="i in 6" :key="i" class="geometry-card geometry-card-skeleton"><div></div><span></span><span></span></div></div>
       <div v-else-if="!geometries.length" class="workspace-empty"><strong>没有匹配的 Geometry</strong><p>请调整 SMILES，或使用高级查询组合其他条件。</p></div>
       <div v-else class="geometry-card-grid">
-        <GeometryCatalogCard v-for="geometry in geometries" :key="geometry.id" :geometry="geometry" :project-id="currentProjectId" :active="geometry.id === selectedGeometryId" @open="openGeometry" />
+        <GeometryCatalogCard v-for="geometry in geometries" :key="geometry.id" :geometry="geometry" :project-id="geometry.project_id ?? currentProjectId" :project-name="scope && geometry.project_id ? projectContext.projectNames.value.get(geometry.project_id) : undefined" :active="geometry.id === selectedGeometryId" @open="openGeometry" />
       </div>
       <PaginationControls :page="page" :page-size="pageSize" :max-page-size="CATALOG_PAGE_SIZE_MAX" label="几何构象分页（底部）" @previous="previousPage" @next="nextPage" @jump="jumpPage" @page-size-change="updatePageSize" />
       <p class="table-summary">显示 {{ geometries.length }} / {{ page.total }} 个构象</p>

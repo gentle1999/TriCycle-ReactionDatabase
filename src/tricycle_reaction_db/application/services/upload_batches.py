@@ -998,12 +998,16 @@ class UploadBatchService:
     async def list_batches(
         *,
         user_id: UUID,
-        project_id: UUID,
+        project_id: UUID | frozenset[UUID],
         limit: int = 25,
         offset: int = 0,
     ) -> UploadBatchPage:
         criteria = [col(UploadBatch.created_by_user_id) == user_id]
-        criteria.append(col(UploadBatch.project_id) == project_id)
+        criteria.append(
+            col(UploadBatch.project_id).in_(project_id)
+            if isinstance(project_id, frozenset)
+            else col(UploadBatch.project_id) == project_id
+        )
         count_statement = select(func.count()).select_from(UploadBatch).where(*criteria)
         statement = (
             select(UploadBatch)

@@ -7,6 +7,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { ApiError, api } from "@/api";
 import type { OrganizationAccessView, ProjectView } from "@/types";
 
+import { useProjectContext } from "@/composables/useProjectContext";
+
+const {organizationId} = useProjectContext();
 const queryClient = useQueryClient();
 const route = useRoute();
 const includeArchived = ref(false);
@@ -28,8 +31,8 @@ const organizationQuery = useQuery({
   queryFn: ({ signal }) => api.organizations(signal),
   staleTime: 30_000,
 });
-const projects = computed(() => query.data.value ?? []);
-const allOrganizations = computed(() => organizationQuery.data.value ?? []);
+const projects = computed(() => (query.data.value ?? []).filter(p => !organizationId.value || p.organization_id === organizationId.value));
+const allOrganizations = computed(() => (organizationQuery.data.value ?? []).filter(o => !organizationId.value || o.id === organizationId.value));
 const organizations = computed(() => allOrganizations.value.filter((organization) => organization.can_create_projects));
 const canCreate = computed(() => organizations.value.length > 0);
 const normalizedSearch = computed(() => searchQuery.value.trim().toLocaleLowerCase());

@@ -47,6 +47,7 @@ export interface ReactionSort {
  * reaction catalog only groups those matches back into LogicalReaction paths.
  */
 export interface ReactionQueryFilters {
+  daReactionCenter?: boolean;
   hasCompatibilityEndpoints?: boolean;
   hasSingleEndpointFallback?: boolean;
   hasDualEndpointFallback?: boolean;

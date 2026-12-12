@@ -5,6 +5,7 @@ import { RouterLink, useRoute } from "vue-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 
 import { ApiError, api } from "@/api";
+import DatabaseTotals from "@/components/DatabaseTotals.vue";
 import { useSession } from "@/composables/useSession";
 import type { AuditEventView } from "@/types";
 
@@ -26,24 +27,6 @@ const memberSearch = ref("");
 const addMemberForm = ref({ user_id: "", role: "viewer" });
 const invitationFilter = ref("all");
 
-const reactions = useQuery({
-  queryKey: computed(() => ["project-overview", projectId.value, "reactions"]),
-  queryFn: ({ signal }) => api.reactions({ projectId: projectId.value ?? undefined, limit: 1, offset: 0 }, signal),
-  enabled,
-  staleTime: 30_000,
-});
-const frames = useQuery({
-  queryKey: computed(() => ["project-overview", projectId.value, "frames"]),
-  queryFn: ({ signal }) => api.frames({ projectId: projectId.value ?? undefined, limit: 1, offset: 0 }, signal),
-  enabled,
-  staleTime: 30_000,
-});
-const artifacts = useQuery({
-  queryKey: computed(() => ["project-overview", projectId.value, "artifacts"]),
-  queryFn: ({ signal }) => api.artifacts({ projectId: projectId.value ?? undefined, limit: 1, offset: 0 }, signal),
-  enabled,
-  staleTime: 30_000,
-});
 const members = useQuery({
   queryKey: computed(() => ["project-members", projectId.value]),
   queryFn: ({ signal }) => api.projectMembers(projectId.value ?? "", signal),
@@ -234,7 +217,7 @@ function auditDetail(event: AuditEventView): string {
       <nav class="project-links" aria-label="项目导航"><RouterLink :to="{ name: 'project', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">概览</RouterLink><RouterLink v-if="canManage" :to="{ name: 'project-members', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">成员与邀请</RouterLink></nav>
 
       <template v-if="!isMembersRoute">
-        <section class="project-facts" aria-label="项目统计"><div><span>逻辑反应</span><strong>{{ reactions.data.value?.page.total ?? "—" }}</strong></div><div><span>计算帧</span><strong>{{ frames.data.value?.page.total ?? "—" }}</strong></div><div><span>原始文件</span><strong>{{ artifacts.data.value?.page.total ?? "—" }}</strong></div></section>
+        <DatabaseTotals :project-id="project.project_id" overview />
         <section class="project-permissions"><header class="section-heading"><div><span class="eyebrow">Capabilities</span><h2>当前权限</h2></div></header><div class="permission-list"><span v-for="permission in project.permissions" :key="permission">{{ permission }}</span></div></section>
       </template>
 

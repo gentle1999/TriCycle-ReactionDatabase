@@ -1,6 +1,7 @@
+import asyncio
 import logging
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -36,15 +37,30 @@ from tricycle_reaction_db.api.routes import (
     user_router,
 )
 from tricycle_reaction_db.api.routes.graphql import DIRECT_PLAYGROUND_QUERY, create_graphql_router
+from tricycle_reaction_db.api.routes.workspace import router as workspace_router
 from tricycle_reaction_db.application.rate_limits import close_rate_limit_clients
 from tricycle_reaction_db.application.services.artifact_uploads import (
     close_molop_process_pool,
     warm_storage_process_pool,
 )
+from tricycle_reaction_db.application.services.frame_search import frame_search_index
 from tricycle_reaction_db.core.config import get_settings
-from tricycle_reaction_db.db.session import dispose_engine
+from tricycle_reaction_db.db.session import dispose_engine, session_factory
 
 logger = logging.getLogger(__name__)
+
+
+async def _sync_frame_index() -> None:
+    try:
+        await frame_search_index.synchronize(session_factory)
+    except Exception:
+        logger.exception("Frame text index synchronization failed, will retry")
+
+
+async def _refresh_frame_index() -> None:
+    while True:
+        await asyncio.sleep(5)
+        await _sync_frame_index()
 
 
 @asynccontextmanager
@@ -61,8 +77,15 @@ async def lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
             # API startup should remain available during a transient RustFS
             # outage; the persistent pool will retry lazily on the first stage.
             logger.exception("failed to warm shared RustFS storage process pool")
-        async with mcp_http_app.lifespan(mcp_http_app):
-            yield
+        await _sync_frame_index()
+        refresh = asyncio.create_task(_refresh_frame_index())
+        try:
+            async with mcp_http_app.lifespan(mcp_http_app):
+                yield
+        finally:
+            refresh.cancel()
+            with suppress(asyncio.CancelledError):
+                await refresh
     finally:
         await close_molop_process_pool()
         await close_rate_limit_clients()
@@ -94,6 +117,7 @@ def create_app() -> FastAPI:
     application.include_router(organization_router)
     application.include_router(user_router)
     application.include_router(core_router)
+    application.include_router(workspace_router)
     application.include_router(upload_router)
     application.include_router(upload_batch_router)
     authenticated = [Depends(get_authenticated_principal)]

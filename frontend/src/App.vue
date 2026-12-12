@@ -3,6 +3,7 @@ import { Activity, Building2, Code2, Database, ExternalLink, FolderKanban, LogIn
 import { computed, onMounted, ref, watch } from "vue";
 import { RouterLink, RouterView, type LocationQueryRaw, useRoute, useRouter } from "vue-router";
 
+import WorkspaceSources from "@/components/WorkspaceSources.vue";
 import { api, apiUrl } from "@/api";
 import { frontendAppName, frontendBrandName, frontendTagline } from "@/branding";
 import { useProjectContext } from "@/composables/useProjectContext";
@@ -38,7 +39,11 @@ const refreshing = ref(false);
 const loggingOut = ref(false);
 let recoveringAccessState = false;
 const apiDocsUrl = apiUrl("/docs");
-const navigationQuery = computed(() => withoutAccessState(route.query));
+const navigationQuery = computed(() => {
+  const query = withoutAccessState(route.query);
+  if (projectContext.browseScope.value) delete query.project_id;
+  return query;
+});
 const selectedLocale = computed<SupportedLocale>({
   get: () => locale.value as SupportedLocale,
   set: (value) => setLocale(value),
@@ -57,6 +62,14 @@ function queryForTarget(target: string): LocationQueryRaw {
   const query: LocationQueryRaw = { ...navigationQuery.value };
   const keepsCatalogPage = (target === "reactions" && activeView.value === "reactions")
     || (target === "artifacts" && activeView.value === "artifacts");
+  if (projectContext.browseScope.value) {
+    delete query.project_id;
+    if (query.catalog) delete query.page;
+    delete query.catalog;
+    delete query.search;
+    if (target !== "reactions") delete query.da;
+    delete query.batch;
+  }
   if (!keepsCatalogPage) delete query.page;
   return query;
 }
@@ -108,15 +121,15 @@ async function recoverRouteAfterSession(): Promise<void> {
 async function refreshApplication(): Promise<void> {
   refreshing.value = true;
   try {
-    await Promise.all([refreshHealth(), session.refresh()]);
-    const projectId = currentProjectId.value;
+    await Promise.all([refreshHealth(), session.refresh(), queryClient.invalidateQueries({queryKey: ["workspace"]})]);
+    const projectId = projectContext.catalogScope.value ? null : currentProjectId.value;
     await Promise.all([
+      queryClient.invalidateQueries({ queryKey: ["catalog", "totals"] }),
       queryClient.invalidateQueries({ queryKey: ["catalog", "artifacts", { projectId }] }),
       queryClient.invalidateQueries({ queryKey: ["catalog", "frames", { projectId }] }),
       queryClient.invalidateQueries({ queryKey: ["catalog", "reactions", { projectId }] }),
       queryClient.invalidateQueries({ queryKey: ["geometries"] }),
       queryClient.invalidateQueries({ queryKey: ["thermodynamic-statistics", { projectId }] }),
-      ...(projectId ? [queryClient.invalidateQueries({ queryKey: ["project-overview", projectId] })] : []),
     ]);
   } finally {
     refreshing.value = false;
@@ -166,13 +179,15 @@ watch(
           </RouterLink>
         </nav>
         <label v-if="projects.length" class="project-selector">
-          <span>{{ t("app.navigation.currentProject") }}</span>
+          <span>{{ t("app.navigation.browseScope") }}</span>
           <select
-            :value="currentProjectId ?? ''"
+            :value="projectContext.browseScope.value ?? currentProjectId ?? ''"
             aria-label="当前项目"
             @change="projectContext.selectProject(($event.target as HTMLSelectElement).value)"
           >
+            <option value="all">{{ t("app.navigation.allProjects") }}</option>
             <optgroup v-for="group in projectGroups" :key="group.organizationId" :label="group.organizationName">
+              <option :value="'org:' + group.organizationId">{{ t("app.navigation.wholeOrg") }}</option>
               <option v-for="project in group.projects" :key="project.project_id" :value="project.project_id">
                 {{ project.project_name }}
               </option>
@@ -189,7 +204,7 @@ watch(
         <button v-else class="icon-button" type="button" :title="t('app.navigation.logout')" :aria-label="t('app.navigation.logout')" :disabled="loggingOut" @click="logout">
           <LogOut :size="16" aria-hidden="true" />
         </button>
-        <span class="health" :class="{ 'is-ready': health, 'is-error': healthError }">
+        <span class="health" :title="health ? `PostgreSQL ${health.postgresql_version}` : undefined" :class="{ 'is-ready': health, 'is-error': healthError }">
           <Activity :size="14" aria-hidden="true" />
           <span>{{ health ? `PostgreSQL ${health.postgresql_version}` : healthError ? t("app.navigation.databaseUnavailable") : t("app.navigation.connecting") }}</span>
         </span>
@@ -221,6 +236,8 @@ watch(
       </button>
     </nav>
 
-    <RouterView />
+    <WorkspaceSources v-if="user && projectContext.browseScope.value && route.name === 'artifact-detail'" resource="artifacts" :id="String(route.params.artifactId)" />
+    <WorkspaceSources v-if="user && projectContext.browseScope.value && route.name === 'calculation-detail'" resource="frames" :id="String(route.params.frameId)" />
+    <RouterView :key="projectContext.catalogScope.value?.key ?? 'project'" />
   </div>
 </template>

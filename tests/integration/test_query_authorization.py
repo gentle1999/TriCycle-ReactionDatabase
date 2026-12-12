@@ -86,6 +86,7 @@ from tricycle_reaction_db.domain.enums import (
     ManifestArtifactRole,
     MappedReactionKind,
     MappedReactionNodeRole,
+    ParseCompleteness,
     ParseStatus,
     ProjectRole,
     QMSoftware,
@@ -1692,3 +1693,641 @@ async def test_depiction_authorization_matrix_covers_all_roles_and_formats(
                 delete(UserAccount).where(col(UserAccount.id).in_(created_user_ids))
             )
             await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_workspace_catalog_groups_only_permitted_sources(
+    authorization_sample: AuthorizationSample,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tricycle_reaction_db.api.routes import workspace
+    from tricycle_reaction_db.api.routes.workspace import catalog, sources
+
+    sample = authorization_sample
+    async with _request_as(sample.principal):
+        # Two records point to identical content under different names.
+        async with session_factory() as session:
+            a = await session.get(ArtifactFile, sample.artifact_a_id)
+            b = await session.get(ArtifactFile, sample.artifact_b_id)
+            assert a and b
+            b.content_sha256 = a.content_sha256
+            b.original_filename = "other-project-only.log"
+            await session.flush()
+            frame_a = await session.get(CalculationFrame, sample.frame_a_id)
+            frame_b = await session.get(CalculationFrame, sample.frame_b_id)
+            assert frame_a and frame_b
+            rev_a = await session.get(ParseRevision, frame_a.parse_revision_id)
+            rev_b = await session.get(ParseRevision, frame_b.parse_revision_id)
+            assert rev_a and rev_b
+            for field in (
+                "parser_provenance_hash",
+                "parser_config_hash",
+                "reconstruction_config_hash",
+                "record_sha256",
+            ):
+                setattr(rev_b, field, getattr(rev_a, field))
+            alias_filename = (
+                a.original_filename
+                if sample.frame_a_id > sample.frame_b_id
+                else b.original_filename
+            )
+            digest = a.content_sha256
+            await session.commit()
+        scope = await workspace._catalog_scope(sample.principal)
+        query = workspace.ArtifactCatalogQuery(content_sha256=digest)
+        page = await workspace.artifacts(query, scope)
+        assert page.page.total == 1
+        assert [s.id for s in page.sources[digest]] == [sample.artifact_a_id]
+        reactions = await workspace.reactions(workspace.ReactionCatalogQuery(), scope)
+        assert reactions.items and all(r.project_id == sample.project_a_id for r in reactions.items)
+        geometries = await workspace.geometries(workspace.GeometryCatalogQuery(), scope)
+        assert all(g.project_id == sample.project_a_id for g in geometries.items)
+        empty = await workspace._catalog_scope(sample.principal, uuid4())
+        assert not (await workspace.artifacts(query, empty)).items
+        assert not (await workspace.geometries(workspace.GeometryCatalogQuery(), empty)).items
+        assert not (await workspace.reactions(workspace.ReactionCatalogQuery(), empty)).items
+        unknown_topology = workspace.ReactionCatalogQuery(topology_id=uuid4())
+        assert not (await workspace.reactions(unknown_topology, scope)).items
+        assert not any((await workspace.totals(empty)).values())
+        files = await catalog("artifacts", sample.principal, search=digest)
+        assert [[source.id for source in item.sources] for item in files] == [
+            [sample.artifact_a_id]
+        ]
+        assert not await sources("artifacts", sample.artifact_b_id, sample.principal)
+        # An alias may exist in the trigram index but be outside the scope.
+        assert not await catalog("frames", sample.principal, search="other-project-only")
+        mappings = await sources(
+            "mapped-reactions", sample.shared_mapped_reaction_id, sample.principal
+        )
+        assert [source.project_id for source in mappings] == [sample.project_a_id]
+        for resource in ("frames", "reactions", "geometries", "topologies", "uploads"):
+            items = await catalog(resource, sample.principal)
+            assert all(s.project_id == sample.project_a_id for item in items for s in item.sources)
+        assert not await catalog("artifacts", sample.principal, organization_id=uuid4())
+        member = ProjectMembership(
+            id=uuid4(),
+            project_id=sample.project_b_id,
+            user_id=sample.principal.user_id,
+            role=ProjectRole.VIEWER,
+        )
+        async with session_factory() as session:
+            session.add(member)
+            await session.commit()
+        try:
+            files = await catalog("artifacts", sample.principal, search=digest, limit=1)
+            assert len(files) == 1
+            assert files[0].sources == await sources(
+                "artifacts", sample.artifact_b_id, sample.principal
+            )
+            assert {s.id for s in files[0].sources} == {sample.artifact_a_id, sample.artifact_b_id}
+            both = await workspace._catalog_scope(sample.principal)
+            assert len(await catalog("frames", sample.principal, search="other-project-only")) == 1
+            page = await workspace.artifacts(query, both)
+            assert page.page.total == len(page.items) == 1
+            assert {s.id for s in page.sources[digest]} == {
+                sample.artifact_a_id,
+                sample.artifact_b_id,
+            }
+            filtered = await workspace.artifacts(
+                workspace.ArtifactCatalogQuery(original_filename_contains=alias_filename), both
+            )
+            assert filtered.items[0].original_filename == alias_filename
+            assert filtered.sources[digest] == page.sources[digest]
+            detailed = await catalog(
+                "frames", sample.principal, search=alias_filename, include_frames=True
+            )
+            assert detailed[0].frame and detailed[0].frame.id in {
+                sample.frame_a_id,
+                sample.frame_b_id,
+            }
+            files_by_name = await catalog("artifacts", sample.principal, search=alias_filename)
+            assert files_by_name == files
+            frames = await catalog("frames", sample.principal, search=alias_filename, limit=1)
+            assert len(frames) == 1
+            assert {s.id for s in frames[0].sources} == {sample.frame_a_id, sample.frame_b_id}
+            assert frames[0].sources == await sources("frames", sample.frame_b_id, sample.principal)
+            # The second project contributes a distinct private frame as well.
+            reference = await catalog("frames", sample.principal, include_frames=True)
+            assert len(reference) == 2
+            monkeypatch.setattr(workspace, "FRAME_SEEK_OFFSET", 0)
+            for offset in range(3):
+                assert (
+                    await catalog(
+                        "frames", sample.principal, include_frames=True, offset=offset, limit=1
+                    )
+                    == reference[offset : offset + 1]
+                )
+            for term in (frames[0].key, alias_filename + " · 0", "/0", "0", "%_"):
+                matches = [
+                    item
+                    for item in reference
+                    if term in item.key or any(term in source.label for source in item.sources)
+                ]
+                assert (
+                    await catalog("frames", sample.principal, search=term, include_frames=True)
+                    == matches
+                )
+            # Moving one position breaks a shared group without changing the
+            # persisted row count. Neither the old page nor its offset is valid.
+            async with session_factory() as session:
+                changed = await session.get(CalculationFrame, sample.frame_b_id)
+                assert changed
+                changed.file_frame_index = 12
+                await session.commit()
+            assert (await workspace.totals(both))["frames"] == 3
+            assert len(await catalog("frames", sample.principal, offset=2)) == 1
+            moved = await catalog("frames", sample.principal, search="/1")
+            assert len(moved) == 1 and moved[0].sources[0].id == sample.frame_b_id
+            assert not await catalog("frames", sample.principal, search="/01")
+            assert not await catalog("frames", sample.principal, search="/2")
+            async with session_factory() as session:
+                changed = await session.get(CalculationFrame, sample.frame_b_id)
+                assert changed
+                changed.file_frame_index = 121
+                await session.commit()
+            updated = await catalog("frames", sample.principal)
+            for term in ("21", "121", "/121", "/21", "/12", "/012", " · 121", "000"):
+                expected = [
+                    item
+                    for item in updated
+                    if term in item.key or any(term in source.label for source in item.sources)
+                ]
+                assert await catalog("frames", sample.principal, search=term) == expected
+            async with session_factory() as session:
+                changed = await session.get(CalculationFrame, sample.frame_b_id)
+                assert changed
+                changed.file_frame_index = 0
+                await session.commit()
+            assert await catalog("frames", sample.principal, include_frames=True) == reference
+            assert not await catalog("frames", sample.principal, search=alias_filename, offset=1)
+            assert not await catalog(
+                "artifacts", sample.principal, search=digest, limit=1, offset=1
+            )
+        finally:
+            async with session_factory() as session:
+                await session.execute(
+                    delete(ProjectMembership).where(col(ProjectMembership.id) == member.id)
+                )
+                await session.commit()
+
+        assert not await catalog("frames", sample.principal, search="other-project-only")
+
+
+@pytest.mark.asyncio
+async def test_numeric_index_counts_distinct_positions() -> None:
+    # Repeated digits in one position represent one hit. A leading zero
+    # can occur within a decimal number but never starts a multi-digit one.
+    async with session_factory() as session:
+        counts = await session.scalar(
+            text("SELECT frame_number_matches(ARRAY[0, 1, 11, 101, 111, 1001, 121])")
+        )
+    assert counts["1"] == 6
+    assert counts["11"] == 2
+    assert counts["01"] == 2 and counts["001"] == 1
+    assert counts["/0"] == 1 and "/01" not in counts
+    assert counts["21"] == 1 and "/21" not in counts
+    assert counts["/12"] == 1 and counts["/121"] == 1
+
+
+@pytest.mark.asyncio
+async def test_frame_rank_skips_earlier_blocks_and_counts_visible_aliases_once() -> None:
+    from tricycle_reaction_db.application.services.query_visibility import QueryVisibilityScope
+    from tricycle_reaction_db.application.services.workspace_frames import (
+        frame_page_ranges,
+        workspace_frame_count,
+    )
+
+    a, b, hidden = uuid4(), uuid4(), uuid4()
+
+    def scope(*projects: UUID) -> QueryVisibilityScope:
+        return QueryVisibilityScope(
+            principal=None,
+            project_ids=frozenset(projects),
+            requested_project_permitted=True,
+            workspace=True,
+        )
+
+    async with session_factory() as session:
+        # Use independent synthetic source IDs, all rolled back with this session.
+        # Three parents, two children per parent, two buckets per child.
+        await session.execute(
+            text("""
+                INSERT INTO frame_catalog_slice
+                SELECT :prefix || chr(97 + i), 0, ARRAY[0, 21, 121, 210] ||
+                       ARRAY(SELECT 2100 + j FROM generate_series(0, 99) j),
+                       ARRAY[CAST(:h AS uuid), CAST(:a AS uuid), CAST(:b AS uuid)],
+                       ARRAY[b, b + 65536, b + 131072],
+                       ARRAY['hidden-21 · ', 'file · ', 'alias-21 · '],
+                       :prefix || chr(97 + i) || '/' || chr(10) ||
+                       'hidden-21 · ' || chr(10) || 'file · ' || chr(10) || 'alias-21 · '
+                FROM (
+                    SELECT i, (1 + (i / 4) * 196608 + (i / 2 % 2) * 256 + i % 2)::bigint b
+                    FROM generate_series(0, 11) i
+                ) u
+            """),
+            {"prefix": a.hex.replace("2", "a"), "h": hidden, "a": a, "b": b},
+        )
+        assert await workspace_frame_count(session, scope(a, b, hidden)) == 1248
+
+        # Only 103 positions match for A. For A+B the later alias also
+        # matches position zero, but A remains the representative.
+        for reader, per_bucket, first in (
+            (scope(a), 103, 65537),
+            (scope(a, b), 104, 65537),
+            (scope(b), 104, 131073),
+            (scope(a, b, hidden), 104, 1),
+        ):
+            offset = per_bucket * 4 - 1
+            ranges, skip = await frame_page_ranges(session, reader, "21", offset, 2)
+            assert [low.int >> 88 for low, _ in ranges] == [first + 257, first + 196608]
+            assert skip == per_bucket - 1
+            assert await frame_page_ranges(session, reader, "21", per_bucket * 12, 1) == ([], 0)
+        await session.execute(
+            text("DELETE FROM frame_catalog_slice WHERE projects[1] = :h AND buckets[1] < 65536"),
+            {"h": hidden},
+        )
+        assert await workspace_frame_count(session, scope(a)) == 832
+        await session.execute(
+            text("""
+                UPDATE frame_catalog_slice SET positions = ARRAY[0, 21]
+                WHERE projects[1] = :h
+            """),
+            {"h": hidden},
+        )
+        assert await workspace_frame_count(session, scope(b)) == 16
+        assert await frame_page_ranges(session, scope(b), "/2", 8, 1) == ([], 0)
+        await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_frame_text_search_refreshes_only_changed_partitions() -> None:
+    from tricycle_reaction_db.application.services.frame_search import FrameSearchIndex
+
+    # The key and label for a single source are distinct searchable fields.
+    # Hidden aliases must neither contribute a hit nor win the ordering.
+    a, b, hidden = uuid4(), uuid4(), uuid4()
+    both, single = frozenset((a, b)), frozenset((a,))
+    index = FrameSearchIndex()
+    async with session_factory() as session:
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        await session.execute(
+            text("""
+                INSERT INTO frame_catalog_slice
+                SELECT :key || i, 0, ARRAY[0, 12, 1234, 51234],
+                       ARRAY[CAST(:hidden AS uuid), CAST(:a AS uuid), CAST(:b AS uuid)],
+                       ARRAY[i, i + 100, i + 200]::bigint[],
+                       ARRAY['secret-1234 · ', 'sample.log · ', 'alias-1234 · '],
+                       :key || i || '/' || chr(10) || 'secret-1234 · ' || chr(10) ||
+                       'sample.log · ' || chr(10) || 'alias-1234 · '
+                FROM generate_series(1, 24) i
+            """),
+            {"key": "prefix-" + a.hex.replace("1", "a") + "-", "hidden": hidden, "a": a, "b": b},
+        )
+        await index.warm(session)
+        assert await index.page(session, single, "secret", 0, 1) == ([], 0)
+        assert await index.page(session, single, "alias", 0, 1) == ([], 0)
+        assert await index.page(session, single, "1234", 47, 2) == ([124], 1)
+        assert await index.page(session, single, "/1234", 24, 2) == ([], 0)
+        assert await index.page(session, single, "LOG · 1234", 22, 4) == ([123, 124], 0)
+        assert await index.page(session, both, "1234", 47, 2) == ([112, 113], 3)
+        assert await index.page(session, both, "ALIAS", 95, 1) == ([124], 3)
+        original = index._parts.copy()
+        async with session.begin_nested() as savepoint:
+            # Even a same-size rename has a new version. Its cached counts
+            # must not leak out of this savepoint after rollback.
+            await session.execute(
+                text("""
+                    UPDATE frame_catalog_slice
+                    SET labels[3] = 'other-1234 · ',
+                        search_text = replace(search_text, 'alias', 'other')
+                    WHERE projects[1] = :hidden AND buckets[1] = 1
+                """),
+                {"hidden": hidden},
+            )
+            assert await index.page(session, both, "alias", 0, 1) == ([102], 0)
+            assert sum(index._parts[k] is not part for k, part in original.items()) == 1
+            await savepoint.rollback()
+        assert await index.page(session, both, "alias", 0, 1) == ([101], 0)
+        await session.execute(
+            text("DELETE FROM frame_catalog_slice WHERE projects[1] = :hidden"),
+            {"hidden": hidden},
+        )
+        assert await index.page(session, both, "alias", 0, 1) == ([], 0)
+        await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_frame_page_ranges_track_aliases_and_readable_buckets() -> None:
+    from tricycle_reaction_db.application.services.query_visibility import QueryVisibilityScope
+    from tricycle_reaction_db.application.services.workspace_frames import frame_page_ranges
+
+    a, b = uuid4(), uuid4()
+
+    def scope(*owners: UUID) -> QueryVisibilityScope:
+        return QueryVisibilityScope(
+            principal=None,
+            project_ids=frozenset(owners),
+            requested_project_permitted=True,
+            workspace=True,
+        )
+
+    async with session_factory() as session:
+        await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        await session.execute(
+            text("""
+                INSERT INTO frame_catalog_slice
+                SELECT :key || i, 0, ARRAY[0, 12, 1234, 51234],
+                       ARRAY[CAST(:a AS uuid), CAST(:b AS uuid)],
+                       ARRAY[i * 65536, i * 65536 + 256]::bigint[],
+                       ARRAY['sample.log · ', 'alias-1234 · '],
+                       :key || i || '/' || chr(10) || 'sample.log · ' || chr(10) ||
+                       'alias-1234 · '
+                FROM generate_series(1, 5) i
+            """),
+            {"key": a.hex.replace("1", "a") + "-", "a": a, "b": b},
+        )
+
+        async def page(
+            reader: QueryVisibilityScope, term: str, offset: int
+        ) -> tuple[list[int], int]:
+            ranges, skip = await frame_page_ranges(session, reader, term, offset, 2)
+            return [lo.int >> 88 for lo, _ in ranges], skip
+
+        assert await page(scope(a, b), "alias", 11) == ([196608, 262144], 3)
+        assert await page(scope(a), "alias", 0) == ([], 0)
+        assert await page(scope(b), "alias", 19) == ([327936], 3)
+        assert await page(scope(a), "1234", 9) == ([327680], 1)
+        assert await page(scope(a, b), "1234", 9) == ([196608], 1)
+        assert await page(scope(a, b), "log · 1234", 4) == ([327680], 0)
+        assert await page(scope(a, b), "alias", 19) == ([327680], 3)
+
+        async with session.begin_nested() as savepoint:
+            await session.execute(
+                text("""
+                    UPDATE frame_catalog_slice
+                    SET labels = ARRAY['sample.out · ', 'other-1234 · '],
+                        search_text = replace(replace(search_text, 'log', 'out'), 'alias', 'other')
+                    WHERE projects[1] = :a AND buckets[1] = 65536
+                """),
+                {"a": a},
+            )
+            assert await page(scope(a, b), "alias", 11) == ([262144, 327680], 3)
+            assert await page(scope(a, b), "log · 1234", 4) == ([], 0)
+            await savepoint.rollback()
+        assert await page(scope(a, b), "alias", 11) == ([196608, 262144], 3)
+        await session.execute(
+            text("DELETE FROM frame_catalog_slice WHERE projects[1] = :a"), {"a": a}
+        )
+        assert await page(scope(a, b), "alias", 0) == ([], 0)
+        await session.rollback()
+
+
+@pytest.mark.asyncio
+async def test_frame_text_index_is_persisted_before_first_query_and_refreshes_on_rename(
+    authorization_sample: AuthorizationSample, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tricycle_reaction_db.api.routes import workspace
+    from tricycle_reaction_db.application.services.frame_search import (
+        _PUBLISH,
+        FrameSearchIndex,
+        _Block,
+    )
+
+    sample = authorization_sample
+    index = FrameSearchIndex()
+    term = "unseen-" + uuid4().hex
+
+    async def versions() -> dict[int, tuple[UUID, bool]]:
+        async with session_factory() as session:
+            rows = await session.execute(
+                text("""SELECT block, version, payload IS NOT NULL
+                        FROM frame_search_block WHERE shift = 12""")
+            )
+            return {k: (v, ready) for k, v, ready in rows}
+
+    async with _request_as(sample.principal):
+        await index.synchronize(session_factory)
+        before = await versions()
+        assert before and all(ready for _, ready in before.values())
+        async with session_factory.begin() as session:
+            file = await session.get(ArtifactFile, sample.artifact_a_id)
+            assert file
+            file.original_filename = term + ".log"
+        changed = await versions()
+        dirty = [k for k, (_, ready) in changed.items() if not ready]
+        assert len(dirty) == 1
+        k = dirty[0]
+        stale = index._parts[k]
+        # A publisher that raced with the rename cannot overwrite its version.
+        async with session_factory.begin() as writer:
+            await writer.execute(
+                _PUBLISH, {"part": k, "version": stale.version, "payload": stale.data[:]}
+            )
+        assert await versions() == changed
+        await index.synchronize(session_factory)
+        after = await versions()
+        assert [i for i in before if before[i] != after[i]] == [k]
+        assert after[k][1]
+
+        def unexpected_build(*_args: object) -> None:
+            pytest.fail("Restart must load persisted postings without scanning source text")
+
+        monkeypatch.setattr(_Block, "build", unexpected_build)
+        replica = FrameSearchIndex()
+        scope = await workspace._catalog_scope(sample.principal)
+        async with session_factory() as reader:
+            await reader.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+            await reader.execute(text("SET TRANSACTION READ ONLY"))
+            buckets, skip = await replica.page(reader, scope.project_ids, term, 0, 10)
+            assert len(buckets) == 1 and skip == 0
+        assert len(await workspace.catalog("frames", sample.principal, search=term)) == 1
+        assert await versions() == after
+
+
+@pytest.mark.asyncio
+async def test_frame_index_updates_only_changed_sources(
+    authorization_sample: AuthorizationSample,
+) -> None:
+    from tricycle_reaction_db.api.routes.workspace import catalog
+
+    sample = authorization_sample
+
+    async def versions() -> dict[str, str]:
+        async with session_factory() as session:
+            rows = await session.execute(
+                text("""
+                    SELECT s.result_key, s.xmin::text FROM frame_catalog_slice s
+                    JOIN parse_revision r ON s.result_key = coalesce(r.shared_result_id, r.id::text)
+                    WHERE r.artifact_file_id IN (:a, :b)
+                """),
+                {"a": sample.artifact_a_id, "b": sample.artifact_b_id},
+            )
+            return dict(rows.tuples().all())
+
+    async with _request_as(sample.principal):
+        term = "Renamed_50%!.log"
+        original = await versions()
+        assert len(original) == 2
+        assert not await catalog("frames", sample.principal, search=term)
+        async with session_factory() as session:
+            file = await session.get(ArtifactFile, sample.artifact_a_id)
+            assert file
+            file.original_filename = term
+            await session.commit()
+        renamed = await versions()
+        assert renamed.keys() == original.keys()
+        assert sum(renamed[k] != original[k] for k in original) == 1
+        for search in (term, term.upper() + " · 0", "50%!", "_50"):
+            items = await catalog("frames", sample.principal, search=search)
+            assert len(items) == 1 and items[0].sources[0].id == sample.frame_a_id
+        async with session_factory() as session:
+            file = await session.get(ArtifactFile, sample.artifact_a_id)
+            assert file
+            file.notes = "No index changes"
+            await session.commit()
+        assert await versions() == renamed
+        async with session_factory() as session:
+            file = await session.get(ArtifactFile, sample.artifact_a_id)
+            assert file
+            file.storage_status = StorageStatus.RETIRED
+            await session.flush()
+            await session.rollback()
+        assert await versions() == renamed
+        async with session_factory() as session:
+            file = await session.get(ArtifactFile, sample.artifact_a_id)
+            assert file
+            file.storage_status = StorageStatus.RETIRED
+            await session.commit()
+        assert len(await versions()) == 1
+        assert not await catalog("frames", sample.principal, search=term)
+
+
+@pytest.mark.asyncio
+async def test_project_totals_match_visible_catalogues(
+    authorization_sample: AuthorizationSample,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sample = authorization_sample
+
+    async def authenticate(_: str | None) -> AuthenticatedPrincipal:
+        return sample.principal
+
+    monkeypatch.setattr(AuthenticationService, "authenticate", authenticate)
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app()),
+        base_url="http://test",
+        headers={"Authorization": "Bearer authorization-test"},
+    ) as client:
+        url = "/api/workspace/totals"
+        response = await client.get(url, params={"project_id": str(sample.project_a_id)})
+        assert response.status_code == 200
+        for params in (
+            {"project_id": str(sample.project_b_id)},
+            {"project_id": str(sample.project_a_id), "organization_id": str(uuid4())},
+        ):
+            assert (await client.get(url, params=params)).status_code == 403
+    async with _request_as(sample.principal):
+        args = {"project_id": sample.project_a_id, "limit": 1, "offset": 0}
+        assert response.json() == {
+            "reactions": (
+                await LogicalReactionQueryService.list_logical_reactions(**args)
+            ).page.total,
+            "mappedReactions": (
+                await MappedReactionQueryService.list_mapped_reactions(**args)
+            ).page.total,
+            "geometries": (await GeometryQueryService.list_geometries(**args)).page.total,
+            "artifacts": (await ArtifactQueryService.list_artifacts(**args)).page.total,
+            "frames": (await CalculationQueryService.list_calculation_frames(**args)).page.total,
+        }
+
+
+@pytest.mark.asyncio
+async def test_frame_paging_ties_and_partial_ingestion_counts(
+    authorization_sample: AuthorizationSample,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tricycle_reaction_db.api.routes import workspace
+    from tricycle_reaction_db.application.services import queries
+
+    # Exercise filename seeking on the second page of a small fixture.
+    monkeypatch.setattr(queries, "_FRAME_SEEK_OFFSET", 1)
+
+    sample = authorization_sample
+    owner = sample.project_b_id
+    member = ProjectMembership(
+        id=uuid4(), project_id=owner, user_id=sample.principal.user_id, role=ProjectRole.VIEWER
+    )
+    async with _request_as(sample.principal):
+        denied = await CalculationQueryService.list_calculation_frames(project_id=owner)
+        assert not denied.items and denied.page.total == 0
+        async with session_factory() as session:
+            session.add(member)
+            revisions = {}
+            for fid in (sample.frame_b_id, sample.frame_private_id):
+                frame = await session.get(CalculationFrame, fid)
+                assert frame
+                revisions[frame.parse_revision_id] = fid
+                rev = await session.get(ParseRevision, frame.parse_revision_id)
+                assert rev
+                file = await session.get(ArtifactFile, rev.artifact_file_id)
+                assert file
+                file.original_filename = "same.log"
+            await session.commit()
+        try:
+            scope = await workspace._catalog_scope(sample.principal)
+            expected = [revisions[key] for key in sorted(revisions)]
+            for offset in (0, 1, 2):
+                page = await CalculationQueryService.list_calculation_frames(
+                    project_id=owner, limit=1, offset=offset
+                )
+                assert page.page.total == 2
+                assert [f.id for f in page.items] == expected[offset : offset + 1]
+            tail = await CalculationQueryService.list_calculation_frames(
+                project_id=owner, limit=10, offset=1, frame_role=FrameRole.SINGLE_POINT
+            )
+            assert tail.page.total == 2
+            assert [f.id for f in tail.items] == expected[1:]
+
+            async with session_factory() as session:
+                file = await session.get(ArtifactFile, sample.artifact_b_id)
+                assert file
+                file.original_filename = "first.log"
+                await session.execute(
+                    text(
+                        "UPDATE artifact_ingestion SET status='partial' WHERE artifact_file_id=:id"
+                    ),
+                    {"id": sample.artifact_b_id},
+                )
+                await session.commit()
+            for state, count in (
+                (ParseCompleteness.PARTIAL, 1),
+                (ParseCompleteness.COMPLETE, 2),
+            ):
+                async with session_factory() as session:
+                    frame = await session.get(CalculationFrame, sample.frame_b_id)
+                    assert frame
+                    frame.parse_completeness = state
+                    await session.commit()
+                page = await CalculationQueryService.list_calculation_frames(project_id=owner)
+                assert page.page.total == len(page.items) == count
+                assert (await workspace.totals(scope, owner))["frames"] == count
+                assert (await workspace.totals(scope))["frames"] == count + 1
+                assert (sample.frame_b_id in {f.id for f in page.items}) == (count == 2)
+                tail = await CalculationQueryService.list_calculation_frames(
+                    project_id=owner, offset=1, limit=10
+                )
+                assert tail.page.total == count
+                assert tail.items == page.items[1:]
+            async with session_factory() as session:
+                await session.execute(
+                    delete(CalculationFrame).where(col(CalculationFrame.id) == sample.frame_b_id)
+                )
+                await session.commit()
+            assert (await workspace.totals(scope, owner))["frames"] == 1
+            assert (await workspace.totals(scope))["frames"] == 2
+        finally:
+            async with session_factory() as session:
+                await session.execute(
+                    delete(ProjectMembership).where(col(ProjectMembership.id) == member.id)
+                )
+                await session.commit()

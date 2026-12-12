@@ -8,6 +8,7 @@ import type { CalculationFrameSummary } from "@/types";
 const props = defineProps<{
   frames: CalculationFrameSummary[];
   loading: boolean;
+  embedded?: boolean;
 }>();
 
 const emit = defineEmits<{ openFrame: [id: string] }>();
@@ -33,8 +34,8 @@ const filteredFrames = computed(() => {
 </script>
 
 <template>
-  <section class="table-view" aria-labelledby="frame-view-title">
-    <header class="table-toolbar">
+  <section class="table-view" :aria-labelledby="embedded ? undefined : 'frame-view-title'" :aria-label="embedded ? '计算帧' : undefined">
+    <header v-if="!embedded" class="table-toolbar">
       <div>
         <span class="eyebrow">CalculationFrame</span>
         <h1 id="frame-view-title">计算帧</h1>
@@ -88,6 +89,7 @@ const filteredFrames = computed(() => {
             <td>
               <strong>{{ frame.original_filename }}</strong>
               <span>segment {{ frame.segment_index }} · frame {{ frame.file_frame_index }}</span>
+              <slot name="sources" :frame="frame" />
             </td>
             <td><span class="role-pill">{{ labelFor(frame.frame_role) }}</span></td>
             <td><code>{{ frame.canonical_isomeric_smiles ?? "SMILES 不可用" }}</code></td>
@@ -100,6 +102,6 @@ const filteredFrames = computed(() => {
         </tbody>
       </table>
     </div>
-    <p class="table-summary">显示 {{ filteredFrames.length }} / {{ frames.length }} 个计算帧</p>
+    <p v-if="!embedded" class="table-summary">显示 {{ filteredFrames.length }} / {{ frames.length }} 个计算帧</p>
   </section>
 </template>

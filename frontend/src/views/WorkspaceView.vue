@@ -4,7 +4,9 @@ import { type LocationQueryRaw, useRoute, useRouter } from "vue-router";
 
 import ArtifactPreviewDrawer from "@/components/ArtifactPreviewDrawer.vue";
 import ArtifactsView from "@/components/ArtifactsView.vue";
+import DatabaseTotals from "@/components/DatabaseTotals.vue";
 import FrameDrawer from "@/components/FrameDrawer.vue";
+import WorkspaceCatalog from "./WorkspaceCatalog.vue";
 import ReactionView from "@/components/ReactionView.vue";
 import type { ArtifactFilterValues, ArtifactSort } from "@/artifactQuery";
 import { useCatalogQueries, type CatalogView } from "@/composables/useCatalogQueries";
@@ -31,7 +33,9 @@ const router = useRouter();
 const session = useSession();
 const projectContext = useProjectContext();
 const currentUser = session.user;
-const currentProjectId = projectContext.currentProjectId;
+const scope = projectContext.catalogScope;
+const currentProjectId = computed(() => scope.value ? null : projectContext.currentProjectId.value);
+const projectNames = computed(() => scope.value ? projectContext.projectNames.value : undefined);
 
 function pageNumberFromQuery(value: unknown): number {
   const candidate = Array.isArray(value) ? value[0] : value;
@@ -50,7 +54,7 @@ function pageNumberFromOffset(offset: number, limit: number): number {
 const activeView = computed<CatalogView>(() =>
   route.name === "reactions" || route.name === "reaction-detail" || route.name === "mapped-reaction-detail"
     ? "reactions"
-    : "artifacts",
+    : scope.value && route.query.catalog === "frames" ? "frames" : "artifacts",
 );
 function artifactRouteQueryValue(name: string): string | null {
   const value = route.query[name];
@@ -62,8 +66,9 @@ const artifactFilterId = computed(() =>
     : null,
 );
 const artifactKindFilter = computed(() => route.name === "artifacts" ? artifactRouteQueryValue("artifact_kind") : null);
-const artifactContentShaFilter = computed(() => route.name === "artifacts" ? artifactRouteQueryValue("content_sha256") : null);
-const artifactFilenameFilter = computed(() => route.name === "artifacts" ? artifactRouteQueryValue("original_filename_contains") : null);
+const legacySearch = computed(() => scope.value && !route.query.catalog ? artifactRouteQueryValue("search") : null);
+const artifactContentShaFilter = computed(() => route.name === "artifacts" ? artifactRouteQueryValue("content_sha256") ?? (/^[a-f0-9]{64}$/i.test(legacySearch.value ?? "") ? legacySearch.value : null) : null);
+const artifactFilenameFilter = computed(() => route.name === "artifacts" ? artifactRouteQueryValue("original_filename_contains") ?? (artifactContentShaFilter.value ? null : legacySearch.value) : null);
 const artifactStorageStatusFilter = computed(() => route.name === "artifacts" ? artifactRouteQueryValue("storage_status") : null);
 const artifactIngestionStatusFilter = computed(() => route.name === "artifacts" ? artifactRouteQueryValue("ingestion_status") : null);
 const artifactFilterText = computed(() =>
@@ -96,14 +101,18 @@ const artifactPageSize = ref(loadPageSize(
 const reactionOffset = ref(
   route.name === "reactions" ? offsetFromPage(route.query.page, reactionPageSize.value) : 0,
 );
-const reactionFilters = ref<ReactionQueryFilters>({});
+const reactionFilters = ref<ReactionQueryFilters>(scope.value && route.query.da === "1" ? { daReactionCenter: true } : {});
 const reactionSort = ref<ReactionSort>({ sortBy: "default", sortDirection: "asc" });
 const artifactOffset = ref(
   route.name === "artifacts" ? offsetFromPage(route.query.page, artifactPageSize.value) : 0,
 );
 const artifactSort = ref<ArtifactSort>({ sortBy: "latest_parse_at", sortDirection: "desc" });
 
+const frameProjectId = ref(currentProjectId.value);
+const previewProjectId = ref(currentProjectId.value);
+const expandedProjectId = ref(currentProjectId.value);
 const queries = useCatalogQueries({
+  scope, frameProjectId, previewProjectId, expandedProjectId,
   projectId: currentProjectId,
   activeView,
   reactionOffset,
@@ -191,6 +200,7 @@ watch(
 );
 
 function openFrame(id: string): void {
+  frameProjectId.value = expandedProjectId.value;
   selectedFrameId.value = id;
 }
 
@@ -211,15 +221,22 @@ function closeFrame(): void {
   selectedFrameId.value = null;
 }
 
+function artifactOwner(id: string): string | null {
+  return scope.value ? artifacts.value.find(item => item.id === id)?.project_id ?? null : currentProjectId.value;
+}
+
 function toggleArtifactFrames(id: string): void {
+  expandedProjectId.value = artifactOwner(id);
   expandedArtifactId.value = expandedArtifactId.value === id ? null : id;
 }
 
 function openArtifactPreview(id: string): void {
+  previewProjectId.value = artifactOwner(id);
   selectedArtifactId.value = id;
 }
 
 const artifactFilterQueryKeys = [
+  "search",
   "artifact_id",
   "artifact_kind",
   "content_sha256",
@@ -306,7 +323,9 @@ function setReactionPage(offset: number, replace = false): void {
   reactionOffset.value = nextOffset;
   const page = pageNumberFromOffset(nextOffset, reactionPageSize.value);
   const navigate = replace ? router.replace : router.push;
-  void navigate({ name: "reactions", query: catalogPageQuery(page) });
+  const query = catalogPageQuery(page);
+  query.da = reactionFilters.value.daReactionCenter ? "1" : undefined;
+  void navigate({ name: "reactions", query });
 }
 
 function setArtifactPage(offset: number, replace = false): void {
@@ -346,15 +365,11 @@ function jumpArtifactPage(offset: number): void { setArtifactPage(offset); }
   </div>
   <div v-if="globalError" class="notice" role="alert">{{ globalError }}</div>
   <main class="workspace-main">
-    <section class="metrics-band" aria-label="当前项目数据库概览">
-      <div><span>逻辑反应总数</span><strong>{{ queries.databaseTotals.data.value?.reactions ?? "—" }}</strong></div>
-      <div><span>映射方案总数</span><strong>{{ queries.databaseTotals.data.value?.mappedReactions ?? "—" }}</strong></div>
-      <div><span>几何构象总数</span><strong>{{ queries.databaseTotals.data.value?.geometries ?? "—" }}</strong></div>
-      <div><span>原始文件总数</span><strong>{{ queries.databaseTotals.data.value?.artifacts ?? "—" }}</strong></div>
-      <div><span>计算帧总数</span><strong>{{ queries.databaseTotals.data.value?.frames ?? "—" }}</strong></div>
-    </section>
+    <DatabaseTotals :project-id="currentUser ? currentProjectId : null" :scope="scope" />
 
+    <WorkspaceCatalog v-if="activeView === 'frames'" resource="frames" />
     <ReactionView
+      :project-names="projectNames"
       v-if="activeView === 'reactions'"
       :reactions="reactions"
       :loading="loading"
@@ -375,6 +390,7 @@ function jumpArtifactPage(offset: number): void { setArtifactPage(offset); }
       @update-sort="updateReactionSort"
     />
     <ArtifactsView
+      :project-names="projectNames"
       v-if="activeView === 'artifacts'"
       :artifacts="artifacts"
       :query-filters="artifactQueryFilters"
@@ -404,7 +420,7 @@ function jumpArtifactPage(offset: number): void { setArtifactPage(offset); }
       @page-size-change="updateArtifactPageSize"
     />
 
-    <FrameDrawer :open="selectedFrameId !== null" :loading="queries.frame.isLoading.value" :error="drawerError" :frame="selectedFrame" :project-id="currentProjectId ?? undefined" @close="closeFrame" />
-    <ArtifactPreviewDrawer :open="selectedArtifactId !== null" :loading="queries.artifactPreview.isLoading.value" :error="artifactPreviewError" :preview="artifactPreview" :project-id="currentProjectId" @close="closeArtifactPreview" />
+    <FrameDrawer :open="selectedFrameId !== null" :loading="queries.frame.isLoading.value" :error="drawerError" :frame="selectedFrame" :project-id="frameProjectId ?? undefined" @close="closeFrame" />
+    <ArtifactPreviewDrawer :open="selectedArtifactId !== null" :loading="queries.artifactPreview.isLoading.value" :error="artifactPreviewError" :preview="artifactPreview" :project-id="previewProjectId" @close="closeArtifactPreview" />
   </main>
 </template>

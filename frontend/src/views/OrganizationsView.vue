@@ -7,6 +7,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/vue-query";
 import { ApiError, api } from "@/api";
 import type { OrganizationAccessView, ProjectView } from "@/types";
 
+import { useProjectContext } from "@/composables/useProjectContext";
+
+const {organizationId} = useProjectContext();
 const queryClient = useQueryClient();
 const showCreate = ref(false);
 const formError = ref<string | null>(null);
@@ -22,8 +25,8 @@ const projectQuery = useQuery({
   queryFn: ({ signal }) => api.projects(true, signal),
   staleTime: 15_000,
 });
-const organizations = computed(() => organizationQuery.data.value ?? []);
-const projects = computed(() => projectQuery.data.value ?? []);
+const organizations = computed(() => (organizationQuery.data.value ?? []).filter(o => !organizationId.value || o.id === organizationId.value));
+const projects = computed(() => (projectQuery.data.value ?? []).filter(p => !organizationId.value || p.organization_id === organizationId.value));
 
 type OrganizationCard = OrganizationAccessView & { projects: ProjectView[]; activeCount: number; archivedCount: number };
 const organizationCards = computed<OrganizationCard[]>(() => {

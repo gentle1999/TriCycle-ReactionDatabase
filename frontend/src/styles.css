@@ -117,6 +117,8 @@ code {
   text-decoration: none;
 }
 
+.brand > span:last-child { min-width: 0; }
+
 .brand-mark {
   width: 38px;
   height: 38px;
@@ -149,6 +151,7 @@ code {
 }
 
 .topbar-actions {
+  white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 11px;
@@ -3434,6 +3437,20 @@ table.data-table {
   }
 }
 
+@media (min-width: 981px) and (max-width: 1580px) {
+  .topbar { gap: 14px; padding: 0 20px; }
+  .topbar-actions { gap: 8px; }
+  .utility-nav { gap: 2px; }
+  .project-selector select { max-width: 175px; }
+}
+@media (min-width: 981px) and (max-width: 1360px) {
+  .brand small, .health > span, .current-user span { display: none; }
+  .current-user, .health { width: 34px; padding: 0; justify-content: center; }
+}
+@media (min-width: 981px) and (max-width: 1170px) {
+  .utility-link span, .project-selector > span { display: none; }
+}
+
 @media (max-width: 980px) {
   .topbar {
     height: 60px;
@@ -5079,13 +5096,16 @@ table.data-table {
 
 .artifact-upload-toolbar {
   display: flex;
+  gap: 6px;
   justify-content: flex-start;
   margin: 18px 0 20px;
 }
 
 .artifact-upload-toolbar .command-button {
-  width: 100%;
-  justify-content: center;
+  min-width: 0;
+  flex: 1;
+  padding: 0 8px;
+  white-space: nowrap;
 }
 
 .artifact-bulk-toolbar {
@@ -5900,6 +5920,8 @@ table.data-table {
   transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms ease;
 }
 
+a.geometry-card { text-decoration: none; }
+
 .geometry-card-shell {
   position: relative;
   min-width: 0;
@@ -5975,7 +5997,7 @@ table.data-table {
 .geometry-frequency-status.is-present { color: var(--red); }
 .geometry-frequency-status.is-absent { color: var(--teal); }
 .geometry-frequency-status.is-unavailable { color: var(--ink-soft); }
-.geometry-card > code { display: block; padding: 0 13px 12px; color: var(--ink-soft); font-size: 9px; }
+.geometry-card > code { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0 13px 12px; color: var(--ink-soft); font-size: 9px; }
 .geometry-card-skeleton { height: 300px; padding: 0; pointer-events: none; }
 .geometry-card-skeleton > div { height: 210px; background: #dfe4df; animation: pulse 1.3s ease-in-out infinite alternate; }
 .geometry-card-skeleton > span { display: block; width: 70%; height: 10px; margin: 14px; background: #e4e9e4; }
@@ -6032,6 +6054,10 @@ table.data-table {
 .frame-list-runtime { color: var(--ink-soft); font-family: var(--mono); font-size: 10px; white-space: nowrap; }
 .frame-list-state { display: flex; align-items: center; gap: 7px; padding: 18px 10px; color: var(--ink-soft); font-size: 10px; }
 .frame-list-state.is-error { color: var(--danger); }
+.artifacts-table th, .artifacts-table td:nth-child(3) { white-space: nowrap; }
+.artifacts-table th, .artifacts-table td { padding-inline: 8px; }
+.artifact-name-button { max-width: 100%; }
+.artifacts-table .artifact-row td:nth-child(2) { min-width: 170px; }
 .artifact-row { cursor: pointer; }
 .artifact-row.is-expanded td { background: color-mix(in srgb, var(--teal-soft) 32%, var(--surface)); }
 .artifact-name-button { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 0; background: transparent; border: 0; color: inherit; text-align: left; cursor: pointer; }
@@ -7660,4 +7686,38 @@ a.export-action:hover {
     grid-template-columns: 82px minmax(0, 1fr);
     gap: 8px;
   }
+}
+
+.source-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--ink-soft);
+  font-size: 12px;
+}
+.source-links a {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--teal);
+  text-decoration: none;
+}
+.source-links a:hover, .source-links a[aria-current="page"] {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.artifact-source-links a[aria-current="true"] { font-weight: 650; }
+.artifact-source-links {
+  padding: 3px 0 0 24px;
+  font-size: 11px;
+}
+
+@media (max-width: 540px) {
+  .metrics-band { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+  .metrics-band > div { padding-inline: 4px; }
+  .metrics-band strong { font-size: clamp(10px, 3.1vw, 16px); }
+  .brand > span:last-child { display: none; }
 }

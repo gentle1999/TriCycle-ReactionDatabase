@@ -1,5 +1,7 @@
+import { scopeOrganization } from "@/browseScope";
 import type {
   ArtifactPreview,
+  WorkspaceSource,
   ArtifactBatchUploadAccepted,
   ArtifactSummary,
   CalculationFrameDetail,
@@ -290,6 +292,7 @@ async function requestBlobJson(path: string, body: unknown, signal?: AbortSignal
 function reactionAnalyticsPayload(options: ReactionQueryFilters): Record<string, unknown> {
   const filterExpression = reactionFilterExpression(options);
   return {
+    ...(options.daReactionCenter ? {da_reaction_center: true} : {}),
     project_id: options.projectId ?? null,
     filter_expression: filterExpression ? JSON.stringify(filterExpression) : null,
     has_activation_gibbs_free_energy: options.hasActivationGibbsFreeEnergy ?? null,
@@ -531,7 +534,38 @@ async function deleteArtifact(id: string, signal?: AbortSignal): Promise<void> {
   }
 }
 
+export interface WorkspaceEntry { key: string; sources: WorkspaceSource[]; frame?: CalculationFrameSummary }
+
+function workspaceUrl(resource: string, scope: string, params = new URLSearchParams()) {
+  const organizationId = scopeOrganization(scope);
+  if (organizationId) params.set("organization_id", organizationId);
+  return `/api/workspace/${resource}${params.size ? `?${params}` : ""}`;
+}
+
+function workspaceAnalyticsPayload(options: ReactionQueryFilters, organizationId?: string) {
+  const payload = reactionAnalyticsPayload(options);
+  delete payload.project_id;
+  return {...payload, organization_id: organizationId ?? null};
+}
+
 export const api = {
+  workspaceTotals: (target: { scope: string } | { projectId: string }, signal?: AbortSignal) =>
+    request<Record<"reactions" | "mappedReactions" | "geometries" | "artifacts" | "frames", number>>(
+      "scope" in target
+        ? workspaceUrl("totals", target.scope)
+        : `/api/workspace/totals?project_id=${encodeURIComponent(target.projectId)}`,
+      signal,
+    ),
+  workspaceUploads: (scope: string, offset: number, signal?: AbortSignal) =>
+    request<UploadBatchPage>(workspaceUrl("uploads", scope, new URLSearchParams({ offset: String(offset) })), signal),
+  workspaceSources: (resource: string, id: string, organizationId?: string, signal?: AbortSignal) =>
+    request<WorkspaceSource[]>(`/api/workspace/sources/${resource}/${encodeURIComponent(id)}?${new URLSearchParams(organizationId ? { organization_id: organizationId } : {})}`, signal),
+  workspaceCatalog: (resource: string, params: URLSearchParams, signal?: AbortSignal) =>
+    request<WorkspaceEntry[]>(`/api/workspace/catalog/${resource}?${params}`, signal),
+  workspaceStatistics: (options: ReactionQueryFilters, organizationId?: string, signal?: AbortSignal) =>
+    requestJson<MappedReactionThermodynamicStatistics>("/api/workspace/statistics", workspaceAnalyticsPayload(options, organizationId), signal),
+  workspaceExport: (options: ReactionQueryFilters, organizationId?: string, signal?: AbortSignal) =>
+    requestBlobJson("/api/workspace/export.csv", workspaceAnalyticsPayload(options, organizationId), signal),
   health: (signal?: AbortSignal) => request<HealthStatus>("/health/ready", signal),
   convertChemistryRepresentation: (
     body: { smiles?: string; molfile?: string },
@@ -623,16 +657,16 @@ export const api = {
     requestMutation<ProjectInvitationView>(`/api/auth/invitations/${encodeURIComponent(token)}/accept`, "POST", {}, signal),
   projectAudit: (id: string, options: { limit?: number; offset?: number } = {}, signal?: AbortSignal) =>
     request<AuditEventView[]>(`/api/projects/${encodeURIComponent(id)}/audit?limit=${options.limit ?? 50}&offset=${options.offset ?? 0}`, signal),
-  reactions: (options: ReactionQueryFilters & Partial<ReactionSort> & { limit?: number; offset?: number; includeTotals?: boolean; totalsOnly?: boolean } = {}, signal?: AbortSignal) => {
+  reactions: (options: ReactionQueryFilters & Partial<ReactionSort> & { scope?: string; limit?: number; offset?: number; includeTotals?: boolean; totalsOnly?: boolean } = {}, signal?: AbortSignal) => {
     const limit = options.limit ?? 50;
     const offset = options.offset ?? 0;
     if (options.filterExpression || options.hasCompatibilityEndpoints !== undefined
       || options.hasSingleEndpointFallback !== undefined || options.hasDualEndpointFallback !== undefined) {
       const filterExpression = reactionFilterExpression(options);
       return requestJson<LogicalReactionPage>(
-        "/api/logical_reaction_query_service/list_logical_reactions",
+        options.scope ? workspaceUrl("reactions", options.scope) : "/api/logical_reaction_query_service/list_logical_reactions",
         {
-          project_id: options.projectId ?? null,
+          ...(options.scope ? { da_reaction_center: options.daReactionCenter } : { project_id: options.projectId ?? null }),
           topology_id: null,
           reaction_key: null,
           label: null,
@@ -663,13 +697,12 @@ export const api = {
         signal,
       );
     }
-    return request<LogicalReactionPage>(
-      `/api/logical-reactions?${new URLSearchParams({
+    const params = {
         limit: String(limit),
         offset: String(offset),
         include_totals: String(options.includeTotals ?? false),
         totals_only: String(options.totalsOnly ?? false),
-        ...(options.projectId ? { project_id: options.projectId } : {}),
+        ...(!options.scope && options.projectId ? { project_id: options.projectId } : {}),
         ...(options.topologyId ? { topology_id: options.topologyId } : {}),
         ...(options.reactionClass ? { reaction_class: options.reactionClass } : {}),
         ...(options.reactionSmarts ? { reaction_smarts: options.reactionSmarts } : {}),
@@ -688,9 +721,12 @@ export const api = {
         ...(options.reactantProductChanged !== undefined ? { reactant_product_changed: String(options.reactantProductChanged) } : {}),
         ...(options.sortBy ? { sort_by: options.sortBy } : {}),
         ...(options.sortDirection ? { sort_direction: options.sortDirection } : {}),
-      })}`,
-      signal,
-    );
+    };
+    if (options.scope) {
+      return requestJson<LogicalReactionPage>(workspaceUrl("reactions", options.scope),
+        { ...params, da_reaction_center: options.daReactionCenter }, signal);
+    }
+    return request<LogicalReactionPage>(`/api/logical-reactions?${new URLSearchParams(params)}`, signal);
   },
   mappedReactionThermodynamics: (id: string, options: { projectId?: string } = {}, signal?: AbortSignal) =>
     request<MappedReactionThermodynamics>(
@@ -871,24 +907,30 @@ export const api = {
       })}`,
       signal,
     ),
-  artifacts: (options: Partial<ArtifactSort> & { artifactId?: string; artifactKind?: string; contentSha256?: string; originalFilenameContains?: string; projectId?: string; storageStatus?: string; ingestionStatus?: string; limit?: number; offset?: number; cursor?: string } = {}, signal?: AbortSignal) =>
-    request<Page<ArtifactSummary>>(
-      `/api/artifacts?${new URLSearchParams({
+  artifacts: (options: Partial<ArtifactSort> & { scope?: string; artifactId?: string; artifactKind?: string; contentSha256?: string; originalFilenameContains?: string; projectId?: string; storageStatus?: string; ingestionStatus?: string; limit?: number; offset?: number; cursor?: string } = {}, signal?: AbortSignal) => {
+    const params = {
         limit: String(options.limit ?? 50),
         offset: String(options.offset ?? 0),
         ...(options.artifactId ? { artifact_id: options.artifactId } : {}),
         ...(options.artifactKind ? { artifact_kind: options.artifactKind } : {}),
         ...(options.contentSha256 ? { content_sha256: options.contentSha256 } : {}),
         ...(options.originalFilenameContains ? { original_filename_contains: options.originalFilenameContains } : {}),
-        ...(options.projectId ? { project_id: options.projectId } : {}),
+        ...(!options.scope && options.projectId ? { project_id: options.projectId } : {}),
         ...(options.storageStatus ? { storage_status: options.storageStatus } : {}),
         ...(options.ingestionStatus ? { ingestion_status: options.ingestionStatus } : {}),
-        ...(options.cursor !== undefined ? { cursor: options.cursor } : {}),
+        ...(!options.scope && options.cursor !== undefined ? { cursor: options.cursor } : {}),
         ...(options.sortBy ? { sort_by: options.sortBy } : {}),
         ...(options.sortDirection ? { sort_direction: options.sortDirection } : {}),
-      })}`,
-      signal,
-    ),
+    };
+    if (options.scope) {
+      return requestJson<Page<ArtifactSummary> & { sources: Record<string, WorkspaceSource[]> }>(
+        workspaceUrl("artifacts", options.scope), params, signal,
+      ).then(({ items, page, sources }) => ({
+        page, items: items.map(item => ({ ...item, sources: sources[item.content_sha256] })),
+      }));
+    }
+    return request<Page<ArtifactSummary>>(`/api/artifacts?${new URLSearchParams(params)}`, signal);
+  },
   artifact: (id: string, options: { projectId?: string } = {}, signal?: AbortSignal) =>
     request<ArtifactSummary>(
       `/api/artifacts/${encodeURIComponent(id)}${options.projectId ? `?project_id=${encodeURIComponent(options.projectId)}` : ""}`,
@@ -902,13 +944,13 @@ export const api = {
       signal,
     ) as Promise<ArtifactSummary>,
   geometries: (
-    options: GeometryQueryFilters & Partial<GeometrySort> & { limit?: number; offset?: number } = {},
+    options: GeometryQueryFilters & Partial<GeometrySort> & { scope?: string; limit?: number; offset?: number } = {},
     signal?: AbortSignal,
   ) =>
     requestJson<Page<GeometrySummary>>(
-      "/api/geometry_query_service/list_geometries",
+      options.scope ? workspaceUrl("geometries", options.scope) : "/api/geometry_query_service/list_geometries",
       {
-        project_id: options.projectId ?? null,
+        project_id: options.scope ? undefined : options.projectId ?? null,
         topology_id: options.topologyId ?? null,
         geometry_hash: options.geometryHash ?? null,
         internal_coordinate_hash: options.internalCoordinateHash ?? null,

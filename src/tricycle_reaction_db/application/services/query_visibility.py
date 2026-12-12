@@ -74,6 +74,13 @@ class QueryVisibilityScope:
     unrestricted: bool = False
     requested_project_id: UUID | None = None
     requested_project_permitted: bool = False
+    workspace: bool = False
+
+    def owns(self, column: Any) -> Any:
+        # Match only the authorized owners selected for this catalog request.
+        if self.workspace:
+            return column.in_(self.project_ids)
+        return column == self.requested_project_id
 
     @property
     def is_authenticated(self) -> bool:
@@ -100,7 +107,7 @@ class QueryVisibilityScope:
 
         return (
             not self.unrestricted
-            and self.requested_project_id is not None
+            and (self.requested_project_id is not None or self.workspace)
             and self.requested_project_permitted
         )
 
@@ -112,9 +119,9 @@ class QueryVisibilityScope:
         artifact_visibility = col(artifact_model.visibility)
         if self.unrestricted:
             return true()
-        if self.requested_project_id is not None:
+        if self.requested_project_id is not None or self.workspace:
             requested_project_artifacts = and_(
-                artifact_project_id == self.requested_project_id,
+                self.owns(artifact_project_id),
                 artifact_storage_status != StorageStatus.RETIRED,
             )
             if self.requested_project_permitted:
@@ -149,10 +156,10 @@ class QueryVisibilityScope:
         artifact_storage_status = col(artifact_model.storage_status)
         if self.unrestricted:
             return true()
-        if self.requested_project_id is None or not self.requested_project_permitted:
+        if not self.uses_project_owned_fast_path:
             return false()
         return and_(
-            artifact_project_id == self.requested_project_id,
+            self.owns(artifact_project_id),
             artifact_storage_status != StorageStatus.RETIRED,
         )
 
@@ -289,12 +296,12 @@ def visible_frame_ids(scope: QueryVisibilityScope) -> Any:
                 col(CalculationFrame.topology_derivation_id) == col(MolecularTopologyDerivation.id),
             )
             .where(
-                col(ArtifactFile.project_id) == scope.requested_project_id,
+                scope.owns(col(ArtifactFile.project_id)),
                 col(ArtifactFile.storage_status) != StorageStatus.RETIRED,
                 visible_calculation_frame_ingestion_predicate(),
                 col(ParseRevision.status) == ParseStatus.SUCCEEDED,
-                col(Geometry.project_id) == scope.requested_project_id,
-                col(MolecularTopologyDerivation.project_id) == scope.requested_project_id,
+                col(Geometry.project_id) == col(ArtifactFile.project_id),
+                col(MolecularTopologyDerivation.project_id) == col(ArtifactFile.project_id),
                 col(CalculationFrame.geometry_id).is_not(None),
             )
         )
@@ -424,8 +431,8 @@ def visible_geometry_ids(scope: QueryVisibilityScope) -> Any:
                 col(Geometry.id) == col(ProjectGeometryCatalog.geometry_id),
             )
             .where(
-                col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
-                col(Geometry.project_id) == scope.requested_project_id,
+                scope.owns(col(ProjectGeometryCatalog.project_id)),
+                scope.owns(col(Geometry.project_id)),
             )
         )
     return (
@@ -496,7 +503,7 @@ def _project_geometry_catalog_source_is_visible(
     geometry = aliased(Geometry, name="visibility_project_catalog_geometry")
     catalog = aliased(ProjectGeometryCatalog, name="visibility_project_catalog")
     predicates = [
-        col(catalog.project_id) == scope.requested_project_id,
+        col(catalog.project_id) == col(geometry.project_id),
         col(catalog.geometry_id) == geometry_id,
         col(geometry.id) == col(catalog.geometry_id),
         _derived_project_owner_is_visible(scope, col(geometry.project_id)),
@@ -818,9 +825,9 @@ def _derived_project_owner_is_visible(scope: QueryVisibilityScope, project_id: A
 
     if scope.unrestricted:
         return true()
-    if scope.requested_project_id is None or not scope.requested_project_permitted:
+    if not scope.uses_project_owned_fast_path:
         return false()
-    return project_id == scope.requested_project_id
+    return scope.owns(project_id)
 
 
 def _protocol_project_is_visible(
@@ -860,7 +867,7 @@ def _derived_id_is_visible(scope: QueryVisibilityScope, model: Any, id_column: A
         project_column = getattr(getattr(id_column, "table", None), "c", None)
         project_column = getattr(project_column, "project_id", None)
         if project_column is not None:
-            return project_column == scope.requested_project_id
+            return scope.owns(project_column)
     return id_column.in_(
         select(col(model.id))
         .where(_derived_project_owner_is_visible(scope, col(model.project_id)))
@@ -884,14 +891,14 @@ def _requested_project_owner_is_visible(scope: QueryVisibilityScope, id_column: 
     without introducing a second base table into the statement.
     """
 
-    if scope.unrestricted or scope.requested_project_id is None:
+    if scope.unrestricted or (scope.requested_project_id is None and not scope.workspace):
         return true()
     table = getattr(id_column, "table", None)
     columns = getattr(table, "c", None)
     project_column = getattr(columns, "project_id", None)
     if project_column is None:
         return true()
-    return project_column == scope.requested_project_id
+    return scope.owns(project_column)
 
 
 def artifact_id_is_visible(scope: QueryVisibilityScope, artifact_id: Any) -> Any:
@@ -944,12 +951,12 @@ def _frame_source_is_visible(scope: QueryVisibilityScope, frame_id: Any) -> Any:
             .join(derivation, col(frame.topology_derivation_id) == col(derivation.id))
             .where(
                 col(frame.id) == frame_id,
-                col(artifact.project_id) == scope.requested_project_id,
+                scope.owns(col(artifact.project_id)),
                 col(artifact.storage_status) != StorageStatus.RETIRED,
                 visible_calculation_frame_ingestion_predicate(frame, revision, ingestion),
                 col(revision.status) == ParseStatus.SUCCEEDED,
-                col(geometry.project_id) == scope.requested_project_id,
-                col(derivation.project_id) == scope.requested_project_id,
+                col(geometry.project_id) == col(artifact.project_id),
+                col(derivation.project_id) == col(artifact.project_id),
                 col(frame.geometry_id).is_not(None),
             )
             .exists()
@@ -1154,12 +1161,12 @@ def _profile_state_is_visible(
                 )
                 .where(
                     col(CalculationFrame.id) == frame_id,
-                    col(ArtifactFile.project_id) == scope.requested_project_id,
+                    scope.owns(col(ArtifactFile.project_id)),
                     col(ArtifactFile.storage_status) != StorageStatus.RETIRED,
                     ingestion_is_visible,
                     col(ParseRevision.status) == ParseStatus.SUCCEEDED,
-                    col(Geometry.project_id) == scope.requested_project_id,
-                    col(MolecularTopologyDerivation.project_id) == scope.requested_project_id,
+                    col(Geometry.project_id) == col(ArtifactFile.project_id),
+                    col(MolecularTopologyDerivation.project_id) == col(ArtifactFile.project_id),
                 )
                 .correlate(profile)
                 .exists()
@@ -1284,14 +1291,14 @@ def thermodynamic_profile_is_visible(
             # from mapped_reaction_has_thermodynamic_profile().  Reuse its
             # already-correlated project column instead of introducing a
             # second mapped_reaction scan inside every profile row.
-            parent_is_owned = mapped_reaction_table == scope.requested_project_id
+            parent_is_owned = scope.owns(mapped_reaction_table)
         else:
             parent_is_owned = (
                 select(1)
                 .select_from(MappedReaction)
                 .where(
                     col(MappedReaction.id) == col(profile.mapped_reaction_id),
-                    col(MappedReaction.project_id) == scope.requested_project_id,
+                    scope.owns(col(MappedReaction.project_id)),
                 )
                 .correlate(profile)
                 .exists()
@@ -1534,7 +1541,7 @@ def formula_id_is_visible(scope: QueryVisibilityScope, formula_id: Any) -> Any:
     if scope.uses_project_owned_fast_path:
         return formula_id.in_(
             select(col(MolecularFormula.id)).where(
-                col(MolecularFormula.project_id) == scope.requested_project_id,
+                scope.owns(col(MolecularFormula.project_id)),
             )
         )
     return formula_id.in_(
@@ -1621,7 +1628,7 @@ def _mapped_reaction_ids_with_calculations(
         return statement.join(
             ProjectGeometryCatalog,
             and_(
-                col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
+                scope.owns(col(ProjectGeometryCatalog.project_id)),
                 col(ProjectGeometryCatalog.geometry_id)
                 == col(MappedReactionNodeGeometry.geometry_id),
                 col(ProjectGeometryCatalog.has_thermodynamic_property),
@@ -1698,7 +1705,7 @@ def _mapped_reaction_id_has_project_source(
         .join(
             ProjectGeometryCatalog,
             and_(
-                col(ProjectGeometryCatalog.project_id) == scope.requested_project_id,
+                scope.owns(col(ProjectGeometryCatalog.project_id)),
                 col(ProjectGeometryCatalog.geometry_id)
                 == col(MappedReactionNodeGeometry.geometry_id),
                 col(ProjectGeometryCatalog.has_thermodynamic_property),
@@ -1735,7 +1742,7 @@ def _mapped_reaction_id_has_project_source(
         )
         .where(
             col(TransitionStateInference.mapped_reaction_id) == mapped_reaction_id,
-            col(ArtifactFile.project_id) == scope.requested_project_id,
+            scope.owns(col(ArtifactFile.project_id)),
             col(ArtifactFile.storage_status) != StorageStatus.RETIRED,
             col(ParseRevision.status) == ParseStatus.SUCCEEDED,
             col(TransitionStateInference.status) == TransitionStateInferenceStatus.SUCCEEDED,
@@ -2101,8 +2108,8 @@ def _mapped_reaction_parent_is_project_owned(
         .join(logical, col(mapped.logical_reaction_id) == col(logical.id))
         .where(
             col(mapped.id) == mapped_reaction_id,
-            col(mapped.project_id) == scope.requested_project_id,
-            col(logical.project_id) == scope.requested_project_id,
+            scope.owns(col(mapped.project_id)),
+            col(logical.project_id) == col(mapped.project_id),
         )
         .exists()
     )
@@ -2177,7 +2184,9 @@ def logical_reaction_id_is_visible(scope: QueryVisibilityScope, logical_reaction
             .select_from(mapped_reaction)
             .where(
                 col(mapped_reaction.logical_reaction_id) == logical_reaction_id,
-                col(mapped_reaction.project_id) == scope.requested_project_id,
+                col(mapped_reaction.project_id) == col(LogicalReaction.project_id)
+                if scope.workspace
+                else scope.owns(col(mapped_reaction.project_id)),
             )
             .exists(),
         )

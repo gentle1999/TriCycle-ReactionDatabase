@@ -94,6 +94,35 @@ hardware-dependent and are not cross-host CI thresholds. See the
 [`real_world_batch_256` corpus](../../tests/fixtures/real_world_batch_256/README.md) and
 [`real_world_extremes`](../../tests/fixtures/real_world_extremes/README.md).
 
+## Cross-project browsing and parse reuse
+
+The scope selector offers a single project, an organization, or all readable projects. The file and frame catalogs group visible sources for the same content or parse result. Each source link opens the original project record. Reactions, geometries, statistics and exports retain project attribution. Uploads and background export jobs require a target project.
+
+Workspace frames group shared results by file position and sort by the earliest visible frame ID. Migration `0066_frame_buckets` records positions by revision, completeness and 40-bit frame ID prefix. Migration `0068_frame_catalog_slices` uses those records to populate `frame_catalog_slice` and a GIN trigram index for names and result identifiers. The backfill allows reads and pauses writes on the source tables. Positions in a slice have identical ordered project, label and bucket lists. Statement triggers refresh the affected files’ old and new parse groups, including their shared sources, within the write transaction. Editing notes alone leaves the index unchanged.
+
+Each request picks the first readable source and verifies search hits against readable aliases. For the fixed terms from `0070`, API processes retain up to 32 nearby page windows keyed by readable projects, search term, offset block and the transaction counter from `0067_frame_catalog_epoch`. Following a change the next request seeks directly in the persistent index. Offsets, frames and sources use one consistent database snapshot.
+
+Migration `0069_frame_number_index` precomputes decimal substring and prefix counts per distinct list of frame positions. A search for `21` matches names, keys and positions containing those digits. The position part of `/21` matches a decimal prefix. Leading zeros are significant and a position counts once even if the digits repeat. Triggers populate missing patterns when slices are inserted or updated. The dictionary retains reusable numeric patterns without source metadata. Only current readable slices can contribute matches.
+
+Migration `0070_frame_catalog_rank` precomputes two levels of hit counts for unfiltered pages, one to three decimal digits, corresponding position prefixes such as `/21` and ` · 21`, and `.log`. A parent covers up to 256 child blocks, each spanning up to 256 ID buckets. Page seeks combine parent counts for the current permissions and expand only overlapping blocks.
+
+Each count records the candidate project, preceding projects and any matching alias owners. A name or key match adds only positions that the number search missed. Changes to project permissions take effect without rebuilding the counts. The migration builds from a snapshot and locks slice writes for the final reconciliation, index creation and trigger installation. Subsequent inserts, changes and removals adjust affected counters at both levels within the same transaction.
+
+Migration `0074_frame_search_counts` precomputes cumulative hit counts for longer numbers and arbitrary text. A range spans 4096 adjacent ID buckets. Dense ranges split after about 4096 candidate sources, keeping each bucket intact. Each range has two indexes under one version.
+
+- Each possible first readable project is indexed with its predecessors and the owners of matching aliases. Sorted filename and key suffixes carry cumulative weights. Subtracting the longest common prefix of adjacent suffixes from the same slice removes repeated occurrences. Reversed fields account for matches that continue into a frame number. Exact corrections remove overlap with literal matches.
+- A query selects the counts allowed by the current permissions and subtracts two cumulative values found by binary search to skip each range. Cost still depends on the number of ranges visited and distinct ownership combinations. Only segments intersecting the page expand the `0073_frame_text_index` postings to verify full literals and merge target buckets. Field boundaries cannot create a match.
+
+The index covers all sources independently of search history. The former `0071` hash partitions and `0072` term directories remain for older APIs during upgrades. The API reuses the ordered block versions from `0072`. Writes mark affected old and new ranges and clear their `frame_search_block.payload` in the same transaction. Relative counts in later ranges stay valid. The API checks on startup and every five seconds, builds only missing ranges and rechecks their versions before publication. Queries can build pending ranges immediately in the same repeatable-read snapshot as the page.
+
+Measure compressed bytes with `SELECT sum(octet_length(payload)) FROM frame_search_block WHERE shift = 12`. The API maps anonymous files read-only on the Compose `frame-index` volume. They are released when the process exits. Allow disk space for one uncompressed copy per process plus overlapping old and new ranges during refresh. Outside Compose, set `TRICYCLE_FRAME_INDEX_DIRECTORY` to a writable disk directory or use the system temporary directory by default.
+
+Migration `0065_revision_frame_counts` creates `parse_revision_frame_count` to track persisted and complete frames per revision. The backfill scans calculation frames once and allows reads while pausing frame writes. Statement triggers maintain these counts thereafter. Both the overview and the frame list check current file, revision and ingestion status. Only complete frames count for partial ingestions. The list pages frame IDs by filename, file frame index and revision ID before loading details. At offsets of 10,000 or more, unfiltered project queries use cumulative visible counts by filename to locate the files on the page. All files with the same name stay together until the final sort. A single file uses revision number and file frame index.
+
+Alembic migration `0064_shared_parse` reconciles historical successful revisions using source content, parser provenance, configuration and result hashes. It also interns identical NPY bytes while retaining project-local revision, frame and source IDs. Allow database space and maintenance time for rewriting scientific arrays and frame coordinates. Upgrade the API and upload workers together with the schema.
+
+Apply the migration with `uv run alembic upgrade head`. Pre-migration revisions have no replayable snapshot. The first subsequent parse of a legacy input creates one for reuse across projects under the same settings. Failed parses can be retried.
+
 ## Authentication and API
 
 Development defaults to `TRICYCLE_AUTH_MODE=development` and requires
@@ -627,7 +656,7 @@ The Makefile equivalents are `IMPORT_INCLUDE_SUFFIXES`,
 
 ## Dependency Upgrades
 
-MolOP `>=0.2.21,<0.3` and MolGR `>=0.1.8` are installed from PyPI. MolOP's unified
+MolOP `>=0.2.22,<0.3` and MolGR `>=0.1.12` are installed from PyPI. MolOP's unified
 file- and frame-level `comments` containers are persisted in
 `ParseRevision.comments` and `CalculationFrame.comments`; artifact and frame
 detail pages expose them as read-only parsed provenance, separate from editable
@@ -646,12 +675,13 @@ make check
 make test-db
 ```
 
-### MolOP 0.2.21 adaptation contract
+### MolOP 0.2.22 adaptation contract
 
-The lockfile selects `0.2.21`. Upstream still exports
-`molop-calculation-export-v1`; our mapping is `molop-calculation-mapping-v3`
+The lockfile selects `0.2.22`. Upstream still exports
+`molop-calculation-export-v1`; our mapping is `molop-calculation-mapping-v4`
 and array metadata uses `molop-array-source-v2`. Revision identity includes
 both the upstream version and mapping version.
+Mapping v4 preserves trusted MolGR stereo markers. Shared parse keys include the mapping version, so the first import under v4 recomputes the snapshot and existing revisions retain their original provenance.
 The mapping version is also stored in
 `parser_provenance.tricycle_ingestion_mapping_version` and exposed as
 `ingestion_mapping_version` in revision queries; legacy records return null.

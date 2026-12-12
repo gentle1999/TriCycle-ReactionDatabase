@@ -116,6 +116,7 @@ class ReactionThermodynamicAnalyticsQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_id: UUID = Field(description="Internal database project ID used as the data scope.")
+    da_reaction_center: bool = False
     filter_expression: str | None = Field(
         default=None,
         description=(
@@ -756,6 +757,7 @@ async def query_mapped_reaction_thermodynamic_statistics(
     try:
         return await ReactionThermodynamicAnalyticsService.statistics(
             project_id=query.project_id,
+            da_reaction_center=query.da_reaction_center,
             filter_expression=query.filter_expression,
             has_activation_gibbs_free_energy=query.has_activation_gibbs_free_energy,
             has_reaction_gibbs_free_energy=query.has_reaction_gibbs_free_energy,
@@ -812,6 +814,7 @@ async def export_filtered_mapped_reaction_thermodynamics(
     try:
         stream = await ReactionThermodynamicAnalyticsService.export_csv(
             project_id=query.project_id,
+            da_reaction_center=query.da_reaction_center,
             filter_expression=query.filter_expression,
             has_activation_gibbs_free_energy=query.has_activation_gibbs_free_energy,
             has_reaction_gibbs_free_energy=query.has_reaction_gibbs_free_energy,

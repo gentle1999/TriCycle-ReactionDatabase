@@ -53,6 +53,7 @@ _MOLECULE_QUERY_PATHS = {
     "/api/topologies",
     "/api/topologies/search",
     "/api/chemistry/representations",
+    "/api/workspace/geometries",
     "/api/chemistry/reactions",
     "/api/chemistry/reactions/validate",
 }
@@ -85,7 +86,16 @@ def _is_read_request(method: str, path: str) -> bool:
     if method == "GET":
         return True
     return method == "POST" and (
-        path in {"/graphql", "/graphql-playground"}
+        path
+        in {
+            "/graphql",
+            "/graphql-playground",
+            "/api/workspace/statistics",
+            "/api/workspace/reactions",
+            "/api/workspace/artifacts",
+            "/api/workspace/geometries",
+            "/api/workspace/export.csv",
+        }
         or (path.startswith("/api/") and "_query_service/" in path)
     )
 

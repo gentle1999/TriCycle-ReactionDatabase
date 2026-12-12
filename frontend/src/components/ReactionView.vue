@@ -18,6 +18,7 @@ const props = defineProps<{
   loading: boolean;
   querying: boolean;
   projectId: string | null;
+  projectNames?: Map<string, string>;
   total: number;
   mappedReactionTotal?: number;
   transitionStateTotal?: number;
@@ -87,6 +88,7 @@ function selectedEnergyFilters(): ReactionQueryFilters {
   const minimumMappedCount = mappedReactionCountValue(minimumMappedReactionCount.value);
   const maximumMappedCount = mappedReactionCountValue(maximumMappedReactionCount.value);
   return {
+    daReactionCenter: props.queryFilters.daReactionCenter,
     hasCompatibilityEndpoints: compatibilityFilter.value === "any" ? true
       : compatibilityFilter.value === "none" ? false : undefined,
     hasSingleEndpointFallback: compatibilityFilter.value === "single" ? true : undefined,
@@ -297,6 +299,10 @@ onBeforeUnmount(() => {
           <span><strong>含有反应自由能</strong><small>仅保留有 ΔG 数据的反应路径。</small></span>
         </label>
       </div>
+      <label v-if="projectNames" class="toggle-filter">
+        <input type="checkbox" :checked="queryFilters.daReactionCenter" @change="emit('applyFilters', { ...queryFilters, daReactionCenter: ($event.target as HTMLInputElement).checked })">
+        <span><strong>DA 反应中心</strong><small>仅保留匹配 DA 反应中心的路径。</small></span>
+      </label>
       <label class="filter-select-field reaction-change-filter">
         <span>前后体拓扑</span>
         <select v-model="reactantProductChanged" aria-label="前后体拓扑是否发生变化" @change="applyOuterEnergyFilters">
@@ -380,7 +386,8 @@ onBeforeUnmount(() => {
         <template v-for="item in reactions" :key="item.id">
           <ReactionPathCard
             :reaction="item"
-            :project-id="projectId"
+            :project-id="item.project_id ?? projectId"
+            :project-name="item.project_id ? projectNames?.get(item.project_id) : undefined"
           />
         </template>
       </div>

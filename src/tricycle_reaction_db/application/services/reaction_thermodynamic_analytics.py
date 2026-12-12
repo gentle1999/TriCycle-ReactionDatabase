@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, false, func, or_, select
 from sqlalchemy.orm import Session as SASession
 from sqlmodel import Session, col
 
@@ -19,6 +19,7 @@ from tricycle_reaction_db.application.dtos import (
     ThermodynamicDistributionCategory,
     ThermodynamicScatterPoint,
 )
+from tricycle_reaction_db.application.services.da_reaction_center import da_center_predicate
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
     format_composite_level_of_theory,
 )
@@ -27,6 +28,7 @@ from tricycle_reaction_db.application.services.queries import (
     logical_reaction_filter_expression_predicate,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
+    QueryVisibilityScope,
     mapped_reaction_id_is_visible,
     query_visibility_scope,
     thermodynamic_profile_is_visible,
@@ -70,15 +72,19 @@ async def _profile_predicate(
     session: Any,
     scope: Any,
     *,
+    da_reaction_center: bool = False,
     filter_expression: str | None = None,
     has_activation_gibbs_free_energy: bool | None = None,
     has_reaction_gibbs_free_energy: bool | None = None,
 ) -> Any:
     profile = MappedReactionThermodynamicProfile
     mapped_visibility = mapped_reaction_id_is_visible(scope, col(MappedReaction.id))
-    profile_visibility = thermodynamic_profile_is_visible(scope, profile)
+    profile_visibility = thermodynamic_profile_is_visible(
+        scope, profile, mapped_reaction_id=col(MappedReaction.id)
+    )
     if (
         filter_expression is None
+        and not da_reaction_center
         and not has_activation_gibbs_free_energy
         and not has_reaction_gibbs_free_energy
     ):
@@ -86,7 +92,23 @@ async def _profile_predicate(
 
     predicates: list[Any] = [mapped_visibility, profile_visibility]
     structure_predicates: list[Any] = []
+    center_only = False
     if filter_expression is not None:
+        if len(filter_expression) > get_settings().runtime.structure_query_max_characters:
+            raise ValueError("filter_expression exceeds the configured character budget")
+        try:
+            expression = json.loads(filter_expression)
+        except ValueError as exc:
+            raise ValueError("filter_expression must contain valid JSON") from exc
+        center_only = (
+            isinstance(expression, dict)
+            and set(expression) == {"field", "value"}
+            and expression["field"] == "da_reaction_center"
+            and expression["value"] is True
+        )
+    if center_only or da_reaction_center:
+        predicates.append(await da_center_predicate(session, mapped_visibility))
+    if filter_expression is not None and not center_only:
         predicates.append(
             logical_reaction_filter_expression_predicate(
                 filter_expression,
@@ -185,59 +207,71 @@ class ReactionThermodynamicAnalyticsService:
     async def statistics(
         project_id: UUID,
         *,
+        da_reaction_center: bool = False,
         filter_expression: str | None = None,
         has_activation_gibbs_free_energy: bool | None = None,
         has_reaction_gibbs_free_energy: bool | None = None,
     ) -> MappedReactionThermodynamicStatistics:
         scope = await query_visibility_scope(project_id=project_id)
+        return await ReactionThermodynamicAnalyticsService.scoped_statistics(
+            [scope],
+            da_reaction_center=da_reaction_center,
+            filter_expression=filter_expression,
+            has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
+            has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,
+        )
+
+    @staticmethod
+    def csv_header() -> str:
+        return ",".join(_PROFILE_COLUMNS) + "\n"
+
+    @staticmethod
+    async def scoped_statistics(
+        scopes: list[QueryVisibilityScope],
+        *,
+        da_reaction_center: bool = False,
+        filter_expression: str | None = None,
+        has_activation_gibbs_free_energy: bool | None = None,
+        has_reaction_gibbs_free_energy: bool | None = None,
+    ) -> MappedReactionThermodynamicStatistics:
         profile = MappedReactionThermodynamicProfile
         async with session_factory() as session:
-            predicate = await _profile_predicate(
-                session,
-                scope,
-                filter_expression=filter_expression,
-                has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
-                has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,
-            )
-            mapped_count = int(
-                (
-                    await session.execute(
-                        select(func.count(func.distinct(col(profile.mapped_reaction_id))))
-                        .select_from(profile)
-                        .join(
-                            MappedReaction,
-                            col(MappedReaction.id) == col(profile.mapped_reaction_id),
-                        )
-                        .where(predicate)
-                    )
-                ).scalar_one()
-            )
-            aggregate = (
-                await session.execute(
-                    select(
-                        func.count(col(profile.id)),
-                        func.count(col(profile.activation_gibbs_free_energy_kcal_mol)),
-                        func.count(col(profile.reaction_gibbs_free_energy_kcal_mol)),
-                        func.count(col(profile.activation_gibbs_free_energy_kcal_mol)).filter(
-                            col(profile.reaction_gibbs_free_energy_kcal_mol).is_not(None)
-                        ),
-                    )
-                    .select_from(profile)
-                    .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
-                    .where(predicate)
+            predicates = [
+                await _profile_predicate(
+                    session,
+                    scope,
+                    da_reaction_center=da_reaction_center,
+                    filter_expression=filter_expression,
+                    has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
+                    has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,
                 )
-            ).one()
-            profile_count = int(aggregate[0])
-            activation_count = int(aggregate[1])
-            reaction_count = int(aggregate[2])
-            complete_count = int(aggregate[3])
-            bounds = (
+                for scope in scopes
+            ]
+            predicate = or_(false(), *predicates)
+            activation = col(profile.activation_gibbs_free_energy_kcal_mol)
+            reaction = col(profile.reaction_gibbs_free_energy_kcal_mol)
+            (
+                mapped_count,
+                profile_count,
+                activation_count,
+                reaction_count,
+                complete_count,
+                activation_min,
+                activation_max,
+                reaction_min,
+                reaction_max,
+            ) = (
                 await session.execute(
                     select(
-                        func.min(col(profile.activation_gibbs_free_energy_kcal_mol)),
-                        func.max(col(profile.activation_gibbs_free_energy_kcal_mol)),
-                        func.min(col(profile.reaction_gibbs_free_energy_kcal_mol)),
-                        func.max(col(profile.reaction_gibbs_free_energy_kcal_mol)),
+                        func.count(func.distinct(col(profile.mapped_reaction_id))),
+                        func.count(),
+                        func.count(activation),
+                        func.count(reaction),
+                        func.count(activation).filter(reaction.is_not(None)),
+                        func.min(activation),
+                        func.max(activation),
+                        func.min(reaction),
+                        func.max(reaction),
                     )
                     .select_from(profile)
                     .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
@@ -247,15 +281,15 @@ class ReactionThermodynamicAnalyticsService:
             activation_histogram = await _histogram(
                 session,
                 column=col(profile.activation_gibbs_free_energy_kcal_mol),
-                minimum=float(bounds[0]) if bounds[0] is not None else None,
-                maximum=float(bounds[1]) if bounds[1] is not None else None,
+                minimum=float(activation_min) if activation_min is not None else None,
+                maximum=float(activation_max) if activation_max is not None else None,
                 predicate=predicate,
             )
             reaction_histogram = await _histogram(
                 session,
                 column=col(profile.reaction_gibbs_free_energy_kcal_mol),
-                minimum=float(bounds[2]) if bounds[2] is not None else None,
-                maximum=float(bounds[3]) if bounds[3] is not None else None,
+                minimum=float(reaction_min) if reaction_min is not None else None,
+                maximum=float(reaction_max) if reaction_max is not None else None,
                 predicate=predicate,
             )
             level_rows = (
@@ -286,6 +320,7 @@ class ReactionThermodynamicAnalyticsService:
                     select(
                         col(MappedReaction.id),
                         col(MappedReaction.mapped_reaction_smiles),
+                        col(MappedReaction.project_id),
                         col(profile.activation_gibbs_free_energy_kcal_mol),
                         col(profile.reaction_gibbs_free_energy_kcal_mol),
                     )
@@ -329,10 +364,11 @@ class ReactionThermodynamicAnalyticsService:
                 ThermodynamicScatterPoint(
                     mapped_reaction_id=mapped_id,
                     mapped_reaction_smiles=smiles,
+                    project_id=owner,
                     activation_gibbs_free_energy_kcal_mol=float(activation),
                     reaction_gibbs_free_energy_kcal_mol=float(reaction),
                 )
-                for mapped_id, smiles, activation, reaction in scatter_rows
+                for mapped_id, smiles, owner, activation, reaction in scatter_rows
             ],
         )
 
@@ -340,6 +376,7 @@ class ReactionThermodynamicAnalyticsService:
     async def export_csv(
         project_id: UUID,
         *,
+        da_reaction_center: bool = False,
         filter_expression: str | None = None,
         has_activation_gibbs_free_energy: bool | None = None,
         has_reaction_gibbs_free_energy: bool | None = None,
@@ -358,6 +395,7 @@ class ReactionThermodynamicAnalyticsService:
             predicate = await _profile_predicate(
                 session,
                 scope,
+                da_reaction_center=da_reaction_center,
                 filter_expression=filter_expression,
                 has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
                 has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,

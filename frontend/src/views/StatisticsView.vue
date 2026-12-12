@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Download, ListFilter, RefreshCw, RotateCcw, Search } from "@lucide/vue";
-import { keepPreviousData, useQuery } from "@tanstack/vue-query";
+import { useQuery } from "@tanstack/vue-query";
 import type { EChartsOption } from "echarts";
 import { BarChart, ScatterChart } from "echarts/charts";
 import {
@@ -42,6 +42,7 @@ const currentProjectId = projectContext.currentProjectId;
 const currentProject = projectContext.currentProject;
 const navigationQuery = computed(() => withoutAccessState(route.query));
 const downloading = ref(false);
+const daCenter = ref(false);
 const downloadError = ref("");
 const filters = ref<ReactionQueryFilters>({});
 const quickReactionInput = ref("");
@@ -55,6 +56,7 @@ const hoveredScatterDatum = ref<ScatterDatum | null>(null);
 
 const appliedFilters = computed<ReactionQueryFilters>(() => ({
   ...filters.value,
+  daReactionCenter: daCenter.value,
   ...(currentProjectId.value ? { projectId: currentProjectId.value } : {}),
 }));
 const activeFilterCount = computed(() => (
@@ -78,14 +80,16 @@ interface ScatterEvent {
 }
 
 const statistics = useQuery({
-  queryKey: computed(() => ["thermodynamic-statistics", appliedFilters.value]),
-  queryFn: ({ signal }) => api.mappedReactionThermodynamicStatistics(
+  queryKey: computed(() => ["thermodynamic-statistics", appliedFilters.value, projectContext.browseScope.value, projectContext.scopedProjects.value.map(p => p.project_id)]),
+  queryFn: ({ signal }) => projectContext.browseScope.value
+    ? api.workspaceStatistics(appliedFilters.value, projectContext.organizationId.value, signal)
+    : api.mappedReactionThermodynamicStatistics(
     appliedFilters.value,
     signal,
   ),
-  enabled: computed(() => currentProjectId.value !== null),
+  enabled: computed(() => Boolean(projectContext.browseScope.value || currentProjectId.value)),
   staleTime: 60_000,
-  placeholderData: keepPreviousData,
+
 });
 
 const errorMessage = computed(() => {
@@ -154,7 +158,7 @@ function scatterDatum(point: ThermodynamicScatterPoint): ScatterDatum {
     detailHref: router.resolve({
       name: "mapped-reaction-detail",
       params: { mappedReactionId: point.mapped_reaction_id },
-      query: navigationQuery.value,
+      query: {...navigationQuery.value, project_id: point.project_id ?? currentProjectId.value},
     }).href,
   };
 }
@@ -210,11 +214,7 @@ function openHoveredScatterPoint(): void {
   // series click event for an axis-only hit.
   const data = hoveredScatterDatum.value;
   if (!data) return;
-  void router.push({
-    name: "mapped-reaction-detail",
-    params: { mappedReactionId: data.mappedReactionId },
-    query: navigationQuery.value,
-  });
+  void router.push(data.detailHref);
 }
 
 const scatterOption = computed<EChartsOption>(() => {
@@ -392,6 +392,7 @@ function applyAdvancedFilter(nextFilters: ReactionQueryFilters): void {
 }
 
 function clearFilters(): void {
+  daCenter.value = false;
   quickReactionInput.value = "";
   hasActivationGibbsFreeEnergy.value = false;
   hasReactionGibbsFreeEnergy.value = false;
@@ -402,11 +403,11 @@ function clearFilters(): void {
 }
 
 async function downloadExport(): Promise<void> {
-  if (!currentProjectId.value || downloading.value) return;
+  if ((!currentProjectId.value && !projectContext.browseScope.value) || downloading.value) return;
   downloading.value = true;
   downloadError.value = "";
   try {
-    const blob = await api.mappedReactionThermodynamicExport(appliedFilters.value);
+    const blob = projectContext.browseScope.value ? await api.workspaceExport(appliedFilters.value, projectContext.organizationId.value) : await api.mappedReactionThermodynamicExport(appliedFilters.value);
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
@@ -429,9 +430,9 @@ async function downloadExport(): Promise<void> {
       <div>
         <span class="eyebrow">REACTION PATH ANALYTICS</span>
         <h1>反应路径分布统计</h1>
-        <p>{{ currentProject?.project_name ?? "当前项目" }} · 按可见 MappedReaction 物化热力学 profile 汇总</p>
+        <p>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? "当前项目" }} · 按可见 MappedReaction 物化热力学 profile 汇总</p>
       </div>
-      <button class="command-button" type="button" :disabled="downloading || !currentProjectId" @click="downloadExport">
+      <button class="command-button" type="button" :disabled="downloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadExport">
         <Download :size="15" aria-hidden="true" />
         <span>{{ downloading ? "正在导出" : "导出筛选结果 CSV" }}</span>
       </button>
@@ -462,6 +463,7 @@ async function downloadExport(): Promise<void> {
         </button>
       </form>
       <div class="analytics-filter-options">
+        <label class="analytics-filter-toggle"><input v-model="daCenter" type="checkbox">DA 反应中心</label>
         <label class="analytics-filter-toggle">
           <input v-model="hasActivationGibbsFreeEnergy" type="checkbox" aria-label="仅显示含有活化自由能的反应路径" @change="applyOuterFilters">
           <span>含有活化自由能</span>

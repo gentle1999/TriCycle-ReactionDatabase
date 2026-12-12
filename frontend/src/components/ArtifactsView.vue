@@ -26,6 +26,7 @@ const props = defineProps<{
   querying: boolean;
   currentUser: CurrentUser | null;
   selectedProjectId: string | null;
+  projectNames?: Map<string, string>;
   expandedArtifactId: string | null;
   expandedFrames: CalculationFrameSummary[];
   framesLoading: boolean;
@@ -38,6 +39,9 @@ const props = defineProps<{
 
 const route = useRoute();
 const navigationQuery = computed(() => withoutAccessState(route.query));
+function ownerQuery(projectId: string) {
+  return props.projectNames ? { ...navigationQuery.value, project_id: projectId } : navigationQuery.value;
+}
 
 const emit = defineEmits<{
   preview: [id: string];
@@ -87,7 +91,7 @@ const uploadProjects = computed(() =>
   (props.currentUser?.projects ?? []).filter((project) => project.permissions.includes("artifact:upload")),
 );
 const canUpload = computed(() => Boolean(
-  props.selectedProjectId && uploadProjects.value.some((project) => project.project_id === props.selectedProjectId),
+  uploadProjects.value.some(project => props.projectNames?.has(project.project_id) || project.project_id === props.selectedProjectId),
 ));
 const deletableProjectIds = computed(() => new Set(
   (props.currentUser?.projects ?? [])
@@ -256,10 +260,18 @@ function operationErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "操作失败";
 }
 
+function operationOwners(items: ArtifactSummary[]): string {
+  if (!props.projectNames) return "";
+  const counts = new Map<string, number>();
+  for (const { project_id } of items) counts.set(project_id, (counts.get(project_id) ?? 0) + 1);
+  const labels = [...counts].map(([id, count]) => `${props.projectNames?.get(id) ?? id}（${count}）`);
+  return `\n\n操作涉及的项目及文件数：${labels.join("、")}。`;
+}
+
 async function removeArtifact(artifact: ArtifactSummary): Promise<void> {
   if (!canDeleteArtifact(artifact) || operationBusy.value) return;
   const confirmed = window.confirm(
-    `确认删除“${artifact.original_filename}”？\n\n文件将从列表中移除，RustFS 中的原始对象也会被删除。此操作无法撤销。`,
+    `确认删除“${artifact.original_filename}”？${operationOwners([artifact])}\n\n文件将从列表中移除，RustFS 中的原始对象也会被删除。此操作无法撤销。`,
   );
   if (!confirmed) return;
 
@@ -285,7 +297,7 @@ async function removeArtifact(artifact: ArtifactSummary): Promise<void> {
 async function reparseArtifact(artifact: ArtifactSummary): Promise<void> {
   if (!canReparseArtifact(artifact) || operationBusy.value) return;
   const confirmed = window.confirm(
-    `确认重新解析“${artifact.original_filename}”？\n\n系统会使用当前解析器生成新的解析结果，原文件内容不会改变。`,
+    `确认重新解析“${artifact.original_filename}”？${operationOwners([artifact])}\n\n系统会使用当前解析器生成新的解析结果，原文件内容不会改变。`,
   );
   if (!confirmed) return;
 
@@ -355,10 +367,12 @@ async function downloadSelectedArtifacts(): Promise<void> {
   const candidates = selectedDownloadableArtifacts.value;
   if (!candidates.length) return;
 
-  const projectId = props.selectedProjectId ?? candidates[0]?.project_id;
-  if (!projectId) {
-    operationError.value = "当前项目不可用，无法批量下载";
-    return;
+  const batches = new Map<string, string[]>();
+  for (const artifact of candidates) {
+    const owner = props.selectedProjectId ?? artifact.project_id;
+    const ids = batches.get(owner) ?? [];
+    ids.push(artifact.id);
+    batches.set(owner, ids);
   }
 
   batchDownloadBusy.value = true;
@@ -366,11 +380,11 @@ async function downloadSelectedArtifacts(): Promise<void> {
   operationError.value = "";
   operationResult.value = "";
   try {
-    await api.submitArtifactBatchDownload(
-      candidates.map((artifact) => artifact.id),
-      projectId,
-      (progress) => { batchDownloadProgress.value = progress; },
-    );
+    for (const [projectId, ids] of batches) {
+      await api.submitArtifactBatchDownload(ids, projectId, (progress) => {
+        batchDownloadProgress.value = progress;
+      });
+    }
     clearSelection();
     operationResult.value = `已开始下载：${candidates.length} 个文件`;
   } catch (error) {
@@ -394,7 +408,7 @@ async function operateSelected(operation: ArtifactOperation): Promise<void> {
     ? `\n\n另有 ${skippedCount} 个已选文件不满足该操作条件，将被跳过。`
     : "";
   const confirmed = window.confirm(
-    `确认${actionLabel}选中的 ${candidates.length} 个文件？${operation === "delete" ? "\n\n删除会同时清理 RustFS 中的原始对象，且无法撤销。" : "\n\n系统会为每个文件使用当前解析器生成新的解析结果，原文件内容不会改变。"}${skippedNotice}`,
+    `确认${actionLabel}选中的 ${candidates.length} 个文件？${operationOwners(candidates)}${operation === "delete" ? "\n\n删除会同时清理 RustFS 中的原始对象，且无法撤销。" : "\n\n系统会为每个文件使用当前解析器生成新的解析结果，原文件内容不会改变。"}${skippedNotice}`,
   );
   if (!confirmed) return;
 
@@ -468,8 +482,9 @@ watch(
       </div>
       <div class="filter-result-count"><strong>{{ total >= 0 ? total : artifacts.length }}</strong><span>{{ total >= 0 ? "个匹配文件" : "个本页文件" }}</span></div>
       <div class="artifact-upload-toolbar">
-        <RouterLink v-if="canUpload" class="command-button" :to="{ name: 'uploads', query: { ...navigationQuery, project_id: selectedProjectId } }">
-          <UploadCloud :size="16" aria-hidden="true" />批量上传
+        <RouterLink v-if="projectNames" class="command-button command-button-muted" :to="{ name: 'artifacts', query: { scope: route.query.scope, catalog: 'frames' } }">计算帧</RouterLink>
+        <RouterLink v-if="canUpload || projectNames" class="command-button" :to="{ name: 'uploads', query: { scope: route.query.scope, project_id: selectedProjectId ?? undefined } }">
+          <UploadCloud :size="16" aria-hidden="true" />{{ canUpload ? "批量上传" : "上传任务" }}
         </RouterLink>
       </div>
     </aside>
@@ -668,6 +683,13 @@ watch(
                 <span v-if="artifact.notes" class="artifact-note-preview" :title="artifact.notes">备注：{{ artifact.notes }}</span>
                 </span>
               </button>
+              <div v-if="artifact.sources?.length" class="source-links artifact-source-links">
+                <RouterLink v-for="source in artifact.sources" :key="source.id"
+                  :to="{ name: 'artifact-detail', params: { artifactId: source.id }, query: ownerQuery(source.project_id) }"
+                  :title="source.label" :aria-current="source.id === artifact.id ? 'true' : undefined" @click.stop @keydown.stop>
+                  {{ projectNames?.get(source.project_id) ?? source.project_id }}
+                </RouterLink>
+              </div>
             </td>
             <td>{{ labelFor(artifact.artifact_kind) }}</td>
             <td>
@@ -686,7 +708,7 @@ watch(
                 class="artifact-diagnostic-status"
                 :class="{ 'is-failed': artifact.ingestion_status === 'failed' }"
                 :title="artifact.ingestion_error_message ? `查看解析诊断：${artifact.ingestion_error_message}` : '查看解析诊断'"
-                :to="{ name: 'artifact-detail', params: { artifactId: artifact.id }, query: navigationQuery }"
+                :to="{ name: 'artifact-detail', params: { artifactId: artifact.id }, query: ownerQuery(artifact.project_id) }"
                 :aria-label="`查看解析原因 ${artifact.original_filename}`"
                 @click.stop
               >
@@ -702,7 +724,7 @@ watch(
               <div class="table-actions">
                 <RouterLink
                   class="table-action"
-                  :to="{ name: 'artifact-detail', params: { artifactId: artifact.id }, query: navigationQuery }"
+                  :to="{ name: 'artifact-detail', params: { artifactId: artifact.id }, query: ownerQuery(artifact.project_id) }"
                   title="在独立页面打开原始文件"
                   :aria-label="`在独立页面打开原始文件 ${artifact.original_filename}`"
                   @click.stop
@@ -712,7 +734,7 @@ watch(
                 <button class="table-action" type="button" title="预览文件" aria-label="预览文件" :disabled="artifact.storage_status !== 'available'" @click.stop="emit('preview', artifact.id)">
                   <Eye :size="15" aria-hidden="true" />
                 </button>
-                <a class="table-action" :class="{ 'is-disabled': artifact.storage_status !== 'available' }" :href="artifactDownloadUrl(artifact.id, selectedProjectId ?? undefined)" :download="artifact.original_filename" title="下载文件" aria-label="下载文件" @click.stop>
+                <a class="table-action" :class="{ 'is-disabled': artifact.storage_status !== 'available' }" :href="artifactDownloadUrl(artifact.id, projectNames ? artifact.project_id : selectedProjectId ?? undefined)" :download="artifact.original_filename" title="下载文件" aria-label="下载文件" @click.stop>
                   <Download :size="15" aria-hidden="true" />
                 </a>
                 <button
@@ -754,10 +776,10 @@ watch(
                       <span>{{ expandedFrames.length }} 帧</span>
                     </header>
                     <div class="artifact-frame-list-scroll">
-                      <CalculationFrameList :frames="expandedFrames" :loading="framesLoading" :error="framesError" @open="emit('openFrame', $event)" />
+                      <CalculationFrameList :project-id="projectNames ? artifact.project_id : undefined" :frames="expandedFrames" :loading="framesLoading" :error="framesError" @open="emit('openFrame', $event)" />
                     </div>
                   </section>
-                  <ChemDoodleFrameMovie3D :frames="expandedFrames" :project-id="selectedProjectId ?? undefined" />
+                  <ChemDoodleFrameMovie3D :frames="expandedFrames" :project-id="artifact.project_id" />
                 </div>
               </div>
             </td>

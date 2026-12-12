@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from "vue-router";
 
+import { BROWSE_SCOPE_STORAGE_KEY, crossProjectScope, scopeDetails, scopeOrganization } from "./browseScope";
 import { queryClient } from "./queryClient";
 import { SESSION_KEY } from "./composables/useSession";
 import { ApiError, api } from "./api";
@@ -88,9 +89,14 @@ export const router = createRouter({
   ],
 });
 
-router.beforeEach(async (to) => {
+router.beforeEach(async (to, from) => {
   const routeName = String(to.name);
   const isPublicArtifactRoute = publicArtifactNames.has(routeName);
+  if (routeName.endsWith("-query-help") && !to.query.scope) {
+    const scope = crossProjectScope(from.query.scope) ??
+      crossProjectScope(window.localStorage.getItem(BROWSE_SCOPE_STORAGE_KEY));
+    if (scope) return {path: to.path, query: {...to.query, scope}, hash: to.hash};
+  }
   if (
     !protectedNames.has(routeName)
     && !to.meta.requiresAuth
@@ -121,8 +127,40 @@ router.beforeEach(async (to) => {
   }
   if (user) {
     const requestedProjectId = to.query.project_id;
+    if (!to.query.scope) {
+      const inherited = crossProjectScope(from.query.scope) ??
+        (!requestedProjectId ? crossProjectScope(window.localStorage.getItem(BROWSE_SCOPE_STORAGE_KEY)) : null);
+      if (inherited) return {path: to.path, query: {...to.query, scope: inherited}, hash: to.hash};
+    }
+    const scope = crossProjectScope(to.query.scope);
+    if (scope) {
+      const organization = scopeOrganization(scope);
+      const allowed = user.projects.filter(p => !organization || p.organization_id === organization);
+      const inScope = allowed.some(p => p.project_id === requestedProjectId);
+      const detail = scopeDetails[routeName];
+      if (detail && !inScope) {
+        const id = String(to.params[detail.param]);
+        try {
+          const sources = await api.workspaceSources(detail.resource, id, organization);
+          const owner = sources.find(source => source.id === id);
+          if (owner && allowed.some(p => p.project_id === owner.project_id)) {
+            return {path: to.path, query: {...to.query, project_id: owner.project_id}, hash: to.hash};
+          }
+        } catch {
+          return {name: detail.catalog, query: {scope, unavailable: "true"}};
+        }
+        return {name: detail.catalog, query: {scope, forbidden: "true"}};
+      }
+      if ((routeName === "uploads" || routeName === "exports") && requestedProjectId && !inScope) {
+        return {name: routeName, query: {scope}};
+      }
+      if ((routeName === "project" || routeName === "project-members") &&
+          !allowed.some(p => p.project_id === to.params.projectId)) {
+        return {name: "projects", query: {scope, forbidden: "true"}};
+      }
+    }
     if (
-      projectScopedNames.has(routeName)
+      !scope && projectScopedNames.has(routeName)
       && (typeof requestedProjectId !== "string" || requestedProjectId.length === 0)
     ) {
       const projectId = preferredProjectId(user);

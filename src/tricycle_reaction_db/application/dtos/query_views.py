@@ -168,6 +168,7 @@ class MolecularTopologyDetail(MolecularTopologySearchResult):
 
 
 class GeometrySummary(QueryView):
+    project_id: UUID | None = None
     id: UUID
     topology_id: UUID
     canonical_isomeric_smiles: str | None = None
@@ -239,6 +240,7 @@ class GeometryDetail(GeometrySummary):
 
 
 class LogicalReactionSummary(QueryView):
+    project_id: UUID | None = None
     has_compatibility_endpoints: bool = False
     has_single_endpoint_fallback: bool = False
     has_dual_endpoint_fallback: bool = False
@@ -439,6 +441,7 @@ class TransitionStateInferencePage(QueryView):
 
 
 class ParseRevisionSummary(QueryView):
+    shared_result_id: str | None = None
     id: UUID
     artifact_file_id: UUID
     revision_number: int
@@ -1156,6 +1159,7 @@ class ThermodynamicDistributionCategory(QueryView):
 class ThermodynamicScatterPoint(QueryView):
     """A profile with both kinetic and thermodynamic free-energy values."""
 
+    project_id: UUID | None = None
     mapped_reaction_id: UUID
     mapped_reaction_smiles: str
     activation_gibbs_free_energy_kcal_mol: float
