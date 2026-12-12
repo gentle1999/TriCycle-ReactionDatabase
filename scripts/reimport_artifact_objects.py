@@ -44,6 +44,7 @@ from tricycle_reaction_db.domain.enums import (
     ArtifactKind,
     StorageStatus,
 )
+from tricycle_reaction_db.ingestion.molop_calculations import MOLOP_MAPPING_VERSION
 from tricycle_reaction_db.storage.rustfs import (
     ListedObject,
     RustFSObjectStore,
@@ -532,7 +533,7 @@ async def _run(args: argparse.Namespace) -> int:
         identity = {
             "mode": "catalogue-reparse-v1",
             "molop_version": version("molop"),
-            "mapping_version": "molop-calculation-mapping-v3",
+            "mapping_version": MOLOP_MAPPING_VERSION,
             "force_reparse": args.force_reparse,
             "artifacts": [asdict(artifact) for artifact in artifacts],
         }

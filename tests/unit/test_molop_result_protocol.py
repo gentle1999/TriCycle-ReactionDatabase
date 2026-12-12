@@ -252,7 +252,7 @@ def test_gaussian_file_clocks_are_not_combined(da_bench_log_paths: dict[str, Pat
     assert record.cpu_time_source == "observed"
     assert (
         record.parser_provenance["tricycle_ingestion_mapping_version"]
-        == "molop-calculation-mapping-v3"
+        == "molop-calculation-mapping-v4"
     )
     # A multi-segment file can estimate CPU using different process counts.
     payload = record.model_dump() | {

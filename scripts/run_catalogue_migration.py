@@ -29,8 +29,9 @@ from tricycle_reaction_db.domain.enums import (
     ParseStatus,
     StorageStatus,
 )
-
-MAPPING_VERSION = "molop-calculation-mapping-v3"
+from tricycle_reaction_db.ingestion.molop_calculations import (
+    MOLOP_MAPPING_VERSION as MAPPING_VERSION,
+)
 
 
 async def _manifest(directory: Path) -> list[UUID]:

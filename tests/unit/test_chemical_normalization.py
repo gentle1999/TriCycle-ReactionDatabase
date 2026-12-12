@@ -307,9 +307,7 @@ def test_molgr_3d_stereo_inference_keeps_four_ligand_repair() -> None:
     Chem.SanitizeMol(molecule)
     conformer = Chem.Conformer(5)
     conformer.Set3D(True)
-    for index, point in enumerate(
-        ((3, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (-1, -1, -1))
-    ):
+    for index, point in enumerate(((3, 0, 0), (1, 0, 0), (0, 1, 0), (0, 0, 1), (-1, -1, -1))):
         conformer.SetAtomPosition(index, point)
     molecule.AddConformer(conformer)
 
@@ -332,9 +330,7 @@ def test_trusted_molgr_frame_keeps_source_stereo_without_reperception(
         raise AssertionError("trusted MolGR frame stereo must not be reperceived")
 
     monkeypatch.setattr(Chem, "AssignStereochemistryFrom3D", unexpected_reperception)
-    normalized = normalize_molgr_stereochemistry(
-        molecule, trust_source_stereochemistry=True
-    )
+    normalized = normalize_molgr_stereochemistry(molecule, trust_source_stereochemistry=True)
 
     assert normalized.GetAtomWithIdx(1).GetChiralTag() == source_tag
     assert normalized.HasProp("_tricycle_molgr_stereo_normalized")
@@ -351,9 +347,7 @@ def test_molgr_endpoint_inference_keeps_explicit_unknown_double_bond() -> None:
 
     inferred = infer_molgr_stereochemistry_from_3d(molecule)
 
-    assert inferred.GetBondWithIdx(double_bond.GetIdx()).GetStereo() == (
-        Chem.BondStereo.STEREOANY
-    )
+    assert inferred.GetBondWithIdx(double_bond.GetIdx()).GetStereo() == (Chem.BondStereo.STEREOANY)
 
 
 def test_topology_identity_is_independent_of_source_atom_order() -> None:

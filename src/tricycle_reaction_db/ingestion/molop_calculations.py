@@ -58,6 +58,8 @@ from tricycle_reaction_db.ingestion.artifacts import calculation_protocol_record
 from tricycle_reaction_db.ingestion.molop import normalize_molop_frame
 from tricycle_reaction_db.ingestion.molop_arrays import scientific_array_export_from_molop_frame
 
+MOLOP_MAPPING_VERSION = "molop-calculation-mapping-v4"
+
 
 @dataclass(frozen=True, slots=True)
 class MolOPFrameRecords:
@@ -290,7 +292,7 @@ def parse_revision_record_from_molop(
         raise ValueError("MolOP source evidence is required: no source segments were captured")
     source_evidence_captured = True
     provenance["source_evidence_captured"] = source_evidence_captured
-    provenance["tricycle_ingestion_mapping_version"] = "molop-calculation-mapping-v3"
+    provenance["tricycle_ingestion_mapping_version"] = MOLOP_MAPPING_VERSION
     source_format = {
         "g16log": SourceFormat.GAUSSIAN_LOG,
         "orcalog": SourceFormat.ORCA_OUTPUT,
