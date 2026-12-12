@@ -27,7 +27,9 @@ from tricycle_reaction_db.application.services.geometry_energy import (
     geometry_profile_composites,
 )
 from tricycle_reaction_db.application.services.mapped_reaction_runtime import (
+    MappingCpuTimes,
     load_mapped_reaction_runtimes,
+    profile_levels,
 )
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
     MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION,
@@ -110,7 +112,7 @@ class _MappedReactionThermodynamicsInput:
     endpoint_geometries_by_participant: dict[UUID, tuple[Geometry, ...]]
     transition_state_node_ids: frozenset[UUID]
     composites: dict[UUID, list[GeometryEnergyComposite]]
-    running_times: dict[str, float | None]
+    running_times: MappingCpuTimes
     eligible_source_frame_ids: frozenset[UUID]
 
 
@@ -120,47 +122,6 @@ class _ProfileSourceReference:
 
     calculation_frame_id: UUID
     allow_partial_ingestion: bool
-
-
-def _index_calculation_source_rows(
-    rows: Sequence[Any],
-) -> tuple[
-    list[tuple[CalculationFrame, CalculationProtocol | None, ThermochemistryResult | None]],
-    dict[UUID, dict[UUID, tuple[int, float | None]]],
-    frozenset[UUID],
-]:
-    """Split one source query into selection rows, runtimes, and frame ids.
-
-    Profile refresh used to issue a second query over the same frame/revision/
-    artifact joins solely to recover file runtimes.  Keeping the small scalar
-    provenance projection in the source query removes that duplicate round
-    trip while preserving the existing per-file/highest-revision aggregation.
-    """
-
-    calculation_rows: list[
-        tuple[CalculationFrame, CalculationProtocol | None, ThermochemistryResult | None]
-    ] = []
-    runtimes_by_geometry: dict[UUID, dict[UUID, tuple[int, float | None]]] = {}
-    eligible_source_frame_ids: set[UUID] = set()
-    for row in rows:
-        frame = cast(CalculationFrame, row[0])
-        protocol = cast(CalculationProtocol | None, row[1])
-        thermochemistry = cast(ThermochemistryResult | None, row[2])
-        artifact_id = cast(UUID | None, row[3])
-        revision_number = cast(int, row[4])
-        running_time = cast(float | None, row[5])
-        calculation_rows.append((frame, protocol, thermochemistry))
-        if isinstance(frame.id, UUID):
-            eligible_source_frame_ids.add(frame.id)
-        geometry_id = frame.geometry_id
-        if not isinstance(geometry_id, UUID) or not isinstance(artifact_id, UUID):
-            continue
-        by_file = runtimes_by_geometry.setdefault(geometry_id, {})
-        candidate = (int(revision_number), running_time)
-        previous = by_file.get(artifact_id)
-        if previous is None or candidate[0] > previous[0]:
-            by_file[artifact_id] = candidate
-    return calculation_rows, runtimes_by_geometry, frozenset(eligible_source_frame_ids)
 
 
 def _insert_profile_source_rows(
@@ -188,28 +149,6 @@ def _insert_profile_source_rows(
     ]
     if rows:
         session.execute(insert(MappedReactionThermodynamicProfileSource), rows)
-
-
-def _runtime_for_geometry_ids(
-    geometry_ids: set[UUID],
-    runtimes_by_geometry: dict[UUID, dict[UUID, tuple[int, float | None]]],
-) -> float | None:
-    """Sum distinct source-file runtimes for the selected geometry set.
-
-    A file can contribute multiple frames (and therefore multiple geometries),
-    so the artifact id is the deduplication key.  When reparses exist, the
-    highest revision represented by the selected frames supplies the runtime.
-    """
-
-    files: dict[UUID, tuple[int, float | None]] = {}
-    for geometry_id in geometry_ids:
-        for artifact_id, candidate in runtimes_by_geometry.get(geometry_id, {}).items():
-            previous = files.get(artifact_id)
-            if previous is None or candidate[0] > previous[0]:
-                files[artifact_id] = candidate
-    if not files or any(runtime is None for _, runtime in files.values()):
-        return None
-    return round(sum(float(runtime) for _, runtime in files.values() if runtime is not None), 6)
 
 
 def _endpoint_geometries_by_participant(
@@ -347,7 +286,6 @@ def _load_mapped_reaction_thermodynamics_input(
     calculation_rows: list[
         tuple[CalculationFrame, CalculationProtocol | None, ThermochemistryResult | None]
     ] = []
-    runtimes_by_geometry: dict[UUID, dict[UUID, tuple[int, float | None]]] = {}
     eligible_source_frame_ids: frozenset[UUID] = frozenset()
     if geometry_ids:
         source_rows = session.exec(
@@ -357,9 +295,6 @@ def _load_mapped_reaction_thermodynamics_input(
                     CalculationFrame,
                     CalculationProtocol,
                     ThermochemistryResult,
-                    col(ArtifactFile.id),
-                    col(ParseRevision.revision_number),
-                    col(ParseRevision.running_time_seconds),
                 ),
             )
             .join(
@@ -393,11 +328,10 @@ def _load_mapped_reaction_thermodynamics_input(
                 col(ArtifactFile.storage_status) != StorageStatus.RETIRED,
             )
         ).all()
-        (
-            calculation_rows,
-            runtimes_by_geometry,
-            eligible_source_frame_ids,
-        ) = _index_calculation_source_rows(source_rows)
+        calculation_rows = [(frame, protocol, thermal) for frame, protocol, thermal in source_rows]
+        eligible_source_frame_ids = frozenset(
+            frame.id for frame, _, _ in calculation_rows if frame.id is not None
+        )
 
     return _MappedReactionThermodynamicsInput(
         mapped_reaction=mapped_reaction,
@@ -556,7 +490,7 @@ def _profile_source_references(
 
 def _materialize_profile_rows(
     result: MappedReactionThermodynamics,
-    runtime_values: dict[str, float | None],
+    running_times: MappingCpuTimes,
     eligible_source_frame_ids: frozenset[UUID],
 ) -> tuple[
     MappedReactionThermodynamics,
@@ -571,8 +505,8 @@ def _materialize_profile_rows(
     for profile in result.profiles:
         transition_state = profile.transition_state
         products = profile.products
-        # Energy selects minima; runtime is the cost of the complete mapping
-        # search, shared by every profile regardless of which candidates won.
+        levels = profile_levels(profile.electronic_level, profile.thermochemistry_level)
+        runtime_values = running_times.for_levels(levels).seconds()
         profile = profile.model_copy(update=runtime_values)
         profiles_with_runtime.append(profile)
         source_evidence_complete, source_references = _profile_source_references(profile)
@@ -1079,7 +1013,6 @@ def refresh_mapped_reactions_thermodynamics(
     calculation_rows: list[
         tuple[CalculationFrame, CalculationProtocol | None, ThermochemistryResult | None]
     ] = []
-    runtimes_by_geometry: dict[UUID, dict[UUID, tuple[int, float | None]]] = {}
     eligible_source_frame_ids: frozenset[UUID] = frozenset()
     if geometry_ids:
         source_rows = session.exec(
@@ -1089,9 +1022,6 @@ def refresh_mapped_reactions_thermodynamics(
                     CalculationFrame,
                     CalculationProtocol,
                     ThermochemistryResult,
-                    col(ArtifactFile.id),
-                    col(ParseRevision.revision_number),
-                    col(ParseRevision.running_time_seconds),
                 ),
             )
             .join(
@@ -1125,11 +1055,10 @@ def refresh_mapped_reactions_thermodynamics(
                 col(ArtifactFile.storage_status) != StorageStatus.RETIRED,
             )
         ).all()
-        (
-            calculation_rows,
-            runtimes_by_geometry,
-            eligible_source_frame_ids,
-        ) = _index_calculation_source_rows(source_rows)
+        calculation_rows = [(frame, protocol, thermal) for frame, protocol, thermal in source_rows]
+        eligible_source_frame_ids = frozenset(
+            frame.id for frame, _, _ in calculation_rows if frame.id is not None
+        )
     composites = geometry_profile_composites(
         geometry_ids,
         calculation_rows,

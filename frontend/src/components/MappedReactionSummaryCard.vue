@@ -111,11 +111,11 @@ function energyRange(minimum: number | null, maximum: number | null): string {
                 <div><span>TS S</span><strong>{{ formatNumber(profile.transition_state.entropy_cal_mol_k, 3) }}</strong><small>cal/mol/K</small></div>
               </template>
             </div>
-            <dl class="thermo-runtime-facts" aria-label="反应路径文件计算用时">
-              <div><dt>前体文件用时</dt><dd>{{ formatDurationSeconds(profile.reactants_running_time_seconds) }}</dd></div>
-              <div><dt>过渡态文件用时</dt><dd>{{ formatDurationSeconds(profile.transition_state_running_time_seconds) }}</dd></div>
-              <div><dt>后体文件用时</dt><dd>{{ formatDurationSeconds(profile.products_running_time_seconds) }}</dd></div>
-              <div><dt>文件总用时</dt><dd>{{ formatDurationSeconds(profile.total_running_time_seconds) }}</dd></div>
+            <dl class="thermo-runtime-facts" aria-label="当前计算级别的 CPU 用时" title="按当前电子能和热化学级别统计候选文件的 CPU 时间。各阶段和全路径分别按文件去重。">
+              <div><dt>前体 CPU 用时</dt><dd>{{ formatDurationSeconds(profile.reactants_running_time_seconds) }}</dd></div>
+              <div><dt>过渡态 CPU 用时</dt><dd>{{ formatDurationSeconds(profile.transition_state_running_time_seconds) }}</dd></div>
+              <div><dt>后体 CPU 用时</dt><dd>{{ formatDurationSeconds(profile.products_running_time_seconds) }}</dd></div>
+              <div><dt>总 CPU 用时</dt><dd>{{ formatDurationSeconds(profile.total_running_time_seconds) }}</dd></div>
             </dl>
           </article>
         </div>

@@ -1,4 +1,4 @@
-"""Backfill mapping-wide search costs without changing energy/profile selection.
+"""Backfill profile-specific file CPU seconds without changing energy/profile selection.
 
 Defaults to a dry run. --apply requires a new backup JSONL path and commits
 one locked mapping batch at a time. Source artifacts and frames are untouched.
@@ -12,12 +12,13 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from sqlalchemy import create_engine, text, update
+from sqlalchemy import create_engine, text
 from sqlmodel import Session, col, select
 
 from tricycle_reaction_db.application.services.mapped_reaction_runtime import (
     RUNTIME_COLUMNS,
     load_mapped_reaction_runtimes,
+    profile_levels,
 )
 from tricycle_reaction_db.core.chemistry_config import MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION
 from tricycle_reaction_db.core.config import get_settings
@@ -64,36 +65,45 @@ def main() -> None:
             + ")::text)"
         )
         query = text(
-            f"SELECT p.id,p.mapped_reaction_id,{','.join('p.' + c for c in RUNTIME_COLUMNS)}, "
+            "SELECT p.id,p.mapped_reaction_id,p.electronic_level,p.thermochemistry_level,"
+            f"{','.join('p.' + c for c in RUNTIME_COLUMNS)}, "
             f"{fingerprint} unchanged_fields_hash FROM mapped_reaction_thermodynamic_profile p "
-            "WHERE mapped_reaction_id=ANY(:ids)"
+            "WHERE mapped_reaction_id=ANY(:ids) AND policy_version=:policy ORDER BY p.id"
         )
         print(json.dumps({"mappings": len(ids), "apply": args.apply}), flush=True)
         for offset in range(0, len(ids), args.batch_size):
             batch = ids[offset : offset + args.batch_size]
             with Session(engine) as session:
-                mappings = session.exec(
-                    select(MappedReaction)
-                    .where(col(MappedReaction.id).in_(batch))
-                    .order_by(col(MappedReaction.id))
-                    .with_for_update()
-                ).all()
-                times = load_mapped_reaction_runtimes(session, batch)
-                counts["known_total_mappings"] += sum(
+                if args.apply:
+                    session.exec(
+                        select(col(MappedReaction.id))
+                        .where(col(MappedReaction.id).in_(batch))
+                        .order_by(col(MappedReaction.id))
+                        .with_for_update()
+                    ).all()
+                else:
+                    session.execute(text("SET TRANSACTION READ ONLY"))
+                costs = load_mapped_reaction_runtimes(session, batch)
+                params = {"ids": batch, "policy": MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION}
+                before = [
+                    dict(row) for row in session.connection().execute(query, params).mappings()
+                ]
+                times = {
+                    row["id"]: costs[row["mapped_reaction_id"]]
+                    .for_levels(
+                        profile_levels(row["electronic_level"], row["thermochemistry_level"])
+                    )
+                    .seconds()
+                    for row in before
+                }
+                counts["known_total_profiles"] += sum(
                     t["total_running_time_seconds"] is not None for t in times.values()
                 )
-                before = [
-                    dict(row)
-                    for row in session.connection().execute(query, {"ids": batch}).mappings()
-                ]
-                changed = {
-                    row["mapped_reaction_id"]
+                changed = [
+                    row
                     for row in before
-                    if any(
-                        row[column] != times[row["mapped_reaction_id"]][column]
-                        for column in RUNTIME_COLUMNS
-                    )
-                }
+                    if any(row[column] != times[row["id"]][column] for column in RUNTIME_COLUMNS)
+                ]
                 if backup is not None:
                     backup.write(
                         json.dumps({"batch": offset, "profiles": before}, default=str) + "\n"
@@ -103,32 +113,30 @@ def main() -> None:
                     session.execute(
                         text("SET LOCAL tricycle.defer_profile_source_visibility = 'on'")
                     )
-                    for mapping in mappings:
-                        assert isinstance(mapping.id, UUID)
-                        session.execute(
-                            update(MappedReactionThermodynamicProfile)
-                            .where(
-                                col(MappedReactionThermodynamicProfile.mapped_reaction_id)
-                                == mapping.id
-                            )
-                            .values(**times[mapping.id])
+                    if changed:
+                        assignments = ", ".join(f"{c}=:{c}" for c in RUNTIME_COLUMNS)
+                        session.connection().execute(
+                            text(
+                                "UPDATE mapped_reaction_thermodynamic_profile "
+                                f"SET {assignments} WHERE id=:id"
+                            ),
+                            [{"id": row["id"], **times[row["id"]]} for row in changed],
                         )
                     after = [
-                        dict(row)
-                        for row in session.connection().execute(query, {"ids": batch}).mappings()
+                        dict(row) for row in session.connection().execute(query, params).mappings()
                     ]
-                    assert {r["id"]: r["unchanged_fields_hash"] for r in before} == {
+                    if {r["id"]: r["unchanged_fields_hash"] for r in before} != {
                         r["id"]: r["unchanged_fields_hash"] for r in after
-                    }, "energy/profile fields changed"
-                    assert all(
-                        all(r[c] == times[r["mapped_reaction_id"]][c] for c in RUNTIME_COLUMNS)
-                        for r in after
-                    )
+                    }:
+                        raise RuntimeError("energy/profile fields changed")
+                    if any(r[c] != times[r["id"]][c] for r in after for c in RUNTIME_COLUMNS):
+                        raise RuntimeError("profile CPU time verification failed")
                     session.commit()
                 else:
                     session.rollback()
                 counts["profiles"] += len(before)
-                counts["changed_mappings"] += len(changed)
+                counts["changed_profiles"] += len(changed)
+                counts["changed_mappings"] += len({r["mapped_reaction_id"] for r in changed})
             print(
                 json.dumps({"processed": offset + len(batch), "changed": len(changed)}), flush=True
             )

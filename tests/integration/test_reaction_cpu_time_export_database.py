@@ -3,6 +3,7 @@
 import csv
 import io
 import os
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
@@ -11,6 +12,8 @@ from sqlmodel import Session, col, select
 from test_domain_query_filters import _create_domain_sample
 
 from tricycle_reaction_db.application.services import reaction_thermodynamic_analytics as analytics
+from tricycle_reaction_db.application.services.geometry_energy import protocol_level_view
+from tricycle_reaction_db.application.services.mapped_reaction_runtime import profile_levels
 from tricycle_reaction_db.application.services.reaction_cpu_time_export import ReactionCpuTimeExport
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.db.models import (
@@ -44,6 +47,16 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                 samples = [_create_domain_sample(session) for _ in range(3)]
                 ids = [sample[6].id for sample in samples]
                 visible = col(MappedReaction.id).in_(ids)
+                level = protocol_level_view(samples[0][3])
+                keys = [(mid, profile_levels(level, level)) for mid in ids]
+                profiles = session.exec(
+                    select(MappedReactionThermodynamicProfile).where(
+                        col(MappedReactionThermodynamicProfile.mapped_reaction_id).in_(ids)
+                    )
+                ).all()
+                for profile in profiles:
+                    profile.electronic_level = level
+                    profile.thermochemistry_level = level
                 for index, sample in enumerate(samples):
                     revision = sample[11]
                     revision.cpu_time_seconds = (index + 1) * 3600.0
@@ -88,14 +101,14 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                     )
                 session.flush()
                 costs = ReactionCpuTimeExport(session, SYSTEM_PROJECT_ID, visible)
-                first = costs.load(session, [ids[0]])[ids[0]]
+                first = costs.load(session, [keys[0]])[keys[0]]
                 assert first["reactants_cpu_time_hours"] == 1
                 assert first["transition_state_cpu_time_hours"] == 3
                 assert first["total_cpu_time_hours"] == 3
                 assert first["substrate_pair_reaction_count"] == 3
                 for stage in ("reactants", "transition_state", "products", "total"):
                     assert first[f"substrate_pair_{stage}_cpu_time_hours"] == 6
-                other = costs.load(session, [ids[2]])[ids[2]]
+                other = costs.load(session, [keys[2]])[keys[2]]
                 assert other["substrate_pair_key"] == first["substrate_pair_key"]
                 assert other["substrate_pair_total_cpu_time_hours"] == 6
 
@@ -151,6 +164,42 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                     assert rows[0]["substrate_pair_total_cpu_time_hours"] == "6.0"
                     assert rows[0]["substrate_pair_reaction_count"] == "3"
 
+                # The same mapping has a native profile (one hour) and a corrected
+                # profile (one hour plus the two-hour single point). Its third
+                # substrate sibling contributes three more native hours.
+                nested = session.begin_nested()
+                samples[1][3].basis_set = "DEF2-TZVPP"
+                correction = protocol_level_view(samples[1][3])
+                native = next(p for p in profiles if p.mapped_reaction_id == ids[0])
+                corrected = MappedReactionThermodynamicProfile(
+                    **native.model_dump(
+                        exclude={"id", "created_at", "electronic_level", "source_key_hash"}
+                    ),
+                    id=uuid4(),
+                    source_key_hash=sha256(uuid4().bytes).hexdigest(),
+                    electronic_level=correction,
+                )
+                session.add(corrected)
+                session.flush()
+                payload = "".join(
+                    [
+                        chunk
+                        async for chunk in service._export_csv_rows(
+                            col(MappedReaction.id) == ids[0],
+                            visible_mappings=visible,
+                            project_id=SYSTEM_PROJECT_ID,
+                            frontend_base_url="https://example.test",
+                        )
+                    ]
+                )
+                rows = list(csv.DictReader(io.StringIO(payload)))
+                assert len(rows) == 2
+                assert sorted(
+                    (r["total_cpu_time_hours"], r["substrate_pair_total_cpu_time_hours"])
+                    for r in rows
+                ) == [("1.0", "4.0"), ("3.0", "6.0")]
+                nested.rollback()
+
                 # Export reads current file CPU time; it neither falls back to
                 # wall/frame time nor needs the thermodynamic queue to refresh.
                 samples[1][11].cpu_time_seconds = None
@@ -159,7 +208,7 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                 session.flush()
                 current = ReactionCpuTimeExport(session, SYSTEM_PROJECT_ID, visible)
                 assert (
-                    current.load(session, [ids[2]])[ids[2]]["substrate_pair_total_cpu_time_hours"]
+                    current.load(session, [keys[2]])[keys[2]]["substrate_pair_total_cpu_time_hours"]
                     is None
                 )
                 samples[1][10].storage_status = StorageStatus.RETIRED
@@ -167,7 +216,7 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                 session.flush()
                 current = ReactionCpuTimeExport(session, SYSTEM_PROJECT_ID, visible)
                 assert (
-                    current.load(session, [ids[0]])[ids[0]]["substrate_pair_total_cpu_time_hours"]
+                    current.load(session, [keys[0]])[keys[0]]["substrate_pair_total_cpu_time_hours"]
                     == 4
                 )
                 # An inaccessible mapping's file must not be added by grouping.
@@ -175,7 +224,8 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                     session, SYSTEM_PROJECT_ID, col(MappedReaction.id) == ids[2]
                 )
                 assert (
-                    restricted.load(session, [ids[2]])[ids[2]]["substrate_pair_reaction_count"] == 1
+                    restricted.load(session, [keys[2]])[keys[2]]["substrate_pair_reaction_count"]
+                    == 1
                 )
                 assert not ReactionCpuTimeExport(session, uuid4(), visible).members
         finally:

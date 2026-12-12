@@ -21,6 +21,7 @@ from tricycle_reaction_db.application.dtos import (
 )
 from tricycle_reaction_db.application.services.authorization import ProjectPermission
 from tricycle_reaction_db.application.services.da_reaction_center import da_center_predicate
+from tricycle_reaction_db.application.services.mapped_reaction_runtime import profile_levels
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
     format_composite_level_of_theory,
 )
@@ -37,6 +38,7 @@ from tricycle_reaction_db.application.services.query_visibility import (
 from tricycle_reaction_db.application.services.reaction_cpu_time_export import (
     CPU_TIME_COLUMNS,
     SUBSTRATE_TIME_COLUMNS,
+    ProfileCostKey,
     ReactionCpuTimeExport,
 )
 from tricycle_reaction_db.core.config import get_settings
@@ -469,19 +471,19 @@ class ReactionThermodynamicAnalyticsService:
                             cast(Session, sync_session), project_id, visible_mappings
                         )
                     )
-                mapped_ids = list(dict.fromkeys(row[0] for row in partition))
+                profile_keys = [(row[0], profile_levels(row[7], row[8])) for row in partition]
                 cost_cache = costs
                 assert cost_cache is not None
 
                 def load_partition_costs(
                     sync_session: SASession,
                     cache: ReactionCpuTimeExport = cost_cache,
-                    ids: list[UUID] = mapped_ids,
-                ) -> dict[UUID, dict[str, Any]]:
-                    return cache.load(cast(Session, sync_session), ids)
+                    keys: list[ProfileCostKey] = profile_keys,
+                ) -> dict[ProfileCostKey, dict[str, Any]]:
+                    return cache.load(cast(Session, sync_session), keys)
 
                 times = await session.run_sync(load_partition_costs)
-                for row in partition:
+                for row, key in zip(partition, profile_keys, strict=True):
                     (
                         mapped_id,
                         logical_id,
@@ -515,8 +517,8 @@ class ReactionThermodynamicAnalyticsService:
                             _level_label(list(electronic_level), list(thermochemistry_level)),
                             temperature,
                             pressure,
-                            *(times[mapped_id][column] for column in CPU_TIME_COLUMNS),
-                            *(times[mapped_id][column] for column in SUBSTRATE_TIME_COLUMNS),
+                            *(times[key][column] for column in CPU_TIME_COLUMNS),
+                            *(times[key][column] for column in SUBSTRATE_TIME_COLUMNS),
                             activation_enthalpy,
                             activation_gibbs,
                             reaction_enthalpy,

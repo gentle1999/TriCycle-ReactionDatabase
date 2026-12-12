@@ -9,8 +9,10 @@ from sqlalchemy import create_engine
 from sqlmodel import Session, select
 from test_domain_query_filters import _create_domain_sample, _delete_domain_sample
 
+from tricycle_reaction_db.application.services.geometry_energy import protocol_level_view
 from tricycle_reaction_db.application.services.mapped_reaction_runtime import (
     load_mapped_reaction_runtimes,
+    profile_levels,
 )
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.db.models import (
@@ -45,8 +47,13 @@ def test_runtime_includes_unselected_unconverged_endpoints_and_all_bound_ts() ->
             ]
             first, second, third = samples
             mapping = first[6]
+            level = protocol_level_view(first[3])
+            levels = profile_levels(level, level)
             for sample, runtime in zip(samples, [100.0, 200.0, 300.0], strict=True):
-                sample[11].running_time_seconds = runtime
+                sample[11].running_time_seconds = 1.0
+                sample[11].wall_time_seconds = 1.0
+                sample[11].cpu_time_seconds = runtime
+                sample[11].cpu_time_source = "observed"
                 session.add(sample[11])
             participants = session.exec(
                 select(LogicalReactionParticipant).where(
@@ -99,23 +106,36 @@ def test_runtime_includes_unselected_unconverged_endpoints_and_all_bound_ts() ->
                 )
             )
             session.flush()
-            times = load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
+            times = (
+                load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
+                .for_levels(levels)
+                .seconds()
+            )
             assert times == {
                 "reactants_running_time_seconds": 300.0,
                 "transition_state_running_time_seconds": 400.0,
                 "products_running_time_seconds": 300.0,
                 "total_running_time_seconds": 600.0,
             }
-            second[11].running_time_seconds = None
+            second[11].cpu_time_seconds = None
+            second[11].cpu_time_source = None
             session.add(second[11])
             session.flush()
-            times = load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
+            times = (
+                load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
+                .for_levels(levels)
+                .seconds()
+            )
             assert times["total_running_time_seconds"] is None
             assert times["transition_state_running_time_seconds"] == 400.0
             second[10].storage_status = StorageStatus.RETIRED
             session.add(second[10])
             session.flush()
-            times = load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
+            times = (
+                load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
+                .for_levels(levels)
+                .seconds()
+            )
             assert times["reactants_running_time_seconds"] == 100.0
             assert times["total_running_time_seconds"] == 400.0
             session.rollback()

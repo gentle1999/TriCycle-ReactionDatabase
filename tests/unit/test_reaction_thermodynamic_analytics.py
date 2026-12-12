@@ -111,9 +111,9 @@ async def test_export_csv_preserves_profile_columns_and_quotes_smiles(
             assert visible is True
 
         def load(self, session, ids):
-            assert ids == [mapped_id]
+            assert ids == [(mapped_id, frozenset({tuple(rows[0][7])}))]
             return {
-                mapped_id: {
+                ids[0]: {
                     "reactants_cpu_time_hours": 10.0,
                     "transition_state_cpu_time_hours": 20.0,
                     "products_cpu_time_hours": 30.0,

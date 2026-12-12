@@ -4,6 +4,7 @@ import pytest
 
 from tricycle_reaction_db.application.dtos import GeometryEnergyView
 from tricycle_reaction_db.application.services.geometry_energy import GeometryEnergyComposite
+from tricycle_reaction_db.application.services.mapped_reaction_runtime import MappingCpuTimes
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
     EndpointComponentRequirement,
     GeometryThermodynamicCandidate,
@@ -11,9 +12,7 @@ from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics im
     format_composite_level_of_theory,
 )
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics_persistence import (
-    _index_calculation_source_rows,
     _materialize_profile_rows,
-    _runtime_for_geometry_ids,
 )
 
 
@@ -144,12 +143,12 @@ def test_mapped_reaction_thermodynamics_uses_lowest_gibbs_geometry_per_component
 
     # The minima select energies, while runtime includes the non-winning
     # precursor and TS candidates as well.
-    runtime = {
-        "reactants_running_time_seconds": 100.0,
-        "transition_state_running_time_seconds": 200.0,
-        "products_running_time_seconds": 300.0,
-        "total_running_time_seconds": 600.0,
-    }
+    runtime = MappingCpuTimes()
+    runtime.by_level["level-a", "thermochemistry"] = [
+        ("reactants", uuid4(), 1, 100.0),
+        ("transition_state", uuid4(), 1, 200.0),
+        ("products", uuid4(), 1, 300.0),
+    ]
     materialized, rows, _ = _materialize_profile_rows(result, runtime, frozenset())
     assert materialized.profiles[0].transition_state == profile.transition_state
     assert rows[0].transition_state_running_time_seconds == 200.0
@@ -416,6 +415,22 @@ def test_mapped_reaction_thermodynamics_keeps_all_source_keys() -> None:
         ("level-b", "electronic"),
     }
 
+    native, corrected = result.profiles
+    native = native.model_copy(update={"electronic_level": native.thermochemistry_level})
+    corrected = corrected.model_copy(update={"thermochemistry_level": native.thermochemistry_level})
+    costs = MappingCpuTimes()
+    costs.by_level[tuple(native.thermochemistry_level)].append(
+        ("transition_state", uuid4(), 1, 150.0)
+    )
+    costs.by_level[tuple(corrected.electronic_level)].append(
+        ("transition_state", uuid4(), 1, 350.0)
+    )
+    materialized, rows, _ = _materialize_profile_rows(
+        result.model_copy(update={"profiles": [native, corrected]}), costs, frozenset()
+    )
+    assert [row.total_running_time_seconds for row in rows] == [150.0, 500.0]
+    assert [p.total_running_time_seconds for p in materialized.profiles] == [150.0, 500.0]
+
 
 def test_composite_level_uses_raw_method_and_basis_in_thermochemistry_first_order() -> None:
     electronic = ("DFT", "DFT", None, "wB97M-V", "Def2TZVPP", None, None, None, None)
@@ -494,44 +509,3 @@ def test_mapped_reaction_thermodynamics_ignores_candidates_outside_participant()
 
     assert len(result.profiles) == 1
     assert result.profiles[0].reactants.topologies[0].geometry_id == (expected_reactant.geometry_id)
-
-
-def test_profile_runtime_deduplicates_files_and_uses_latest_revision() -> None:
-    shared_file = uuid4()
-    second_file = uuid4()
-    first_geometry = uuid4()
-    second_geometry = uuid4()
-    runtimes = {
-        first_geometry: {
-            shared_file: (1, 120.0),
-            second_file: (1, 30.0),
-        },
-        second_geometry: {
-            shared_file: (2, 125.0),
-        },
-    }
-
-    assert _runtime_for_geometry_ids(
-        {first_geometry, second_geometry},
-        runtimes,
-    ) == pytest.approx(155.0)
-
-
-def test_profile_source_index_reuses_one_query_for_runtime_and_selection() -> None:
-    first_geometry = uuid4()
-    second_geometry = uuid4()
-    first_frame = type("Frame", (), {"id": uuid4(), "geometry_id": first_geometry})()
-    second_frame = type("Frame", (), {"id": uuid4(), "geometry_id": second_geometry})()
-    rows = [
-        (first_frame, None, None, uuid4(), 1, 10.0),
-        (first_frame, None, None, uuid4(), 1, 30.0),
-        (second_frame, None, None, uuid4(), 1, 40.0),
-    ]
-
-    calculation_rows, runtimes, frame_ids = _index_calculation_source_rows(rows)
-
-    assert len(calculation_rows) == 3
-    assert frame_ids == frozenset({first_frame.id, second_frame.id})
-    assert sum(len(files) for files in runtimes.values()) == 3
-    assert runtimes[first_geometry]
-    assert runtimes[second_geometry]

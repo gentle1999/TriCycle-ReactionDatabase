@@ -3,8 +3,8 @@ from uuid import uuid4
 
 from rdkit import Chem
 
+from tricycle_reaction_db.application.services.mapped_reaction_runtime import FileCpuTimes
 from tricycle_reaction_db.application.services.reaction_cpu_time_export import (
-    FileCpuTimes,
     ReactionCpuTimeExport,
     substrate_pair_key,
 )

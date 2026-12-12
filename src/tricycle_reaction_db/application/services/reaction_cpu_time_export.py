@@ -12,7 +12,10 @@ from sqlmodel import Session, col, select
 
 from tricycle_reaction_db.application.services.canonical_atom_mapping import _canonical_smiles
 from tricycle_reaction_db.application.services.mapped_reaction_runtime import (
-    mapped_reaction_file_time_statement,
+    STAGES,
+    FileCpuTimes,
+    ProfileLevels,
+    load_mapped_reaction_runtimes,
 )
 from tricycle_reaction_db.db.models import (
     LogicalReactionParticipant,
@@ -22,7 +25,7 @@ from tricycle_reaction_db.db.models import (
 )
 from tricycle_reaction_db.domain.enums import LogicalReactionParticipantSide as Side
 
-STAGES = ("reactants", "transition_state", "products", "total")
+ProfileCostKey = tuple[UUID, ProfileLevels]
 CPU_TIME_COLUMNS = tuple(f"{stage}_cpu_time_hours" for stage in STAGES)
 SUBSTRATE_TIME_COLUMNS = (
     "substrate_pair_key",
@@ -40,32 +43,6 @@ def substrate_pair_key(project_id: UUID, components: Sequence[tuple[str, int]]) 
         ["substrate-pair-v1", str(project_id), sorted(counts.items())], separators=(",", ":")
     )
     return hashlib.sha256(payload.encode()).hexdigest()
-
-
-class FileCpuTimes:
-    """Keep each file's latest represented revision once per stage and union."""
-
-    def __init__(self) -> None:
-        self.files: dict[str, dict[UUID, tuple[int, float | None]]] = {
-            stage: {} for stage in STAGES
-        }
-
-    def add(self, role: str, artifact_id: UUID, revision: int, seconds: float | None) -> None:
-        for stage in (role, "total"):
-            previous = self.files[stage].get(artifact_id)
-            if previous is None or revision > previous[0]:
-                self.files[stage][artifact_id] = (revision, seconds)
-
-    def hours(self) -> dict[str, float | None]:
-        result: dict[str, float | None] = {}
-        for stage, entries in self.files.items():
-            values = [seconds for _, seconds in entries.values()]
-            result[f"{stage}_cpu_time_hours"] = (
-                sum(value for value in values if value is not None) / 3600.0
-                if values and all(value is not None for value in values)
-                else None
-            )
-        return result
 
 
 class ReactionCpuTimeExport:
@@ -139,39 +116,41 @@ class ReactionCpuTimeExport:
         self.members: dict[str, list[UUID]] = defaultdict(list)
         for mid, key in self.group_by_mapping.items():
             self.members[key].append(mid)
-        self.values: dict[UUID, dict[str, Any]] = {}
+        self.values: dict[ProfileCostKey, dict[str, Any]] = {}
 
-    def load(self, session: Session, mapped_ids: Sequence[UUID]) -> dict[UUID, dict[str, Any]]:
-        pending = set(mapped_ids).difference(self.values)
-        keys = {self.group_by_mapping[mid] for mid in pending if mid in self.group_by_mapping}
-        for key in keys:
-            pending.update(self.members[key])
-        individual = {mid: FileCpuTimes() for mid in pending}
-        shared = {key: FileCpuTimes() for key in keys}
+    def load(
+        self, session: Session, profiles: Sequence[ProfileCostKey]
+    ) -> dict[ProfileCostKey, dict[str, Any]]:
+        """Cache by mapping and required protocols, including for a shared substrate pair."""
+        pending: dict[UUID, set[ProfileLevels]] = defaultdict(set)
+        shared: dict[tuple[str, ProfileLevels], FileCpuTimes] = {}
+        for mid, levels in set(profiles).difference(self.values):
+            key = self.group_by_mapping.get(mid)
+            if key is None:
+                pending[mid].add(levels)
+            elif (key, levels) not in shared:
+                shared[key, levels] = FileCpuTimes()
+                for member in self.members[key]:
+                    pending[member].add(levels)
+
         ids = sorted(pending, key=str)
         for start in range(0, len(ids), 256):
-            rows = session.exec(
-                mapped_reaction_file_time_statement(ids[start : start + 256], cpu_time=True)
-            )
-            for mid, role, artifact_id, revision, seconds in rows:
-                individual[mid].add(role, artifact_id, int(revision), seconds)
-                group_key = self.group_by_mapping.get(mid)
-                if group_key in shared:
-                    shared[group_key].add(role, artifact_id, int(revision), seconds)
-        shared_hours = {key: times.hours() for key, times in shared.items()}
-        for mid, times in individual.items():
-            group_key = self.group_by_mapping.get(mid)
-            self.values[mid] = {
-                **times.hours(),
-                "substrate_pair_key": group_key,
-                "substrate_pair_reaction_count": (
-                    len(self.members[group_key]) if group_key else None
-                ),
-                **{
-                    f"substrate_pair_{column}": shared_hours[group_key][column]
-                    if group_key
-                    else None
-                    for column in CPU_TIME_COLUMNS
-                },
+            batch = load_mapped_reaction_runtimes(session, ids[start : start + 256])
+            for mid, costs in batch.items():
+                key = self.group_by_mapping.get(mid)
+                for levels in pending[mid]:
+                    group = shared[key, levels] if key is not None else None
+                    times = costs.for_levels(levels, shared=group)
+                    self.values[mid, levels] = {
+                        **times.hours(),
+                        "substrate_pair_key": key,
+                        "substrate_pair_reaction_count": len(self.members[key]) if key else None,
+                        **{f"substrate_pair_{column}": None for column in CPU_TIME_COLUMNS},
+                    }
+        for (key, levels), group_costs in shared.items():
+            totals = {
+                f"substrate_pair_{column}": value for column, value in group_costs.hours().items()
             }
-        return {mid: self.values[mid] for mid in mapped_ids}
+            for member in self.members[key]:
+                self.values[member, levels].update(totals)
+        return {profile: self.values[profile] for profile in profiles}

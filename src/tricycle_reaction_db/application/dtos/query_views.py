@@ -1125,9 +1125,8 @@ class MappedReactionThermodynamicsProfile(QueryView):
     products: ThermodynamicStateView | None = None
     activation: ThermodynamicDifferenceView | None = None
     reaction: ThermodynamicDifferenceView | None = None
-    # Runtime is summed from distinct source files for each state.  It is
-    # All attributable candidate files of this mapping, independently of the
-    # selected energy minima; separate from per-frame running_time_seconds.
+    # These legacy names carry file CPU seconds for the electronic and thermal
+    # protocols of this profile. Each stage and the union deduplicate files.
     reactants_running_time_seconds: float | None = None
     transition_state_running_time_seconds: float | None = None
     products_running_time_seconds: float | None = None

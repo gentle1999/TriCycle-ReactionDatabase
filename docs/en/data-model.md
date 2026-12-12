@@ -532,24 +532,24 @@ are updated together in the actual refresh transaction. Existing jobs retain
 their lease and retry behavior. Null energies caused by incomplete sources alone
 do not trigger repeated refreshes.
 
-Each mapped-reaction thermodynamic profile also stores file-level runtimes for
-reactants, transition state, products, and the full path. Values are summed
-over distinct `ArtifactFile` ids for all recorded candidates of the mapping,
-independently of the minimum-energy profile selection. Endpoints use their
-exact concrete topologies; TS files come from mapping bindings and inference
-sources. Attributable non-converged candidates also contribute. The latest
-represented parse revision supplies each file's runtime. The full-path value
-uses the union across the three stages. Profiles of the same mapping repeat
-this search cost, so their runtime columns must not be summed across rows.
-Unknown candidate runtimes remain null rather than being treated as zero. These
-wall-time caches remain available for detail reads. Reaction CSV exports instead
-read file-level `ParseRevision.cpu_time_seconds` directly and divide by 3600.
-The four former seconds columns are replaced with `reactants_cpu_time_hours`,
-`transition_state_cpu_time_hours`, `products_cpu_time_hours`, and
-`total_cpu_time_hours`. Neither wall time nor sums of frame times substitute for
-missing file CPU time. A missing candidate value makes the corresponding stage
-and union total unknown. Reparses take effect on the next export without waiting
-for a profile refresh.
+The four profile `*_running_time_seconds` fields store file CPU seconds for the
+reactants, transition state, products and full path. Each row includes the union
+of its electronic and thermochemistry protocols. Matching uses the same
+normalized level identity as energy selection. Thermal assumptions add no
+separate calculation. For example, a native Gaussian profile excludes ORCA
+single points. A corrected profile includes both the Gaussian optimization and
+frequency files and the ORCA single points.
+
+Endpoints use the exact concrete participant topologies. TS files come from
+mapping bindings and inference sources. All candidates at the required levels
+count, including non-converged attempts and candidates above the minimum.
+Each stage and the full path independently deduplicate files by `ArtifactFile`
+and read `ParseRevision.cpu_time_seconds` from the latest represented revision.
+Missing file CPU time leaves that stage and the path total unknown. Wall time
+and per-frame sums never fill a gap. The CSV applies these rules on live data,
+dividing seconds by 3600 for `reactants_cpu_time_hours`,
+`transition_state_cpu_time_hours`, `products_cpu_time_hours` and
+`total_cpu_time_hours`.
 
 Exports also include `substrate_pair_key`, `substrate_pair_reaction_count`, and
 the same four CPU-hour columns prefixed with `substrate_pair_`. The group is the
@@ -558,9 +558,9 @@ coefficients, scoped to all accessible mappings in the current project. Atom
 maps, reactant order, and legacy topology IDs do not affect grouping; stereo
 does. Stage totals union source files across all group members before deduplication,
 and the overall total unions files across stages. They are not sums of mapping
-totals. All group rows share the same values regardless of export filters, energy
-conditions, profile count, or pagination; do not sum these repeated values across
-rows. Incomplete reactant definitions leave group fields empty while preserving
+totals. Group totals depend on the required protocols of the row and stay
+independent of export filters, energy conditions and pagination. Different levels
+can share files, so summing rows can double-count CPU time. Incomplete reactant definitions leave group fields empty while preserving
 individual costs. Export only reads data and does not modify signed TS endpoints
 or other source records.
 The `mapped_reaction_url` column provides an absolute link to the mapped reaction detail page,

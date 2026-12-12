@@ -412,26 +412,24 @@ mapped stereo graph；不能把不同立体异构体当作替代来源。已有�
 巡检会补入持久化刷新任务；引用、atom maps 和 profile 在实际刷新事务中一起更新。
 已有任务沿用租约和重试机制。来源不完整导致的空能量不会单独触发重复刷新。
 
-每个 `MappedReaction` 热力学 profile 还记录前体、过渡态、后体和全路径文件级计算用时。
-这些值统计当前 mapping 的全部已记录候选计算，不随 profile 的最低能量选择缩小范围：
-前、后体按参与物的具体拓扑收集全部来源日志；TS 按该 mapping 的几何绑定和推断来源收集。
-有可归属来源记录的未收敛候选也计入。按 `ArtifactFile` 去重后，将各文件对应最新来源 revision
-的 `ParseRevision.running_time_seconds` 相加；全路径总用时对三部分的文件并集再次去重。
-同一 mapping 的不同 profile 行重复携带这组总成本，不能跨行直接相加。
-候选文件用时缺失时保留空值，不将未知成本当作零。反应路径
-这些 wall-time 缓存用于详情读取；反应数据 CSV 导出单独读取文件级
-`ParseRevision.cpu_time_seconds`，统一除以 3600，以小时输出
+每个热力学 profile 的 `*_running_time_seconds` 字段记录前体、过渡态、后体和全路径的
+文件级 CPU 秒数。以该行电子能级别和热化学级别的并集确定所需计算，按与能量选源一致的
+方法、基组、色散和溶剂等协议字段匹配。热化学假设本身不增加计算文件。Gaussian 优化和
+频率计算的原生级别只计入该级别的文件。使用 ORCA 单点校正时，还要加上 ORCA 单点文件。
+
+前后体按具体拓扑、过渡态按几何绑定和推断来源收集该级别的全部候选，包括未收敛和未入选
+最低能量的候选。每个阶段及全路径分别按 `ArtifactFile` 去重，读取匹配来源中最新修订的
+`ParseRevision.cpu_time_seconds`。文件 CPU 时间缺失时，相应阶段及全路径保留空值。
+不累加帧时间，也不用墙钟时间补缺。CSV 导出按同一规则实时计算并除以 3600，输出
 `reactants_cpu_time_hours`、`transition_state_cpu_time_hours`、
-`products_cpu_time_hours`、`total_cpu_time_hours`，替代原有秒数列。
-不累加逐帧时间，不用 wall time 补齐缺失 CPU 时间；来源文件存在未知 CPU 时间时，
-对应阶段和全路径总值保留为空。重新解析后的文件时间在下次导出时直接生效。
+`products_cpu_time_hours`、`total_cpu_time_hours`。
 
 导出还提供 `substrate_pair_key`、`substrate_pair_reaction_count`，以及上述四列加
 `substrate_pair_` 前缀后的组总值。分组覆盖当前项目有权访问的全部映射反应，按前体的
 canonical 立体拓扑及计量数构成无序多重集，忽略 atom-map 编号和底物排列顺序，保留
 立体构型；旧、新拓扑 ID 不影响分组。每个阶段跨组内反应合并文件集合，再按文件去重，
-全路径对三个阶段文件的并集去重；不能直接相加各 mapping 的成本。组内所有行共享
-相同总值，不随导出筛选、能量条件、profile 行数或分页变化，不能再次逐行相加。
+全路径对三个阶段文件的并集去重；不能直接相加各 mapping 的成本。组内依赖相同计算级别的行共享
+总值，不随导出筛选、能量条件或分页变化。不同级别的行可能共享文件，不能逐行相加。
 缺少完整前体定义的记录保留单条成本，组字段为空。所有统计只读取数据，不改写 TS
 位移端点或其他原始记录。导出表还包含 `mapped_reaction_url` 列，提供带 `project_id`
 的映射反应详情页完整访问链接。

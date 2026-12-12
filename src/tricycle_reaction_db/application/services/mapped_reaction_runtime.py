@@ -1,15 +1,21 @@
-"""File-level cost of all recorded candidates belonging to a mapped reaction."""
+"""File CPU costs of the calculation levels required by each thermodynamic profile."""
 
-from collections.abc import Iterable, Sequence
-from typing import Any
+from collections import defaultdict
+from collections.abc import Sequence
+from math import fsum
+from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import case, literal
+from sqlalchemy.orm import defer
 from sqlmodel import Session, col, select
 
+from tricycle_reaction_db.application.services.geometry_energy import protocol_level_view
 from tricycle_reaction_db.db.models import (
     ArtifactFile,
     CalculationFrame,
+    CalculationProtocol,
+    CalculationSegment,
     Geometry,
     MappedReaction,
     MappedReactionNode,
@@ -24,61 +30,104 @@ from tricycle_reaction_db.domain.enums import (
     StorageStatus,
 )
 
-RUNTIME_COLUMNS = (
-    "reactants_running_time_seconds",
-    "transition_state_running_time_seconds",
-    "products_running_time_seconds",
-    "total_running_time_seconds",
-)
+STAGES = ("reactants", "transition_state", "products", "total")
+RUNTIME_COLUMNS = tuple(f"{stage}_running_time_seconds" for stage in STAGES)
+ProtocolLevel = tuple[str | None, ...]
+ProfileLevels = frozenset[ProtocolLevel]
 
 
-def aggregate_mapped_reaction_runtimes(
-    mapped_reaction_ids: Sequence[UUID], rows: Iterable[Any]
-) -> dict[UUID, dict[str, float | None]]:
-    """Deduplicate files per stage and across the complete mapping's search."""
+def profile_levels(
+    electronic_level: Sequence[str | None], thermochemistry_level: Sequence[str | None]
+) -> ProfileLevels:
+    """A corrected energy depends on both protocols. Thermal assumptions add no job."""
+    thermal = tuple(thermochemistry_level)
+    if thermal and (thermal[-1] or "").startswith('{"thermal_assumptions_v1":'):
+        thermal = thermal[:-1]
+    return frozenset(level for level in (tuple(electronic_level), thermal) if level)
 
-    files: dict[UUID, dict[str, dict[UUID, tuple[int, float | None]]]] = {
-        mid: {role: {} for role in ("reactants", "transition_state", "products", "total")}
-        for mid in mapped_reaction_ids
-    }
-    for mid, role, artifact_id, revision, runtime in rows:
+
+class FileCpuTimes:
+    """Deduplicate represented file revisions independently per stage and overall."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, dict[UUID, tuple[int, float | None]]] = {
+            stage: {} for stage in STAGES
+        }
+
+    def add(self, role: str, artifact_id: UUID, revision: int, seconds: float | None) -> None:
         for stage in (role, "total"):
-            previous = files[mid][stage].get(artifact_id)
-            if previous is None or int(revision) > previous[0]:
-                files[mid][stage][artifact_id] = (int(revision), runtime)
+            previous = self.files[stage].get(artifact_id)
+            if previous is None or revision > previous[0]:
+                self.files[stage][artifact_id] = (revision, seconds)
 
-    def total(entries: dict[UUID, tuple[int, float | None]]) -> float | None:
-        if not entries or any(value is None for _, value in entries.values()):
+    def _total(self, stage: str) -> float | None:
+        files = self.files[stage]
+        if not files or any(seconds is None for _, seconds in files.values()):
             return None
-        return round(sum(float(value) for _, value in entries.values() if value is not None), 6)
+        return fsum(seconds for _, seconds in files.values() if seconds is not None)
 
-    return {
-        mid: {f"{stage}_running_time_seconds": total(entries) for stage, entries in stages.items()}
-        for mid, stages in files.items()
-    }
+    def seconds(self) -> dict[str, float | None]:
+        return {
+            f"{stage}_running_time_seconds": (
+                round(seconds, 6) if (seconds := self._total(stage)) is not None else None
+            )
+            for stage in STAGES
+        }
+
+    def hours(self) -> dict[str, float | None]:
+        return {
+            f"{stage}_cpu_time_hours": (
+                seconds / 3600.0 if (seconds := self._total(stage)) is not None else None
+            )
+            for stage in STAGES
+        }
+
+
+class MappingCpuTimes:
+    """Index all attributable attempts, including non-minimum and failed candidates."""
+
+    def __init__(self) -> None:
+        self.by_level: dict[ProtocolLevel, list[tuple[str, UUID, int, float | None]]] = defaultdict(
+            list
+        )
+
+    def for_levels(
+        self, levels: ProfileLevels, *, shared: FileCpuTimes | None = None
+    ) -> FileCpuTimes:
+        times = FileCpuTimes()
+        for level in levels:
+            for role, artifact_id, revision, seconds in self.by_level.get(level, ()):
+                times.add(role, artifact_id, revision, seconds)
+                if shared is not None:
+                    shared.add(role, artifact_id, revision, seconds)
+        return times
 
 
 def load_mapped_reaction_runtimes(
     session: Session, mapped_reaction_ids: Sequence[UUID]
-) -> dict[UUID, dict[str, float | None]]:
-    """Count all attributable logs, without energy or convergence screening.
-
-    Endpoint candidates belong to the exact concrete participant topologies;
-    TS candidates come from mapping bindings and inference source frames.
-    Failed/non-minimum candidates with persisted source evidence still cost
-    time. Source ownership is enforced independently of profile selection.
-    """
-
-    if not mapped_reaction_ids:
-        return {}
+) -> dict[UUID, MappingCpuTimes]:
+    """Load the same normalized protocol identities used by energy selection once per batch."""
+    result = {mid: MappingCpuTimes() for mid in mapped_reaction_ids}
+    if not result:
+        return result
     rows = session.exec(mapped_reaction_file_time_statement(mapped_reaction_ids)).all()
-    return aggregate_mapped_reaction_runtimes(mapped_reaction_ids, rows)
+    protocol_ids = {row[5] for row in rows if row[5] is not None}
+    if not protocol_ids:
+        return result
+    protocols = session.exec(
+        select(CalculationProtocol)
+        .where(col(CalculationProtocol.id).in_(protocol_ids))
+        .options(defer(cast(Any, CalculationProtocol.normalized_spec)))
+    ).all()
+    levels = {protocol.id: tuple(protocol_level_view(protocol)) for protocol in protocols}
+    for mid, role, artifact_id, revision, seconds, protocol_id in rows:
+        if (level := levels.get(protocol_id)) is not None:
+            result[mid].by_level[level].append((role, artifact_id, int(revision), seconds))
+    return result
 
 
-def mapped_reaction_file_time_statement(
-    mapped_reaction_ids: Sequence[UUID], *, cpu_time: bool = False
-) -> Any:
-    """Distinct file/revision witnesses, shared by wall-time profiles and CPU exports."""
+def mapped_reaction_file_time_statement(mapped_reaction_ids: Sequence[UUID]) -> Any:
+    """Distinct file/revision/protocol witnesses for profile refresh and live exports."""
 
     def sources(mapped_id: Any, role: Any) -> tuple[Any, ...]:
         return (
@@ -86,14 +135,16 @@ def mapped_reaction_file_time_statement(
             role,
             col(ArtifactFile.id),
             col(ParseRevision.revision_number),
-            col(ParseRevision.cpu_time_seconds if cpu_time else ParseRevision.running_time_seconds),
+            col(ParseRevision.cpu_time_seconds),
+            col(CalculationSegment.protocol_id),
         )
 
     def file_sources(statement: Any) -> Any:
         return (
             statement.join(
-                ParseRevision, col(CalculationFrame.parse_revision_id) == col(ParseRevision.id)
+                CalculationSegment, col(CalculationFrame.segment_id) == col(CalculationSegment.id)
             )
+            .join(ParseRevision, col(CalculationFrame.parse_revision_id) == col(ParseRevision.id))
             .join(ArtifactFile, col(ParseRevision.artifact_file_id) == col(ArtifactFile.id))
             .where(
                 col(MappedReaction.id).in_(mapped_reaction_ids),

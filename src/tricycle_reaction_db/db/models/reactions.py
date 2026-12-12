@@ -697,7 +697,7 @@ class MappedReactionThermodynamicProfile(SQLModel, table=True):
     products_enthalpy_hartree: float | None = Field(default=None)
     products_gibbs_free_energy_hartree: float | None = Field(default=None)
     products_entropy_cal_mol_k: float | None = Field(default=None)
-    # Distinct source-file runtimes for each state and their global union.
+    # Distinct file CPU seconds at the profile’s required levels per state and across states.
     reactants_running_time_seconds: float | None = Field(default=None)
     transition_state_running_time_seconds: float | None = Field(default=None)
     products_running_time_seconds: float | None = Field(default=None)

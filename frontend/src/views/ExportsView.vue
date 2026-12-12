@@ -205,7 +205,7 @@ function formatDate(value: string | null | undefined): string {
           <span class="export-format">CSV</span>
         </header>
         <p class="export-card-description">导出所选范围内的映射反应自由能、活化自由能、各阶段 CPU 小时、相同底物组的去重总 CPU 小时和反应详情访问链接。项目和筛选条件均可按需调整。</p>
-        <p class="export-input-help">CPU 用时按文件去重，包含全部前体、TS 和后体候选日志。相同底物组保留立体构型和计量数、忽略底物顺序，共享当前项目全部同组反应的去重总值，不随筛选或分页变化；组内多行不能再次相加。缺失 CPU 用时保留为空。</p>
+        <p class="export-input-help">每行仅统计该级别所需的候选文件。单点校正包含优化和频率计算的 CPU 用时。各阶段和全路径分别按文件去重。同一底物组按相同的计算级别跨反应去重，组内总值不受筛选和分页影响。缺失 CPU 用时保留为空。</p>
 
         <dl class="export-spec-list">
           <div><dt>浏览范围</dt><dd>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? "未选择项目" }}<code v-if="currentProjectId && !projectContext.browseScope.value">{{ currentProjectId }}</code></dd></div>
