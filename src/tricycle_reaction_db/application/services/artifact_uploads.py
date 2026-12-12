@@ -164,6 +164,7 @@ from tricycle_reaction_db.application.services.reaction_geometry_reconciliation 
     bind_transition_state_frame,
     ensure_transition_state_path,
 )
+from tricycle_reaction_db.application.services.shared_parse import input_key, reuse_parse
 from tricycle_reaction_db.application.services.ts_endpoint_fallback import endpoint_provenance
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.core.units import CM_INVERSE, magnitude_in
@@ -779,6 +780,33 @@ async def _run_molop_file_pipeline(
     finally:
         if acquired_file_slot:
             effective_file_slots.release()
+
+
+async def _shared_molop_pipeline(
+    source: bytes | Path,
+    filename: str,
+    *,
+    artifact_sha256: str,
+    submission_slots: asyncio.Semaphore | None = None,
+) -> _ParsedArtifact:
+    if filename.lower().endswith(".gz"):
+        if isinstance(source, bytes):
+            header = source[:2]
+        else:
+            with source.open("rb") as stream:
+                header = stream.read(2)
+        if header != GZIP_MAGIC:
+            raise ArtifactUploadError("uploaded gzip artifact is invalid")
+    key = input_key(artifact_sha256, filename, MOLOP_PARSE_OPTIONS)
+    return await reuse_parse(
+        key,
+        lambda: _run_molop_file_pipeline(
+            source,
+            filename,
+            artifact_sha256=artifact_sha256,
+            submission_slots=submission_slots,
+        ),
+    )
 
 
 def _source_size_bytes(source: bytes | Path) -> int:
@@ -3378,6 +3406,7 @@ def _persist_parsed_artifact(
         session,
         artifact=artifact,
         chem_file=parsed.chem_file,
+        evidence=parsed.file_evidence,
         records=list(parsed.frame_records),
         source_compression=parsed.source_compression,
         record_sha256=parsed.record_sha256,
@@ -4821,7 +4850,7 @@ class ArtifactUploadService:
                             artifact.content_sha256,
                         )
                     )
-                parsed = await _run_molop_file_pipeline(
+                parsed = await _shared_molop_pipeline(
                     parser_source,
                     artifact.original_filename,
                     artifact_sha256=artifact.content_sha256,
@@ -6170,7 +6199,7 @@ class ArtifactUploadService:
             parsed: _ParsedArtifact | Exception
             molop_started_at = perf_counter()
             try:
-                parsed = await _run_molop_file_pipeline(
+                parsed = await _shared_molop_pipeline(
                     reservation.source,
                     files[index].filename,
                     artifact_sha256=reservation.content_sha256,

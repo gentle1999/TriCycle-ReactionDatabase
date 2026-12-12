@@ -9,7 +9,9 @@ from typing import Any, Final
 
 import numpy as np
 import numpy.typing as npt
+from sqlalchemy import func
 from sqlalchemy.engine.interfaces import Dialect
+from sqlalchemy.sql.elements import ColumnElement
 from sqlalchemy.types import LargeBinary, TypeDecorator
 
 # Prototype limit. Revisit with representative Gaussian and ORCA matrix sizes.
@@ -225,3 +227,12 @@ class NumpyArray(TypeDecorator[npt.NDArray[np.generic]]):
         if x.dtype != y.dtype or x.shape != y.shape:
             return False
         return bool(np.array_equal(x, y, equal_nan=True))
+
+
+class SharedNumpyArray(NumpyArray):
+    """The database column references an immutable NPY payload by digest."""
+
+    cache_ok = True
+
+    def column_expression(self, column: Any) -> ColumnElement[Any]:
+        return func.tricycle_read_parse_array(column, type_=NumpyArray())

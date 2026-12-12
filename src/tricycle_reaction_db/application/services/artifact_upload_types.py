@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from rdkit import Chem
@@ -27,6 +27,9 @@ from tricycle_reaction_db.domain.enums import (
 )
 from tricycle_reaction_db.ingestion import MolOPFrameRecords
 from tricycle_reaction_db.storage.rustfs import RustFSSettings
+
+if TYPE_CHECKING:
+    from tricycle_reaction_db.application.services.shared_parse import FileEvidence
 
 
 class ArtifactUploadError(RuntimeError):
@@ -94,6 +97,7 @@ class _ParsedArtifact:
     record_sha256: str | None = None
     artifact_sha256: str | None = None
     parse_diagnostics: tuple[dict[str, Any], ...] = ()
+    file_evidence: FileEvidence | None = None
 
 
 @dataclass(frozen=True, slots=True)

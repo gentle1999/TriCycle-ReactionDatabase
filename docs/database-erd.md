@@ -1,9 +1,9 @@
 # 数据库实体关系图
 
-> 当前 schema：Alembic `0054_profile_refresh_dirty`
+> 当前 schema：Alembic `0074_frame_search_counts`
 > 生成来源：NexusX `ErDiagram.from_sqlmodel(...)`（实体来自 SQLModel 导出注册表）
-> 完整性：65 张表、805 个列、
-> 106 条外键约束，未省略物理表、列或 FK。
+> 完整性：82 张表、927 个列、
+> 117 条外键约束，未省略物理表、列或 FK。
 
 本文区分物理持久化后端和进程内对象。RustFS 与 PostgreSQL 不共享事务；
 `artifact_file` 只保存 RustFS locator、内容 hash 和状态，原始逻辑字节不进入
@@ -13,11 +13,9 @@ PostgreSQL；RDKit cartridge、ARRAY、JSONB 和 BYTEA 是 PostgreSQL 内部列�
 Artifact SHA-256 和大小仍以原始逻辑字节为准。新上传对象按 UTC 小时分区，
 上传失败由生命周期 Hook 定点补偿；可选 GC 的水位和运行审计存放 PostgreSQL；
 对象是否保留以 ArtifactFile 关系为准。
-跨用户/项目共享边界固定为不可变 ArtifactFile；其解析、帧、化学身份、反应和派生关系
-必须沿同一项目归属访问。无法唯一归属的历史派生行记录在隔离台账中，不进入普通项目查询。
-所有项目派生查询都必须同时带显式 project_id，并由当前认证用户的项目权限缩小结果集；
-缺少 project_id 或无权访问项目时 fail closed。只有原始 ArtifactFile 可作为公共缓存边界，
-且仍按 project_id 过滤，不暴露解析、状态或任何派生元数据。
+相同文件、版本及配置可复用解析快照。相同 NPY 字节只保存一份。
+各项目持有自己的文件来源、修订、帧及派生关系。目录仅归并用户可读的来源。
+组织范围仍逐项目授权。单项目详情通过原来的 project_id 和记录 ID 访问。
 
 ## 物理存储边界
 
@@ -50,6 +48,21 @@ flowchart TB
                 upload_batch_item["upload_batch_item"]
                 calculation_protocol["calculation_protocol"]
                 parse_revision["parse_revision"]
+                frame_catalog_epoch["frame_catalog_epoch"]
+                frame_catalog_rank["frame_catalog_rank"]
+                frame_catalog_slice["frame_catalog_slice"]
+                frame_number_pattern["frame_number_pattern"]
+                frame_search_block["frame_search_block"]
+                frame_search_directory["frame_search_directory"]
+                frame_search_partition["frame_search_partition"]
+                frame_search_rank["frame_search_rank"]
+                parse_revision_frame_bucket["parse_revision_frame_bucket"]
+                parse_revision_frame_count["parse_revision_frame_count"]
+                shared_parse_result["shared_parse_result"]
+                shared_parse_claim["shared_parse_claim"]
+                shared_parse_snapshot["shared_parse_snapshot"]
+                shared_parse_snapshot_array["shared_parse_snapshot_array"]
+                shared_parse_array["shared_parse_array"]
                 calculation_segment["calculation_segment"]
                 calculation_frame["calculation_frame"]
             end
@@ -72,7 +85,7 @@ flowchart TB
                 geometry_optimization_result["geometry_optimization_result"]
                 vibration_result["vibration_result"]
                 calculation_status_result["calculation_status_result"]
-                scientific_array["scientific_array<br/>NPY BYTEA"]
+                scientific_array["scientific_array<br/>NPY digest"]
                 thermochemistry_result["thermochemistry_result"]
                 molecular_orbital_result["molecular_orbital_result"]
                 charge_spin_population_result["charge_spin_population_result"]
@@ -99,6 +112,8 @@ flowchart TB
                 mapped_reaction["mapped_reaction"]
                 mapped_reaction_thermodynamic_profile["mapped_reaction_thermodynamic_profile"]
                 mapped_reaction_thermodynamic_profile_source["mapped_reaction_thermodynamic_profile_source"]
+                mapped_reaction_thermodynamic_profile_refresh_job["mapped_reaction_thermodynamic_profile_refresh_job"]
+                units_ts_dataset_export_job["units_ts_dataset_export_job"]
                 mapped_reaction_participant["mapped_reaction_participant"]
                 mapped_reaction_node["mapped_reaction_node"]
                 mapped_reaction_node_geometry["mapped_reaction_node_geometry"]
@@ -124,24 +139,24 @@ flowchart TB
     classDef postgres fill:#eaf2ff,stroke:#0969da,color:#1f2328
     classDef memory fill:#f1f3f5,stroke:#57606a,color:#1f2328,stroke-dasharray: 5 5
     class rustfs_object rustfs
-    class user_account,auth_session,mcp_access_token,external_identity,organization,organization_membership,project,project_membership,project_invitation,audit_event,derived_data_isolation_quarantine,artifact_file,artifact_ingestion,upload_batch,upload_batch_item,calculation_protocol,parse_revision,calculation_segment,calculation_frame,storage_garbage_collection_state,storage_garbage_collection_run,molecular_formula,molecular_topology,molecular_topology_abstraction,molecular_topology_derivation,geometry,project_geometry_catalog,project_geometry_catalog_count,frame_energy_result,energy_observation,geometry_optimization_result,vibration_result,calculation_status_result,scientific_array,thermochemistry_result,molecular_orbital_result,charge_spin_population_result,atomic_population_series,polarizability_result,nmr_result,nmr_shielding_tensor,bond_order_result,total_spin_result,single_point_property_result,electronic_state_set,electronic_state,electronic_configuration,multireference_result,implicit_solvation_result,scientific_array_assignment,workflow_manifest,manifest_artifact_binding,logical_reaction,logical_reaction_participant,logical_participant_concrete_topology,mapped_reaction,mapped_reaction_thermodynamic_profile,mapped_reaction_thermodynamic_profile_source,mapped_reaction_participant,mapped_reaction_node,mapped_reaction_node_geometry,mapped_reaction_node_geometry_mapping,mapped_reaction_edge,transition_state_inference,transition_state_endpoint postgres
+    class user_account,auth_session,mcp_access_token,external_identity,organization,organization_membership,project,project_membership,project_invitation,audit_event,derived_data_isolation_quarantine,artifact_file,artifact_ingestion,upload_batch,upload_batch_item,calculation_protocol,parse_revision,frame_catalog_epoch,frame_catalog_rank,frame_catalog_slice,frame_number_pattern,frame_search_block,frame_search_directory,frame_search_partition,frame_search_rank,parse_revision_frame_bucket,parse_revision_frame_count,shared_parse_result,shared_parse_claim,shared_parse_snapshot,shared_parse_snapshot_array,shared_parse_array,calculation_segment,calculation_frame,storage_garbage_collection_state,storage_garbage_collection_run,molecular_formula,molecular_topology,molecular_topology_abstraction,molecular_topology_derivation,geometry,project_geometry_catalog,project_geometry_catalog_count,frame_energy_result,energy_observation,geometry_optimization_result,vibration_result,calculation_status_result,scientific_array,thermochemistry_result,molecular_orbital_result,charge_spin_population_result,atomic_population_series,polarizability_result,nmr_result,nmr_shielding_tensor,bond_order_result,total_spin_result,single_point_property_result,electronic_state_set,electronic_state,electronic_configuration,multireference_result,implicit_solvation_result,scientific_array_assignment,workflow_manifest,manifest_artifact_binding,logical_reaction,logical_reaction_participant,logical_participant_concrete_topology,mapped_reaction,mapped_reaction_thermodynamic_profile,mapped_reaction_thermodynamic_profile_source,mapped_reaction_thermodynamic_profile_refresh_job,units_ts_dataset_export_job,mapped_reaction_participant,mapped_reaction_node,mapped_reaction_node_geometry,mapped_reaction_node_geometry_mapping,mapped_reaction_edge,transition_state_inference,transition_state_endpoint postgres
     class molop_models,runtime_objects memory
 ```
 
 | 数据形态 | 持久化后端 | 权威内容 |
 | --- | --- | --- |
 | 原始 Gaussian/ORCA/input/manifest bytes | RustFS | object bytes 和 object-store version/ETag |
-| Artifact 索引、解析、化学、反应与结果实体 | PostgreSQL | 65 张关系表及其约束 |
+| Artifact 索引、解析、化学、反应与结果实体 | PostgreSQL | 82 张关系表及其约束 |
 | 用户、外部身份、组织、项目与成员关系 | PostgreSQL | 本地授权主体、OIDC 映射和角色权限边界 |
 | `molecular_topology.mol`、`geometry.mol` | PostgreSQL + RDKit cartridge | 分子图与带坐标 mol |
-| `geometry.internal_coordinates`、`scientific_array.data` | PostgreSQL `BYTEA` | `allow_pickle=False` 的 NPY bytes |
+| `geometry.internal_coordinates`、`shared_parse_array.payload` | PostgreSQL `BYTEA` | `allow_pickle=False` 的 NPY bytes |
 | 向量/枚举序列 | PostgreSQL `ARRAY` | 原子序、shape、occupancy、mode index 等 |
 | provenance、diagnostics、metadata | PostgreSQL `JSONB` | 结构化但不参与数值矩阵存储的事实 |
 | MolOP models、临时 `Chem.Mol`、临时 `ndarray` | 不持久化；进程内 | 解析和入库过程的临时对象 |
 
 ## 全量物理 ERD
 
-下图由 NexusX 从全部 65 个 SQLModel 实体生成；实体字段和 ORM 关系来自模型注册表，不在脚本中重复维护。
+下图由 NexusX 从全部 82 个 SQLModel 实体生成；实体字段和 ORM 关系来自模型注册表，不在脚本中重复维护。
 物理 FK、UNIQUE、CHECK 和 index 的逐表计数在后续清单中列出，并以 SQLModel/Alembic
 定义为权威。
 
@@ -289,6 +304,10 @@ erDiagram
         string max_displacement_threshold_bohr
         string max_displacement_converged
         string running_time_seconds
+        string wall_time_seconds
+        string cpu_time_seconds
+        string cpu_time_source
+        string cpu_time_num_processes
         string frequency_count
         string negative_frequency_count
         string lowest_frequency_cm1
@@ -381,6 +400,7 @@ erDiagram
         string state_set_id
         string state_ordinal
         string state_index
+        string is_ground_state
         string root
         string label
         string multiplicity
@@ -421,6 +441,28 @@ erDiagram
         string claims
         string last_authenticated_at
     }
+    FrameCatalogEpoch {
+        string writer_pid
+        string changes
+    }
+    FrameCatalogRank {
+        string term
+        string shift
+        string block
+        string project_id
+        string preceding
+        string aliases
+        string hits
+    }
+    FrameCatalogSlice {
+        string result_key
+        string first_position
+        string positions
+        string projects
+        string buckets
+        string labels
+        string search_text
+    }
     FrameEnergyResult {
         string id
         string created_at
@@ -435,12 +477,43 @@ erDiagram
         string ccsd_t_energy_hartree
         string source_schema_version
     }
+    FrameNumberPattern {
+        string digest
+        string positions
+        string matches
+    }
+    FrameSearchBlock {
+        string shift
+        string block
+        string version
+        string payload
+    }
+    FrameSearchDirectory {
+        string digest
+        string created_at
+    }
+    FrameSearchPartition {
+        string part
+        string version
+        string estimated_bytes
+        string payload
+    }
+    FrameSearchRank {
+        string digest
+        string shift
+        string block
+        string version
+        string hits
+        string children
+        string stops
+    }
     Geometry {
         string id
         string created_at
         string project_id
         string topology_id
         string mol
+        string mol_atom_properties
         string internal_coordinates
         string internal_coordinate_distances_angstrom
         string internal_coordinate_angles_degrees
@@ -543,12 +616,14 @@ erDiagram
         string label
         string mapped_reaction_kind
         string mapped_reaction_smiles
+        string normalization_metadata
         string reaction
         string reaction_structural_bfp
         string reaction_structural_bfp_schema_version
         string mapping_hash
         string thermodynamic_profile_policy_version
-        string thermodynamic_profile_dirty
+        string thermodynamic_profile_generation
+        string thermodynamic_profile_materialized_generation
         string minimum_activation_gibbs_free_energy_kcal_mol
         string maximum_activation_gibbs_free_energy_kcal_mol
         string minimum_reaction_gibbs_free_energy_kcal_mol
@@ -639,6 +714,20 @@ erDiagram
         string reaction_gibbs_free_energy_kcal_mol
         string reaction_entropy_cal_mol_k
     }
+    MappedReactionThermodynamicProfileRefreshJob {
+        string mapped_reaction_id
+        string requested_generation
+        string status
+        string priority
+        string requested_at
+        string available_at
+        string lease_id
+        string lease_expires_at
+        string attempt_count
+        string last_error
+        string created_at
+        string updated_at
+    }
     MappedReactionThermodynamicProfileSource {
         string id
         string created_at
@@ -674,6 +763,11 @@ erDiagram
         string created_at
         string frame_id
         string electronic_state
+        string orbital_basis
+        string occupancy_origin
+        string total_occupancies
+        string reported_homo_index
+        string reported_lumo_index
         string alpha_orbital_count
         string beta_orbital_count
         string coefficient_count
@@ -689,10 +783,14 @@ erDiagram
         string project_id
         string formula_id
         string mol
+        string coordinate_complete_mol
+        string coordinate_complete_mol_format
+        string mol_atom_properties
         string morgan_bfp
         string morgan_bfp_schema_version
         string canonical_isomeric_smiles
         string graph_hash
+        string stereo_agnostic_graph_hash
         string identity_schema_version
         string atom_count
         string heavy_atom_count
@@ -783,6 +881,7 @@ erDiagram
         string id
         string created_at
         string artifact_file_id
+        string shared_result_id
         string revision_number
         string reparse_of_id
         string export_schema_version
@@ -804,6 +903,10 @@ erDiagram
         string source_size_bytes
         string source_compression
         string running_time_seconds
+        string wall_time_seconds
+        string cpu_time_seconds
+        string cpu_time_source
+        string cpu_time_num_processes
         string source_complete
         string parse_completeness
         string parse_diagnostics
@@ -815,6 +918,17 @@ erDiagram
         string error_metadata
         string started_at
         string completed_at
+    }
+    ParseRevisionFrameBucket {
+        string parse_revision_id
+        string bucket
+        string complete
+        string positions
+    }
+    ParseRevisionFrameCount {
+        string parse_revision_id
+        string frame_count
+        string complete_frame_count
     }
     PolarizabilityResult {
         string id
@@ -903,6 +1017,27 @@ erDiagram
         string single_point_property_result_id
         string electronic_state_id
     }
+    SharedParseArray {
+        string digest
+        string payload
+    }
+    SharedParseClaim {
+        string input_key
+        string owner
+        string expires_at
+    }
+    SharedParseResult {
+        string id
+    }
+    SharedParseSnapshot {
+        string input_key
+        string content_sha256
+        string payload
+    }
+    SharedParseSnapshotArray {
+        string input_key
+        string digest
+    }
     SinglePointPropertyResult {
         string id
         string created_at
@@ -942,6 +1077,13 @@ erDiagram
         string frame_id
         string temperature_kelvin
         string pressure_atm
+        string source_program
+        string entropy_model
+        string frequency_scale_factor
+        string low_frequency_cutoff_cm1
+        string rotor_reference_frequency_cm1
+        string imaginary_frequency_cutoff_cm1
+        string derivations
         string zpe_correction_hartree
         string thermal_energy_correction_hartree
         string thermal_enthalpy_correction_hartree
@@ -995,6 +1137,30 @@ erDiagram
         string calculation_frame_id
         string error_code
         string error_message
+    }
+    UnitsTsDatasetExportJob {
+        string id
+        string project_id
+        string requested_by_user_id
+        string download_token_hash
+        string status
+        string object_key
+        string bucket
+        string size_bytes
+        string content_sha256
+        string sample_count
+        string skipped_count
+        string skip_reasons
+        string error_message
+        string requested_at
+        string available_at
+        string lease_id
+        string lease_expires_at
+        string attempt_count
+        string created_at
+        string updated_at
+        string completed_at
+        string expires_at
     }
     UploadBatch {
         string id
@@ -1063,6 +1229,11 @@ erDiagram
         string imaginary_mode_count
         string lowest_frequency_cm1
         string mode_indices
+        string source_mode_indices
+        string source_program
+        string frequency_method
+        string raman_activity_method
+        string orientation
         string axis_order
         string atom_order
         string normalization
@@ -1254,26 +1425,39 @@ erDiagram
 
 ## Schema 完整性清单
 
-- `65` tables；
-- `805` columns；
-- `106` FK；
-- `78` UNIQUE；
-- `210` CHECK；
-- `181` indexes。
+- `82` tables；
+- `927` columns；
+- `117` FK；
+- `79` UNIQUE；
+- `220` CHECK；
+- `199` indexes。
 
 | table | columns | FK constraints | UNIQUE constraints | CHECK constraints | indexes |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | `derived_data_isolation_quarantine` | 5 | 0 | 0 | 1 | 1 |
+| `frame_catalog_epoch` | 2 | 0 | 0 | 0 | 0 |
+| `frame_catalog_rank` | 7 | 0 | 0 | 0 | 0 |
+| `frame_catalog_slice` | 7 | 0 | 0 | 0 | 5 |
+| `frame_number_pattern` | 3 | 0 | 0 | 0 | 1 |
+| `frame_search_block` | 4 | 0 | 0 | 0 | 0 |
+| `frame_search_directory` | 2 | 0 | 0 | 0 | 0 |
+| `frame_search_partition` | 4 | 0 | 0 | 0 | 0 |
 | `organization` | 5 | 0 | 1 | 2 | 1 |
 | `project_geometry_catalog` | 7 | 0 | 0 | 1 | 7 |
 | `project_geometry_catalog_count` | 2 | 0 | 0 | 1 | 0 |
+| `shared_parse_array` | 2 | 0 | 0 | 0 | 0 |
+| `shared_parse_claim` | 3 | 0 | 0 | 0 | 0 |
+| `shared_parse_result` | 1 | 0 | 0 | 0 | 0 |
+| `shared_parse_snapshot` | 3 | 0 | 0 | 0 | 1 |
 | `storage_garbage_collection_state` | 7 | 0 | 1 | 0 | 0 |
 | `user_account` | 7 | 0 | 0 | 1 | 2 |
 | `auth_session` | 9 | 1 | 0 | 0 | 5 |
 | `external_identity` | 8 | 1 | 1 | 0 | 1 |
+| `frame_search_rank` | 7 | 1 | 0 | 0 | 0 |
 | `mcp_access_token` | 8 | 1 | 0 | 0 | 5 |
 | `organization_membership` | 5 | 2 | 1 | 1 | 3 |
 | `project` | 11 | 3 | 1 | 2 | 4 |
+| `shared_parse_snapshot_array` | 2 | 2 | 0 | 0 | 1 |
 | `storage_garbage_collection_run` | 13 | 1 | 0 | 6 | 3 |
 | `artifact_file` | 18 | 2 | 1 | 5 | 11 |
 | `audit_event` | 8 | 2 | 0 | 0 | 4 |
@@ -1282,22 +1466,26 @@ erDiagram
 | `molecular_formula` | 11 | 1 | 1 | 4 | 3 |
 | `project_invitation` | 13 | 2 | 0 | 1 | 7 |
 | `project_membership` | 5 | 2 | 1 | 1 | 3 |
+| `units_ts_dataset_export_job` | 22 | 2 | 1 | 4 | 5 |
 | `upload_batch` | 19 | 2 | 0 | 8 | 5 |
 | `artifact_ingestion` | 16 | 1 | 1 | 7 | 2 |
-| `mapped_reaction` | 18 | 2 | 2 | 3 | 12 |
-| `molecular_topology` | 19 | 2 | 1 | 8 | 7 |
-| `parse_revision` | 35 | 2 | 1 | 11 | 4 |
+| `mapped_reaction` | 20 | 2 | 2 | 3 | 12 |
+| `molecular_topology` | 23 | 2 | 1 | 9 | 8 |
+| `parse_revision` | 40 | 3 | 1 | 11 | 5 |
 | `workflow_manifest` | 12 | 2 | 3 | 6 | 2 |
 | `calculation_segment` | 23 | 2 | 2 | 12 | 2 |
-| `geometry` | 15 | 2 | 1 | 4 | 6 |
+| `geometry` | 16 | 2 | 1 | 4 | 6 |
 | `logical_reaction_participant` | 8 | 2 | 1 | 4 | 3 |
 | `manifest_artifact_binding` | 14 | 3 | 1 | 8 | 4 |
 | `mapped_reaction_node` | 6 | 1 | 3 | 2 | 2 |
 | `mapped_reaction_thermodynamic_profile` | 33 | 1 | 1 | 6 | 3 |
+| `mapped_reaction_thermodynamic_profile_refresh_job` | 12 | 1 | 0 | 4 | 2 |
 | `molecular_topology_abstraction` | 7 | 3 | 1 | 1 | 4 |
 | `molecular_topology_derivation` | 9 | 2 | 2 | 1 | 2 |
-| `upload_batch_item` | 27 | 3 | 2 | 10 | 8 |
-| `calculation_frame` | 67 | 3 | 3 | 38 | 9 |
+| `parse_revision_frame_bucket` | 4 | 1 | 0 | 0 | 0 |
+| `parse_revision_frame_count` | 3 | 1 | 0 | 1 | 0 |
+| `upload_batch_item` | 27 | 3 | 2 | 10 | 9 |
+| `calculation_frame` | 71 | 4 | 3 | 38 | 9 |
 | `logical_participant_concrete_topology` | 7 | 2 | 1 | 1 | 2 |
 | `mapped_reaction_edge` | 8 | 4 | 2 | 2 | 5 |
 | `mapped_reaction_participant` | 9 | 3 | 2 | 3 | 3 |
@@ -1310,18 +1498,18 @@ erDiagram
 | `implicit_solvation_result` | 9 | 1 | 1 | 2 | 0 |
 | `mapped_reaction_node_geometry` | 9 | 3 | 3 | 1 | 4 |
 | `mapped_reaction_thermodynamic_profile_source` | 5 | 2 | 1 | 0 | 1 |
-| `molecular_orbital_result` | 12 | 1 | 1 | 1 | 0 |
+| `molecular_orbital_result` | 17 | 1 | 1 | 1 | 0 |
 | `nmr_result` | 7 | 1 | 1 | 1 | 0 |
 | `polarizability_result` | 7 | 1 | 1 | 0 | 0 |
-| `scientific_array` | 13 | 1 | 1 | 7 | 3 |
+| `scientific_array` | 13 | 2 | 1 | 7 | 3 |
 | `single_point_property_result` | 7 | 1 | 1 | 0 | 0 |
-| `thermochemistry_result` | 18 | 1 | 1 | 6 | 0 |
+| `thermochemistry_result` | 25 | 1 | 1 | 6 | 0 |
 | `total_spin_result` | 6 | 1 | 1 | 0 | 0 |
 | `transition_state_endpoint` | 13 | 2 | 1 | 6 | 2 |
 | `transition_state_inference` | 15 | 5 | 1 | 4 | 6 |
-| `vibration_result` | 12 | 1 | 1 | 0 | 0 |
+| `vibration_result` | 17 | 1 | 1 | 0 | 0 |
 | `atomic_population_series` | 10 | 1 | 1 | 2 | 1 |
-| `electronic_state` | 16 | 1 | 1 | 2 | 1 |
+| `electronic_state` | 17 | 1 | 1 | 2 | 1 |
 | `energy_observation` | 8 | 1 | 1 | 2 | 3 |
 | `mapped_reaction_node_geometry_mapping` | 8 | 1 | 1 | 1 | 1 |
 | `multireference_result` | 19 | 2 | 2 | 1 | 0 |
@@ -1351,8 +1539,9 @@ erDiagram
   前者不含 conformer，后者按 Topology atom order 保存一个规范 3D conformer。
 - `geometry.internal_coordinates` 是 E(3)-不变几何身份权威值；RDKit conformer 用于
   结构查询和展示，并允许 cartridge round-trip 的约 `1e-6 angstrom` 精度差。
-- 数值向量和矩阵不进入 JSONB，也不进入 RustFS。`scientific_array.data` 使用 NPY
-  `BYTEA`，`scientific_array_assignment` 以 owner FK 和 slot 保存 MolOP 字段语义。
+- `scientific_array.data` 和 `calculation_frame.observed_coordinates` 存放 SHA-256。
+  `shared_parse_array.payload` 保存 NPY 字节。
+  `scientific_array_assignment` 以 owner FK 和 slot 保存 MolOP 字段语义。
 - LogicalReaction 身份不依赖 manifest、日志、Geometry 或 CalculationFrame；
   反应轴通过 topology/geometry/frame 外键连接物理计算事实。
 

@@ -74,6 +74,7 @@ from tricycle_reaction_db.application.services.reaction_geometry_reconciliation 
     reconcile_mapped_reaction_with_geometries,
     share_mapped_reaction_evidence,
 )
+from tricycle_reaction_db.application.services.shared_parse import FileEvidence
 from tricycle_reaction_db.db.models import (
     ArtifactFile,
     CalculationFrame,
@@ -417,6 +418,7 @@ def persist_molop_calculation_artifact(
     chem_file: Any,
     started_at: datetime,
     completed_at: datetime,
+    evidence: FileEvidence | None = None,
     records: list[MolOPFrameRecords] | None = None,
     source_compression: str | None = None,
     record_sha256: str | None = None,
@@ -430,7 +432,13 @@ def persist_molop_calculation_artifact(
 ) -> PersistedMolOPArtifact:
     """Persist every parsed segment, frame, graph, coordinate, scalar, and array."""
 
-    if source_compression is None:
+    if evidence is not None:
+        if source_compression is None and (
+            evidence.revision.source_content_sha256 != artifact.content_sha256
+            or evidence.revision.source_size_bytes != artifact.size_bytes
+        ):
+            raise ValueError("shared parse does not match the project artifact")
+    elif source_compression is None:
         if (
             chem_file.artifact_sha256 is not None
             and chem_file.artifact_sha256 != artifact.content_sha256
@@ -483,7 +491,9 @@ def persist_molop_calculation_artifact(
         revision = persist_parse_revision(
             session,
             artifact,
-            parse_revision_record_from_molop(
+            evidence.revision.model_copy(update={"started_at": started_at})
+            if evidence
+            else parse_revision_record_from_molop(
                 chem_file,
                 started_at=started_at,
                 source_compression=source_compression,
@@ -544,14 +554,19 @@ def persist_molop_calculation_artifact(
         records_by_segment: dict[int, list[MolOPFrameRecords]] = {}
         for record in frame_records:
             records_by_segment.setdefault(record.segment_index, []).append(record)
-        source_segments = tuple(getattr(chem_file, "source_segments", ()) or ())
-        if frame_records and not source_segments:
+        segments = (
+            evidence.segments
+            if evidence
+            else tuple(
+                (segment_record_from_molop(s), protocol_record_from_molop_segment(s))
+                for s in (getattr(chem_file, "source_segments", ()) or ())
+            )
+        )
+        if frame_records and not segments:
             raise ValueError("MolOP source evidence is required: no source segments were captured")
         persisted_segments = []
-        for source_segment in source_segments:
-            segment_index = source_segment.segment_index
-            segment_record = segment_record_from_molop(source_segment)
-            protocol_record = protocol_record_from_molop_segment(source_segment)
+        for segment_record, protocol_record in segments:
+            segment_index = segment_record.segment_index
             protocol = (
                 persist_calculation_protocol(
                     session,
@@ -756,7 +771,7 @@ def persist_molop_calculation_artifact(
         if not frames_by_file_index:
             failure = NoPersistableCalculationFramesError(
                 "no calculation frames could be persisted from the source",
-                source_frame_count=len(chem_file),
+                source_frame_count=evidence.frame_count if evidence else len(chem_file),
                 diagnostics=diagnostics,
             )
             revision.parse_completeness = ParseCompleteness.PARTIAL

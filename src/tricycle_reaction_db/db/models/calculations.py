@@ -14,9 +14,11 @@ from sqlalchemy import (
     Column,
     DateTime,
     Float,
+    ForeignKey,
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     String,
     Text,
@@ -24,11 +26,12 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, SMALLINT
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import deferred
 from sqlmodel import Field, Relationship, SQLModel
 
 from tricycle_reaction_db.db.models.base import created_at_field, uuid_primary_key_field
-from tricycle_reaction_db.db.types import NumpyArray
+from tricycle_reaction_db.db.types.numpy_array import SharedNumpyArray
 from tricycle_reaction_db.domain.enums import (
     ElectronicStateKind,
     ElectronicStateSetKind,
@@ -67,6 +70,44 @@ class ScalarHartree(Numeric[float]):
             scale=ENERGY_HARTREE_DECIMAL_PLACES,
             asdecimal=False,
         )
+
+
+class SharedParseSnapshot(SQLModel, table=True):
+    __tablename__ = "shared_parse_snapshot"  # pyright: ignore[reportAssignmentType]
+    input_key: str = Field(max_length=64, primary_key=True)
+    content_sha256: str = Field(max_length=64, index=True)
+    payload: bytes = Field(sa_type=LargeBinary, nullable=False)
+
+
+class SharedParseClaim(SQLModel, table=True):
+    __tablename__ = "shared_parse_claim"  # pyright: ignore[reportAssignmentType]
+    input_key: str = Field(max_length=64, primary_key=True)
+    owner: UUID
+    expires_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
+class SharedParseResult(SQLModel, table=True):
+    __tablename__ = "shared_parse_result"  # pyright: ignore[reportAssignmentType]
+    id: str = Field(max_length=64, primary_key=True)
+
+
+class SharedParseArray(SQLModel, table=True):
+    __tablename__ = "shared_parse_array"  # pyright: ignore[reportAssignmentType]
+    digest: bytes = Field(sa_type=LargeBinary, primary_key=True)
+    payload: bytes = Field(sa_type=LargeBinary, nullable=False)
+
+
+class SharedParseSnapshotArray(SQLModel, table=True):
+    __tablename__ = "shared_parse_snapshot_array"  # pyright: ignore[reportAssignmentType]
+    input_key: str = Field(
+        max_length=64,
+        foreign_key="shared_parse_snapshot.input_key",
+        ondelete="CASCADE",
+        primary_key=True,
+    )
+    digest: bytes = Field(
+        sa_type=LargeBinary, foreign_key="shared_parse_array.digest", primary_key=True, index=True
+    )
 
 
 class ParseRevision(SQLModel, table=True):
@@ -126,6 +167,9 @@ class ParseRevision(SQLModel, table=True):
         ondelete="RESTRICT",
         index=True,
         nullable=False,
+    )
+    shared_result_id: str | None = Field(
+        default=None, max_length=64, foreign_key="shared_parse_result.id", index=True
     )
     revision_number: int = Field(default=1, nullable=False)
     reparse_of_id: UUID | None = Field(
@@ -227,6 +271,152 @@ class ParseRevision(SQLModel, table=True):
         cascade_delete=True,
         passive_deletes=True,
     )
+
+
+class FrameCatalogEpoch(SQLModel, table=True):
+    """Committed changes to the inputs of the workspace frame ordering."""
+
+    __tablename__ = "frame_catalog_epoch"  # pyright: ignore[reportAssignmentType]
+
+    writer_pid: int = Field(sa_column=Column(Integer, primary_key=True, autoincrement=False))
+    changes: int = Field(sa_type=BigInteger, nullable=False)
+
+
+class FrameCatalogSlice(SQLModel, table=True):
+    """Positions with the same source projects, ordered ID buckets and searchable labels."""
+
+    __tablename__ = "frame_catalog_slice"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        Index("ix_frame_catalog_slice_positions", "positions", postgresql_using="hash"),
+        Index("ix_frame_catalog_slice_first_bucket", text("(buckets[1])")),
+        Index("ix_frame_catalog_slice_part", text("(hashtext(result_key) & 255)")),
+        Index(
+            "ix_frame_catalog_slice_blocks",
+            text("frame_rank_blocks(buckets)"),
+            postgresql_using="gin",
+        ),
+        Index(
+            "ix_frame_catalog_slice_search",
+            "search_text",
+            postgresql_using="gin",
+            postgresql_ops={"search_text": "gin_trgm_ops"},
+        ),
+    )
+
+    result_key: str = Field(sa_type=Text, primary_key=True)
+    first_position: int = Field(primary_key=True)
+    positions: list[int] = Field(sa_column=Column(ARRAY(Integer), nullable=False))
+    projects: list[UUID] = Field(sa_column=Column(ARRAY(PGUUID), nullable=False))
+    buckets: list[int] = Field(sa_column=Column(ARRAY(BigInteger), nullable=False))
+    labels: list[str] = Field(sa_column=Column(ARRAY(Text), nullable=False))
+    search_text: str = Field(sa_type=Text, nullable=False)
+
+
+class FrameCatalogRank(SQLModel, table=True):
+    """Subtree hit counts conditional on the first readable source and matching aliases."""
+
+    __tablename__ = "frame_catalog_rank"  # pyright: ignore[reportAssignmentType]
+
+    term: str = Field(sa_type=Text, primary_key=True)
+    shift: int = Field(sa_type=SMALLINT, primary_key=True)
+    block: int = Field(sa_type=BigInteger, primary_key=True)
+    project_id: UUID = Field(primary_key=True)
+    preceding: list[UUID] = Field(sa_column=Column(ARRAY(PGUUID), primary_key=True))
+    aliases: list[UUID] = Field(sa_column=Column(ARRAY(PGUUID), primary_key=True))
+    hits: int = Field(sa_type=BigInteger, nullable=False)
+
+
+class FrameSearchBlock(SQLModel, table=True):
+    """Source version of an ordered range in the frame search tree."""
+
+    __tablename__ = "frame_search_block"  # pyright: ignore[reportAssignmentType]
+
+    shift: int = Field(sa_type=SMALLINT, primary_key=True)
+    block: int = Field(sa_type=BigInteger, primary_key=True)
+    version: UUID = Field(nullable=False)
+    payload: bytes | None = Field(default=None, sa_type=LargeBinary, nullable=True)
+
+
+class FrameSearchDirectory(SQLModel, table=True):
+    """A search term and readable project set, identified only by digest."""
+
+    __tablename__ = "frame_search_directory"  # pyright: ignore[reportAssignmentType]
+
+    digest: bytes = Field(sa_type=LargeBinary, primary_key=True)
+    created_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
+
+class FrameSearchRank(SQLModel, table=True):
+    """Local cumulative hit counts for one version of a search block."""
+
+    __tablename__ = "frame_search_rank"  # pyright: ignore[reportAssignmentType]
+
+    digest: bytes = Field(
+        sa_column=Column(
+            LargeBinary,
+            ForeignKey("frame_search_directory.digest", ondelete="CASCADE"),
+            primary_key=True,
+        )
+    )
+    shift: int = Field(sa_type=SMALLINT, primary_key=True)
+    block: int = Field(sa_type=BigInteger, primary_key=True)
+    version: UUID = Field(nullable=False)
+    hits: int = Field(sa_type=BigInteger, nullable=False)
+    children: list[int] = Field(sa_column=Column(ARRAY(BigInteger), nullable=False))
+    stops: list[int] = Field(sa_column=Column(ARRAY(BigInteger), nullable=False))
+
+
+class FrameSearchPartition(SQLModel, table=True):
+    """Revision of a subset of the frame search documents."""
+
+    __tablename__ = "frame_search_partition"  # pyright: ignore[reportAssignmentType]
+
+    part: int = Field(sa_column=Column(SMALLINT, primary_key=True, autoincrement=False))
+    version: UUID = Field(nullable=False)
+    estimated_bytes: int = Field(sa_type=BigInteger, nullable=False)
+    payload: bytes | None = Field(default=None, sa_type=LargeBinary, nullable=True)
+
+
+class FrameNumberPattern(SQLModel, table=True):
+    """Source-independent decimal substring and prefix counts for a position list."""
+
+    __tablename__ = "frame_number_pattern"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (Index("ix_frame_number_pattern_matches", "matches", postgresql_using="gin"),)
+
+    digest: bytes = Field(sa_type=LargeBinary, primary_key=True)
+    positions: list[int] = Field(sa_column=Column(ARRAY(Integer), nullable=False))
+    matches: dict[str, int] = Field(sa_column=Column(JSONB, nullable=False))
+
+
+class ParseRevisionFrameBucket(SQLModel, table=True):
+    """File positions grouped by the leading 40 bits of the source frame UUID."""
+
+    __tablename__ = "parse_revision_frame_bucket"  # pyright: ignore[reportAssignmentType]
+
+    parse_revision_id: UUID = Field(
+        foreign_key="parse_revision.id", ondelete="CASCADE", primary_key=True
+    )
+    bucket: int = Field(sa_type=BigInteger, primary_key=True)
+    complete: bool = Field(primary_key=True)
+    positions: list[int] = Field(sa_column=Column(ARRAY(Integer), nullable=False))
+
+
+class ParseRevisionFrameCount(SQLModel, table=True):
+    """Statement triggers maintain counts independently of ingestion visibility."""
+
+    __tablename__ = "parse_revision_frame_count"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        CheckConstraint(
+            "complete_frame_count BETWEEN 0 AND frame_count",
+            name="ck_parse_revision_frame_count_bounds",
+        ),
+    )
+
+    parse_revision_id: UUID = Field(
+        foreign_key="parse_revision.id", ondelete="CASCADE", primary_key=True
+    )
+    frame_count: int = Field(sa_type=BigInteger, nullable=False)
+    complete_frame_count: int = Field(sa_type=BigInteger, nullable=False)
 
 
 class CalculationSegment(SQLModel, table=True):
@@ -354,7 +544,10 @@ class CalculationSegment(SQLModel, table=True):
 
 
 _calculation_frame_observed_coordinates_column: Column[npt.NDArray[np.generic]] = Column(
-    "observed_coordinates", NumpyArray(), nullable=False
+    "observed_coordinates",
+    SharedNumpyArray(),
+    ForeignKey("shared_parse_array.digest", name="fk_calculation_frame_shared_array"),
+    nullable=False,
 )
 
 
@@ -896,7 +1089,10 @@ class ProjectGeometryCatalogCount(SQLModel, table=True):
 
 
 _scientific_array_data_column: Column[npt.NDArray[np.generic]] = Column(
-    "data", NumpyArray(), nullable=False
+    "data",
+    SharedNumpyArray(),
+    ForeignKey("shared_parse_array.digest", name="fk_scientific_array_shared_array"),
+    nullable=False,
 )
 
 
@@ -1815,6 +2011,11 @@ __all__ = [
     "ChargeSpinPopulationResult",
     "ScientificArray",
     "ScientificArrayAssignment",
+    "SharedParseArray",
+    "SharedParseClaim",
+    "SharedParseResult",
+    "SharedParseSnapshot",
+    "SharedParseSnapshotArray",
     "SinglePointPropertyResult",
     "ThermochemistryResult",
     "TotalSpinResult",

@@ -15,7 +15,7 @@ from sqlmodel import SQLModel
 from tricycle_reaction_db.db import models as db_models
 from tricycle_reaction_db.db.models import metadata
 
-SCHEMA_REVISION = "0054_profile_refresh_dirty"
+SCHEMA_REVISION = "0074_frame_search_counts"
 OUTPUT_PATH = Path(__file__).parents[1] / "docs" / "database-erd.md"
 
 POSTGRESQL_GROUPS = {
@@ -39,6 +39,21 @@ POSTGRESQL_GROUPS = {
         "upload_batch_item",
         "calculation_protocol",
         "parse_revision",
+        "frame_catalog_epoch",
+        "frame_catalog_rank",
+        "frame_catalog_slice",
+        "frame_number_pattern",
+        "frame_search_block",
+        "frame_search_directory",
+        "frame_search_partition",
+        "frame_search_rank",
+        "parse_revision_frame_bucket",
+        "parse_revision_frame_count",
+        "shared_parse_result",
+        "shared_parse_claim",
+        "shared_parse_snapshot",
+        "shared_parse_snapshot_array",
+        "shared_parse_array",
         "calculation_segment",
         "calculation_frame",
     ),
@@ -88,6 +103,8 @@ POSTGRESQL_GROUPS = {
         "mapped_reaction",
         "mapped_reaction_thermodynamic_profile",
         "mapped_reaction_thermodynamic_profile_source",
+        "mapped_reaction_thermodynamic_profile_refresh_job",
+        "units_ts_dataset_export_job",
         "mapped_reaction_participant",
         "mapped_reaction_node",
         "mapped_reaction_node_geometry",
@@ -111,7 +128,7 @@ SPECIAL_NODE_LABELS = {
         "logical_participant_concrete_topology<br/>logical → concrete"
     ),
     "geometry": "geometry<br/>RDKit mol + NPY BYTEA",
-    "scientific_array": "scientific_array<br/>NPY BYTEA",
+    "scientific_array": "scientific_array<br/>NPY digest",
 }
 
 
@@ -289,11 +306,9 @@ def _document() -> str:
         "Artifact SHA-256 和大小仍以原始逻辑字节为准。新上传对象按 UTC 小时分区，",
         "上传失败由生命周期 Hook 定点补偿；可选 GC 的水位和运行审计存放 PostgreSQL；",
         "对象是否保留以 ArtifactFile 关系为准。",
-        "跨用户/项目共享边界固定为不可变 ArtifactFile；其解析、帧、化学身份、反应和派生关系",
-        "必须沿同一项目归属访问。无法唯一归属的历史派生行记录在隔离台账中，不进入普通项目查询。",
-        "所有项目派生查询都必须同时带显式 project_id，并由当前认证用户的项目权限缩小结果集；",
-        "缺少 project_id 或无权访问项目时 fail closed。只有原始 ArtifactFile 可作为公共缓存边界，",
-        "且仍按 project_id 过滤，不暴露解析、状态或任何派生元数据。",
+        "相同文件、版本及配置可复用解析快照。相同 NPY 字节只保存一份。",
+        "各项目持有自己的文件来源、修订、帧及派生关系。目录仅归并用户可读的来源。",
+        "组织范围仍逐项目授权。单项目详情通过原来的 project_id 和记录 ID 访问。",
         "",
         "## 物理存储边界",
         "",
@@ -318,8 +333,8 @@ def _document() -> str:
             "分子图与带坐标 mol |"
         ),
         (
-            "| `geometry.internal_coordinates`、`scientific_array.data` | PostgreSQL `BYTEA` | "
-            "`allow_pickle=False` 的 NPY bytes |"
+            "| `geometry.internal_coordinates`、`shared_parse_array.payload` | "
+            "PostgreSQL `BYTEA` | `allow_pickle=False` 的 NPY bytes |"
         ),
         "| 向量/枚举序列 | PostgreSQL `ARRAY` | 原子序、shape、occupancy、mode index 等 |",
         (
@@ -375,8 +390,9 @@ def _document() -> str:
         "  前者不含 conformer，后者按 Topology atom order 保存一个规范 3D conformer。",
         "- `geometry.internal_coordinates` 是 E(3)-不变几何身份权威值；RDKit conformer 用于",
         "  结构查询和展示，并允许 cartridge round-trip 的约 `1e-6 angstrom` 精度差。",
-        "- 数值向量和矩阵不进入 JSONB，也不进入 RustFS。`scientific_array.data` 使用 NPY",
-        "  `BYTEA`，`scientific_array_assignment` 以 owner FK 和 slot 保存 MolOP 字段语义。",
+        "- `scientific_array.data` 和 `calculation_frame.observed_coordinates` 存放 SHA-256。",
+        "  `shared_parse_array.payload` 保存 NPY 字节。",
+        "  `scientific_array_assignment` 以 owner FK 和 slot 保存 MolOP 字段语义。",
         "- LogicalReaction 身份不依赖 manifest、日志、Geometry 或 CalculationFrame；",
         "  反应轴通过 topology/geometry/frame 外键连接物理计算事实。",
         "",

@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import os
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -315,6 +316,13 @@ async def test_mixed_raw_batch_persists_independently_and_failed_reparse_starts_
                 async def fail_parse(*_: object, **__: object) -> uploads._ParsedArtifact:
                     raise RuntimeError("forced reparse failure")
 
+                # A change of parser configuration requires a fresh parse. Reusing the
+                # original successful snapshot would never reach the injected failure.
+                monkeypatch.setattr(
+                    uploads,
+                    "MOLOP_PARSE_OPTIONS",
+                    replace(uploads.MOLOP_PARSE_OPTIONS, source_decode_errors="strict"),
+                )
                 monkeypatch.setattr(uploads, "_run_molop_source_parser", fail_parse)
                 parse_failure = (
                     await ArtifactUploadService.reparse_batch(
