@@ -3444,8 +3444,8 @@ table.data-table {
   .project-selector select { max-width: 175px; }
 }
 @media (min-width: 981px) and (max-width: 1360px) {
-  .brand small, .health > span, .current-user span { display: none; }
-  .current-user, .health { width: 34px; padding: 0; justify-content: center; }
+  .brand small, .health > span, .project-selector + .current-user span { display: none; }
+  .project-selector + .current-user, .health { width: 34px; padding: 0; justify-content: center; }
 }
 @media (min-width: 981px) and (max-width: 1170px) {
   .utility-link span, .project-selector > span { display: none; }
