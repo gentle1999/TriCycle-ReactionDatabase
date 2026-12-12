@@ -10,6 +10,7 @@ import pytest
 
 from tricycle_reaction_db.application.services.authentication import (
     AuthenticatedPrincipal,
+    AuthenticationService,
     reset_current_principal,
     reset_request_context_active,
     set_current_principal,
@@ -26,7 +27,7 @@ DA_BENCH_FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "da_bench_minimal"
 
 @pytest.fixture
 def development_query_principal() -> Iterator[AuthenticatedPrincipal]:
-    """Run direct query-service calls with the same principal as development HTTP requests."""
+    """Run direct query-service calls as the provisioned development user."""
 
     principal = AuthenticatedPrincipal(
         user_id=DEVELOPMENT_USER_ID,
@@ -43,6 +44,19 @@ def development_query_principal() -> Iterator[AuthenticatedPrincipal]:
     finally:
         reset_current_principal(principal_token)
         reset_request_context_active(request_token)
+
+
+@pytest.fixture
+def authenticated_http(
+    monkeypatch: pytest.MonkeyPatch, development_query_principal: AuthenticatedPrincipal
+) -> None:
+    """Supply an explicit signed-in identity for tests of protected route handlers."""
+
+    async def authenticate(_: str | None, **kwargs: object) -> AuthenticatedPrincipal:
+        return development_query_principal
+
+    monkeypatch.setattr(AuthenticationService, "authenticate", authenticate)
+    monkeypatch.setattr(AuthenticationService, "authenticate_optional", authenticate)
 
 
 @pytest.fixture(scope="session")

@@ -2,7 +2,7 @@
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Pause, Play } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
-import { getGeometrySdf } from "@/api";
+import { getGeometryMolfile } from "@/api";
 import { loadChemRenderer } from "@/chem/useChemRenderer";
 import type { CalculationFrameSummary } from "@/types";
 
@@ -217,7 +217,7 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
   }
 }
 
-async function loadSdfs(
+async function loadMolfiles(
   geometryIds: string[],
   controller: AbortController,
 ): Promise<Map<string, string>> {
@@ -229,8 +229,8 @@ async function loadSdfs(
       cursor += 1;
       if (index >= geometryIds.length) return;
       const geometryId = geometryIds[index];
-      const sdf = await getGeometrySdf(geometryId, props.projectId, controller.signal);
-      cache.set(geometryId, sdf);
+      const molfile = await getGeometryMolfile(geometryId, props.projectId, controller.signal);
+      cache.set(geometryId, molfile);
       loadedFrameCount.value = cache.size;
     }
   }
@@ -268,12 +268,12 @@ async function loadMovie(): Promise<void> {
     }
 
     const geometryIds = [...new Set(orderedFrames.value.map((frame) => frame.geometry_id))];
-    const sdfs = await loadSdfs(geometryIds, controller);
+    const molfiles = await loadMolfiles(geometryIds, controller);
     if (controller.signal.aborted) return;
 
     for (const frame of orderedFrames.value) {
-      const molecule = ChemDoodle.readMOL(sdfs.get(frame.geometry_id) ?? "", 1);
-      if (!molecule) throw new Error(`frame ${frame.file_frame_index + 1} 的 SDF 无法解析`);
+      const molecule = ChemDoodle.readMOL(molfiles.get(frame.geometry_id) ?? "", 1);
+      if (!molecule) throw new Error(`frame ${frame.file_frame_index + 1} 的 MOL 无法解析`);
       cachedMolecules.push(molecule);
     }
     await rebuildMovie(0, true);

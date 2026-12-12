@@ -60,7 +60,7 @@ const canManageNotes = computed(() => projectContext.can("artifact:manage"));
 const canDownloadArtifact = computed(() => Boolean(
   artifact.value
   && artifact.value.storage_status === "available"
-  && (artifact.value.visibility === "public" || projectContext.can("artifact:download")),
+  && projectContext.can("artifact:download"),
 ));
 const canReparseArtifact = computed(() => Boolean(
   artifact.value
@@ -346,7 +346,7 @@ const frameError = computed(() => frameQuery.error.value instanceof Error ? fram
         </div>
         <dl class="detail-list artifact-detail-facts">
           <div><dt>文件类型</dt><dd>{{ labelFor(artifact.artifact_kind) }}</dd></div>
-          <div><dt>可见性</dt><dd>{{ artifact.visibility === "public" ? "公开" : "项目内" }}</dd></div>
+          <div><dt>可见性</dt><dd>{{ projectContext.currentProject.value?.is_public ? "公开" : "项目内" }}</dd></div>
           <div><dt>存储状态</dt><dd><span class="status-dot" :class="statusTone(artifact.storage_status)">{{ labelFor(artifact.storage_status) }}</span></dd></div>
           <div><dt>解析状态</dt><dd><ArtifactIngestionStatus :status="artifact.ingestion_status" :error-message="artifact.ingestion_error_message" /></dd></div>
           <div><dt title="MolOP 报告的文件级计算用时">文件总耗时</dt><dd>{{ formatDurationSeconds(artifact.running_time_seconds) }}</dd></div>

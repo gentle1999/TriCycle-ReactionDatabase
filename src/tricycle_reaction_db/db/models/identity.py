@@ -200,6 +200,9 @@ class Project(SQLModel, table=True):
     )
     slug: str = Field(max_length=128, nullable=False)
     name: str = Field(sa_type=Text, nullable=False)
+    is_public: bool = Field(
+        default=False, sa_column=Column(Boolean, nullable=False, server_default=text("false"))
+    )
     data_source: dict[str, Any] = Field(
         default_factory=dict,
         sa_column=Column(JSONB, nullable=False, server_default="{}"),

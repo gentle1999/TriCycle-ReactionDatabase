@@ -19,6 +19,7 @@ from tricycle_reaction_db.application.dtos import (
     ThermodynamicDistributionCategory,
     ThermodynamicScatterPoint,
 )
+from tricycle_reaction_db.application.services.authorization import ProjectPermission
 from tricycle_reaction_db.application.services.da_reaction_center import da_center_predicate
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
     format_composite_level_of_theory,
@@ -390,7 +391,9 @@ class ReactionThermodynamicAnalyticsService:
             raise ValueError("limit must be positive")
         if offset < 0:
             raise ValueError("offset must be non-negative")
-        scope = await query_visibility_scope(project_id=project_id)
+        scope = await query_visibility_scope(
+            permission=ProjectPermission.ARTIFACT_DOWNLOAD, project_id=project_id
+        )
         async with session_factory() as session:
             predicate = await _profile_predicate(
                 session,

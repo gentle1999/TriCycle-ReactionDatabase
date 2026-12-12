@@ -55,7 +55,6 @@ from tricycle_reaction_db.db.models import (
 )
 from tricycle_reaction_db.domain.enums import (
     ArtifactIngestionStatus,
-    ArtifactVisibility,
     ParseCompleteness,
     ParseStatus,
     StorageStatus,
@@ -66,7 +65,7 @@ from tricycle_reaction_db.domain.enums import (
 
 @dataclass(frozen=True, slots=True)
 class QueryVisibilityScope:
-    """Projects and public artifacts visible to one request principal."""
+    """Projects visible to one request, including anonymous catalogue reads."""
 
     principal: AuthenticatedPrincipal | None
     project_ids: frozenset[UUID]
@@ -78,6 +77,8 @@ class QueryVisibilityScope:
 
     def owns(self, column: Any) -> Any:
         # Match only the authorized owners selected for this catalog request.
+        if not self.requested_project_permitted:
+            return false()
         if self.workspace:
             return column.in_(self.project_ids)
         return column == self.requested_project_id
@@ -114,54 +115,22 @@ class QueryVisibilityScope:
     def artifact_predicate(self, artifact_model: Any = ArtifactFile) -> Any:
         """Build the artifact boundary for a model or an aliased model."""
 
-        artifact_project_id = col(artifact_model.project_id)
-        artifact_storage_status = col(artifact_model.storage_status)
-        artifact_visibility = col(artifact_model.visibility)
         if self.unrestricted:
             return true()
-        if self.requested_project_id is not None or self.workspace:
-            requested_project_artifacts = and_(
-                self.owns(artifact_project_id),
-                artifact_storage_status != StorageStatus.RETIRED,
-            )
-            if self.requested_project_permitted:
-                return requested_project_artifacts
-            return and_(
-                requested_project_artifacts,
-                artifact_visibility == ArtifactVisibility.PUBLIC,
-            )
-        return or_(
-            and_(
-                artifact_storage_status != StorageStatus.RETIRED,
-                artifact_visibility == ArtifactVisibility.PUBLIC,
-            ),
-            and_(
-                artifact_storage_status != StorageStatus.RETIRED,
-                artifact_visibility == ArtifactVisibility.PROJECT,
-                self.project_access_predicate(artifact_project_id),
-            ),
+        project_id = col(artifact_model.project_id)
+        return and_(
+            self.owns(project_id)
+            if self.requested_project_id is not None or self.workspace
+            else self.project_access_predicate(project_id),
+            col(artifact_model.storage_status) != StorageStatus.RETIRED,
         )
 
     def derived_artifact_predicate(self, artifact_model: Any = ArtifactFile) -> Any:
-        """Build the private source boundary for parsed and derived rows.
+        """Derived rows require a permitted project or workspace scope."""
 
-        ``ArtifactFile`` is the only object that may be discovered through its
-        public visibility flag. Parse revisions, ingestion state, calculation
-        frames, and every later projection are project data even when their
-        source file is public, so they require both the explicit requested
-        project and the authenticated principal's project permission.
-        """
-
-        artifact_project_id = col(artifact_model.project_id)
-        artifact_storage_status = col(artifact_model.storage_status)
-        if self.unrestricted:
-            return true()
-        if not self.uses_project_owned_fast_path:
+        if not self.unrestricted and not self.uses_project_owned_fast_path:
             return false()
-        return and_(
-            self.owns(artifact_project_id),
-            artifact_storage_status != StorageStatus.RETIRED,
-        )
+        return self.artifact_predicate(artifact_model)
 
     def project_access_predicate(self, project_id: Any) -> Any:
         if self.principal is None:
@@ -183,18 +152,12 @@ async def query_visibility_scope(
     if project_id is None:
         raise QueryProjectScopeRequired()
     principal = current_principal()
-    requested_project_permitted = False
-    if principal is not None and project_id is not None:
-        requested_project_permitted = await AuthorizationService.has_project_permission(
-            principal.user_id,
-            project_id,
-            permission,
-        )
-    project_ids: frozenset[UUID] = (
-        frozenset({project_id})
-        if requested_project_permitted and project_id is not None
-        else frozenset()
+    requested_project_permitted = await AuthorizationService.has_project_permission(
+        principal.user_id if principal is not None else None,
+        project_id,
+        permission,
     )
+    project_ids = frozenset({project_id}) if requested_project_permitted else frozenset()
     return QueryVisibilityScope(
         principal=principal,
         project_ids=project_ids,
@@ -807,11 +770,6 @@ def _source_project_isolation_predicate(
         return true()
     if scope.uses_project_geometry_catalog:
         return ~_has_source_project_outside(scope, source_projects)
-    # Project-owned derived rows never participate in the public-artifact
-    # fallback.  A caller that has not been granted access to the requested
-    # project may still read a public ArtifactFile (the only shareable cache
-    # object), but must not use that file to discover formulas, topologies,
-    # geometries, or reactions from the project.
     return false()
 
 

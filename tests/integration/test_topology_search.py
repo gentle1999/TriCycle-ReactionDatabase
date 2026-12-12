@@ -610,6 +610,7 @@ def test_candidate_budget_limits_only_the_actual_topology_scan(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_topology_candidate_budget_uses_stable_rest_error(
     inserted_topologies: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
@@ -633,6 +634,7 @@ async def test_topology_candidate_budget_uses_stable_rest_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_topology_search_rest_endpoint_uses_formula_join(
     inserted_topologies: dict[str, object],
 ) -> None:
@@ -659,6 +661,7 @@ async def test_topology_search_rest_endpoint_uses_formula_join(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_topology_similarity_rest_endpoint_returns_ranked_scores(
     inserted_topologies: dict[str, object],
 ) -> None:
@@ -685,6 +688,7 @@ async def test_topology_similarity_rest_endpoint_returns_ranked_scores(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_nexusx_generated_topology_search_rest_and_graphql(
     inserted_topologies: dict[str, object],
 ) -> None:

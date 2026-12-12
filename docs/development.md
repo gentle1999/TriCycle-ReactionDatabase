@@ -193,10 +193,18 @@ Alembic 迁移 `0064_shared_parse` 会为历史成功修订比对源文件内容
 
 ### 认证与授权
 
-开发环境默认使用 `TRICYCLE_AUTH_MODE=development`，每个受保护请求映射到
-`make bootstrap-development` 显式创建的固定开发用户。Alembic migration 只创建 schema，
-不会创建任何用户、组织、项目或权限。用户、外部身份、组织、项目和成员关系均保存在
-PostgreSQL。
+开发环境默认使用 `TRICYCLE_AUTH_MODE=development`，无凭据的请求按匿名处理。
+`make bootstrap-development` 创建开发账户、组织和初始项目。需要管理项目时，在本地
+`.env` 中设置 `TRICYCLE_DEVELOPMENT_ACCESS_TOKEN`（至少 24 个字符，可用
+`openssl rand -hex 32` 生成），重启 API 后点击「登录」输入该令牌。浏览器使用会话
+Cookie 和 CSRF 校验。开发脚本可以使用 `Authorization: Bearer <令牌>`。
+不要把令牌写入前端构建变量或提交到版本库。
+
+迁移 `0075` 将全部已有项目的 `is_public` 设为 true，之后创建的项目默认为私有。
+项目 manager 和组织 owner/admin 可在创建或编辑项目时勾选「公开项目」，也可单独
+`PATCH /api/projects/{id}` 提交 `{"is_public": false}` 关闭公开。
+公开只赋予 `artifact:read`。匿名首页默认展示全部公开项目，项目或组织停用后不再公开。
+历史文件的 `visibility` 不会单独开放私有项目的数据。
 
 生产环境必须设置 `TRICYCLE_ENVIRONMENT=production` 和
 `TRICYCLE_AUTH_MODE=oidc`，并配置 `TRICYCLE_OIDC_ISSUER`、
@@ -270,10 +278,10 @@ MCP token 是用户级凭据，不绑定固定组织、项目或静态 scope。�
 | --- | --- | --- |
 | UniTS 特征 JSONL | `export_units_ts_dataset_jsonl` | 项目 `artifact:download`；默认每页最多 100 条、512 KiB，可用 `after_binding_id` 续页 |
 | 映射反应 TS 几何 JSONL | `export_mapped_reaction_transition_state_geometries` | 项目 `artifact:download`；默认每页最多 100 条、512 KiB，可用绑定 ID 续页 |
-| 热力学 CSV | `export_mapped_reaction_thermodynamics_csv` | 项目 `artifact:read`；支持筛选、默认最多 100 行/页和 512 KiB；首个 offset 页带 CSV 表头 |
+| 热力学 CSV | `export_mapped_reaction_thermodynamics_csv` | 项目 `artifact:download`；支持筛选、默认最多 100 行/页和 512 KiB；首个 offset 页带 CSV 表头 |
 | Artifact 预览 | `preview_artifact_content` | 私有文件需要项目 `artifact:read`；文本预览默认最多 256 KiB，不可预览的媒体类型返回 `unsupported_media_type` |
 | Artifact 下载/批量下载 | `download_artifact_content`、`download_artifacts_batch` | 需要项目下载权限；Base64 内容无单项或总量字节限制，批量默认最多 100 个文件；批量工具返回逐文件内容而非 ZIP |
-| 科学数组预览/NPY | `preview_scientific_array`、`download_scientific_array_npy` | 项目 `artifact:download`；预览默认最多 4096 个值，NPY 下载无字节限制 |
+| 科学数组预览/NPY | `preview_scientific_array`、`download_scientific_array_npy` | 预览需要读取权限，下载需要项目 `artifact:download`。预览默认最多 4096 个值，NPY 下载无字节限制 |
 
 `upload_calculation_log` 接收标准 Base64 的 `content_base64`，不接受 Data URL 前缀，单文件上限
 沿用 `TRICYCLE_MAX_UPLOAD_BYTES`（默认 64 MiB）。调用返回的是 durable `UploadBatch` 和
@@ -323,9 +331,10 @@ Cloudflare，必须另建 Cache Rule，使 URI path 以 `/api/` 开头的请求 
 
 | 接口 | 匿名 | 已认证用户 |
 | --- | --- | --- |
-| `GET /api/artifacts` | 仅列出 `public` | 公开文件和有权项目内文件 |
-| `GET /api/artifacts/{id}/preview` | 公开文件 | 公开文件和有权项目内文件 |
-| `GET /api/artifacts/{id}/download` | 公开文件 | 公开文件和有权项目内文件 |
+| `GET /api/workspace/projects` | 活跃公开项目 | 可读项目 |
+| 工作区查询、统计、反应和构象详情、计算帧、结构图和数组预览 | 公开项目 | 可读项目 |
+| `GET /api/artifacts` 和 `GET /api/artifacts/{id}/preview` | 公开项目 | 可读项目 |
+| 原始文件、压缩包、SDF、XYZ、NPY、CSV 和 JSONL 下载 | `401` | 项目 `artifact:download` |
 | `GET /api/auth/me` | `401` | 当前用户、组织/项目角色和权限 |
 | `GET /api/organizations` | `401` | 当前用户可访问的组织和创建项目权限 |
 | `POST /api/organizations` | `401` | 创建组织，当前用户自动成为 owner |
@@ -345,10 +354,10 @@ Cloudflare，必须另建 Cache Rule，使 URI path 以 `/api/` 开头的请求 
 | `POST /api/projects/{id}/invitations/{invitation_id}/resend` | `401` | 重发未接受的邮箱邀请 |
 | `POST /api/auth/invitations/{token}/accept` | `401` | 登录邮箱匹配后接受一次性项目邀请 |
 | `/api/auth/audit`、`/api/projects/{id}/audit` | `401` | 账户或项目管理审计记录 |
-| 其他 REST、GraphQL、MCP、depiction 接口 | `401` | 需要有效身份 |
+| 其他受保护 REST、GraphQL 和 MCP 接口 | `401` | 需要有效身份 |
 
 公开文件请求携带无效 `Authorization` header 时仍返回 `401`，不会降级为匿名。
-统一文件上传已开放，新建 Artifact 固定为 `project`；可见性修改尚未开放。所有本地、远程、
+新建 Artifact 固定为 `project`，沿用项目的公开设置。所有本地、远程、
 单文件和批量入口都先校验权限，在 PostgreSQL 建立 `pending` Artifact 与 UploadBatch item，
 再把原始对象写入 RustFS；对象校验通过后 item 变为 `staged`，由独立 upload-worker 自动
 领取。worker 从 RustFS 读取并校验对象，使用所有上传会话共享的 MolOP 进程池解析，再由
@@ -512,8 +521,9 @@ FastAPI，目标可通过 `VITE_API_PROXY_TARGET` 调整。拓扑图片由
 `/nexusx/*` 转发到 FastAPI。跨域独立部署时可在构建阶段设置
 `VITE_API_BASE_URL`，并在 API 网关显式配置允许的前端 origin。
 
-首次运行浏览器测试需要安装 Chromium，且组合 API、PostgreSQL 和 fixture 数据必须
-可用：
+首次运行浏览器测试需要安装 Chromium，并启动使用测试数据库和示例数据的组合 API。
+在测试终端导出与本地 API 相同的 `TRICYCLE_DEVELOPMENT_ACCESS_TOKEN`。
+Playwright 仅在默认的 `http://127.0.0.1:5173` 上使用它登录，匿名用例始终使用独立的访客会话。
 
 ```bash
 npm --prefix frontend exec playwright install chromium

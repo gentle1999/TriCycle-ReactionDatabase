@@ -127,7 +127,18 @@ Apply the migration with `uv run alembic upgrade head`. Pre-migration revisions 
 
 Development defaults to `TRICYCLE_AUTH_MODE=development` and requires
 `make bootstrap-development` to create the fixed user, organization, and
-project. A migration creates schema only, never application users or roles.
+project. Requests without credentials are anonymous. For developer login set
+`TRICYCLE_DEVELOPMENT_ACCESS_TOKEN` in your local `.env` to a random value of at
+least 24 characters (for example, generate one with `openssl rand -hex 32`).
+Restart the API and enter the token on the sign-in screen. Local scripts can use
+it as a bearer token. Keep it out of the frontend build and version control.
+
+Migration `0075` publishes all existing projects. New projects default to
+private. Managers and organization owners or admins can set `is_public` when
+creating a project or via `PATCH /api/projects/{id}`. Public access grants only
+`artifact:read` on active projects in active organizations. Anonymous users can
+browse records and previews across public projects. All downloads and exports
+require `artifact:download`, including previously issued dataset links.
 
 Production requires `TRICYCLE_ENVIRONMENT=production`,
 `TRICYCLE_AUTH_MODE=oidc`, `TRICYCLE_OIDC_ISSUER`,
@@ -174,10 +185,10 @@ These tools provide MCP access to REST streaming/file operations. Use the corres
 | --- | --- | --- |
 | UniTS feature JSONL | `export_units_ts_dataset_jsonl` | Project `artifact:download`; defaults to 100 records and 512 KiB per page; continue with `after_binding_id` |
 | Mapped-reaction TS geometry JSONL | `export_mapped_reaction_transition_state_geometries` | Project `artifact:download`; defaults to 100 records and 512 KiB per page; continue with the binding ID |
-| Thermodynamics CSV | `export_mapped_reaction_thermodynamics_csv` | Project `artifact:read`; supports filters, defaults to 100 rows and 512 KiB per page; the first offset page includes the CSV header |
+| Thermodynamics CSV | `export_mapped_reaction_thermodynamics_csv` | Project `artifact:download` with filters, defaults to 100 rows and 512 KiB per page; the first offset page includes the CSV header |
 | Artifact preview | `preview_artifact_content` | Private files require project `artifact:read`; text previews default to a 256 KiB cap; unsupported media types return `unsupported_media_type` |
 | Artifact download/batch download | `download_artifact_content`, `download_artifacts_batch` | Project download access; no per-file or total byte limit for Base64 content, defaults to 100 files; batch returns individual files rather than a ZIP |
-| Scientific-array preview/NPY | `preview_scientific_array`, `download_scientific_array_npy` | Project `artifact:download`; previews default to 4,096 values and NPY downloads have no byte limit |
+| Scientific-array preview/NPY | `preview_scientific_array`, `download_scientific_array_npy` | Previews require read permission and downloads require `artifact:download`. Previews default to 4,096 values and NPY downloads have no byte limit |
 
 `upload_calculation_log` accepts standard Base64 in `content_base64` (without a
 Data URL prefix). The per-file limit is `TRICYCLE_MAX_UPLOAD_BYTES` (64 MiB by

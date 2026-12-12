@@ -80,6 +80,7 @@ class ProjectManagementService:
             created_by_user_id=project.created_by_user_id,
             slug=project.slug,
             name=project.name,
+            is_public=project.is_public,
             data_source=project.data_source,
             model_checkpoint=project.model_checkpoint,
             calculation_protocol=project.calculation_protocol,
@@ -159,6 +160,7 @@ class ProjectManagementService:
         accesses = await AuthorizationService.project_accesses(
             principal.user_id,
             include_archived=include_archived,
+            include_public=False,
         )
         return [
             cls._project_view(
@@ -182,6 +184,7 @@ class ProjectManagementService:
                 for access in await AuthorizationService.project_accesses(
                     principal.user_id,
                     include_archived=True,
+                    include_public=False,
                 )
                 if access.project.id == project_id
             ),
@@ -222,6 +225,7 @@ class ProjectManagementService:
                 created_by_user_id=principal.user_id,
                 slug=payload.slug,
                 name=payload.name,
+                is_public=payload.is_public,
                 data_source=payload.data_source,
                 model_checkpoint=payload.model_checkpoint,
                 calculation_protocol=payload.calculation_protocol,
@@ -267,6 +271,7 @@ class ProjectManagementService:
                 "created_by_user_id": (
                     str(view.created_by_user_id) if view.created_by_user_id else None
                 ),
+                "is_public": view.is_public,
                 "data_source": view.data_source,
                 "model_checkpoint": view.model_checkpoint,
                 "calculation_protocol": view.calculation_protocol,
@@ -281,7 +286,7 @@ class ProjectManagementService:
         payload: ProjectUpdate,
         principal: AuthenticatedPrincipal,
     ) -> ProjectView:
-        if payload.slug is None and payload.name is None and payload.status is None:
+        if all(value is None for value in payload.model_dump().values()):
             raise ProjectManagementConflictError("at least one project field must be supplied")
         async with session_factory() as session:
             project = await session.get(Project, project_id, with_for_update=True)
@@ -299,6 +304,8 @@ class ProjectManagementService:
                 project.slug = payload.slug
             if payload.name is not None:
                 project.name = payload.name
+            if payload.is_public is not None:
+                project.is_public = payload.is_public
             if payload.status is not None:
                 project.status = payload.status
             try:
@@ -327,7 +334,12 @@ class ProjectManagementService:
             entity_id=view.id,
             actor_user_id=principal.user_id,
             project_id=view.id,
-            metadata={"slug": view.slug, "name": view.name, "status": view.status.value},
+            metadata={
+                "slug": view.slug,
+                "name": view.name,
+                "status": view.status.value,
+                "is_public": view.is_public,
+            },
         )
         return view
 

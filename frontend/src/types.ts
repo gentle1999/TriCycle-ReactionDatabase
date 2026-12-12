@@ -568,6 +568,7 @@ export interface CurrentUser {
     project_id: string;
     project_slug: string;
     project_name: string;
+    is_public: boolean;
     organization_id: string;
     organization_slug: string;
     organization_name: string;
@@ -588,6 +589,7 @@ export interface OrganizationAccessView {
 
 export interface ProjectView {
   id: string;
+  is_public: boolean;
   organization_id: string;
   organization_slug: string;
   organization_name: string;

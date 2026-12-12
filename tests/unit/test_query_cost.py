@@ -371,6 +371,7 @@ async def test_graphql_transport_rejects_over_budget_depth(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_rest_structure_budget_uses_stable_error_code() -> None:
     async with AsyncClient(
         transport=ASGITransport(app=create_app()),
@@ -390,6 +391,7 @@ async def test_rest_structure_budget_uses_stable_error_code() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_rest_project_owned_query_requires_project_scope() -> None:
     async with AsyncClient(
         transport=ASGITransport(app=create_app()),

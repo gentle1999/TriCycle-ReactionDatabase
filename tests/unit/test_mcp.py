@@ -321,7 +321,7 @@ async def test_mcp_thermodynamics_csv_export_has_bounded_offset_pages(
     assert observed["permission"] == (
         DEVELOPMENT_USER_ID,
         project_id,
-        mcp_module.ProjectPermission.ARTIFACT_READ,
+        mcp_module.ProjectPermission.ARTIFACT_DOWNLOAD,
     )
     assert observed["export"][1]["limit"] == 2
 
@@ -1154,6 +1154,7 @@ def test_mcp_success_serializes_nested_pydantic_payloads() -> None:
             "created_by_user_id": None,
             "slug": "example-project",
             "name": "Example Project",
+            "is_public": False,
             "data_source": {},
             "model_checkpoint": {},
             "calculation_protocol": {},
@@ -1173,6 +1174,7 @@ def test_mcp_success_serializes_nested_pydantic_payloads() -> None:
                 "created_by_user_id": None,
                 "slug": "example-project",
                 "name": "Example Project",
+                "is_public": False,
                 "data_source": {},
                 "model_checkpoint": {},
                 "calculation_protocol": {},

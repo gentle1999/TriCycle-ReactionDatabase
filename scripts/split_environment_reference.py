@@ -106,7 +106,7 @@ def application_group(name: str) -> str:
     if field.startswith(
         (
             "auth_",
-            "development_user_",
+            "development_",
             "oidc_",
             "bootstrap_",
             "session_",
@@ -147,6 +147,7 @@ def application_group(name: str) -> str:
             "molecular_graph_",
             "analytics_",
             "geometry_match_",
+            "frame_index_",
             "slow_query_",
         )
     ):

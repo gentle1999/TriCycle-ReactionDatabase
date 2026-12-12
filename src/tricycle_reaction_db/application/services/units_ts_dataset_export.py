@@ -639,7 +639,7 @@ class UnitsTsDatasetExportService:
         return _status_payload(job)
 
     @staticmethod
-    async def download(token: str) -> UnitsDatasetDownload:
+    async def download(token: str, user_id: UUID) -> UnitsDatasetDownload:
         token_hash = hashlib.sha256(token.encode("ascii", errors="ignore")).hexdigest()
         async with session_factory() as session:
             job = (
@@ -649,7 +649,9 @@ class UnitsTsDatasetExportService:
                     )
                 )
             ).first()
-        if job is None:
+        if job is None or not await AuthorizationService.has_project_permission(
+            user_id, job.project_id, ProjectPermission.ARTIFACT_DOWNLOAD
+        ):
             raise UnitsDatasetExportNotFoundError("dataset download link not found")
         if job.object_key is not None and _is_legacy_units_ts_dataset_object_key(job.object_key):
             raise UnitsDatasetExportExpiredError("dataset download link has been invalidated")

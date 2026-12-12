@@ -70,9 +70,10 @@ and can sort by the supported fields.
 
 Organizations group projects and projects authorize data. Membership permissions
 control upload, read, download, reparse, deletion, and project administration.
-`public` artifacts are anonymously readable; default `project` data is only
-available to project members through the API. Production identity comes from
-OIDC; a fixed development identity exists only for local development and tests.
+Only active public projects in active organizations grant read access to
+anonymous visitors and nonmembers. Returning a project to private or archiving it
+also restricts existing links. Legacy file visibility flags do not grant access.
+Production uses OIDC and development login requires an explicit token.
 An MCP token authorizes only the MCP endpoint and does not broaden REST or
 GraphQL access.
 

@@ -4,6 +4,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
 import { api, scientificArrayDownloadUrl } from "@/api";
+import { useSession } from "@/composables/useSession";
 import { formatBytes, formatDurationSeconds, formatEnergy, formatNumber, labelFor, shortId, statusTone } from "@/format";
 import { withoutAccessState } from "@/routeAccessState";
 import type { CalculationFrameDetail, ParsedComment, ScientificArrayPreview } from "@/types";
@@ -16,6 +17,8 @@ const props = defineProps<{
   frame: CalculationFrameDetail;
   projectId?: string;
 }>();
+const { can } = useSession();
+const canDownload = computed(() => can(props.projectId ?? null, "artifact:download"));
 const emit = defineEmits<{ navigate: [] }>();
 
 const route = useRoute();
@@ -390,14 +393,14 @@ onBeforeUnmount(() => previewController?.abort());
               <span><strong>{{ arrayDisplayLabel(array) }}</strong><small>{{ arrayDisplaySource(array) }} · {{ arrayDisplayDetails(array) }} · {{ formatBytes(array.array_nbytes) }}</small></span>
               <ChevronDown :size="16" :class="{ 'is-rotated': expandedArrayId === array.id }" aria-hidden="true" />
             </button>
-            <a class="array-download" :href="arrayDownloadUrl(array.id)" download :title="`下载 ${array.kind} NPY`" :aria-label="`下载 ${array.kind} NPY`" @click.stop><Download :size="15" aria-hidden="true" /></a>
+            <a v-if="canDownload" class="array-download" :href="arrayDownloadUrl(array.id)" download :title="`下载 ${array.kind} NPY`" :aria-label="`下载 ${array.kind} NPY`" @click.stop><Download :size="15" aria-hidden="true" /></a>
           </div>
           <div v-if="expandedArrayId === array.id" class="array-preview">
             <div v-if="arrayPreviewState(array.id)?.loading" class="array-preview-state">正在读取数组预览</div>
             <div v-else-if="arrayPreviewState(array.id)?.error" class="array-preview-state is-error">{{ arrayPreviewState(array.id)?.error }}</div>
             <template v-else-if="arrayPreviewData(array.id)">
               <pre class="array-preview-values"><code>{{ formatArrayPreview(arrayPreviewData(array.id)) }}</code></pre>
-              <p v-if="arrayPreviewData(array.id)?.truncated" class="array-preview-note">当前显示前 {{ arrayPreviewData(array.id)?.values.length }} / {{ arrayPreviewData(array.id)?.total_elements }} 个元素，下载 NPY 可查看完整数组。</p>
+              <p v-if="arrayPreviewData(array.id)?.truncated" class="array-preview-note">当前显示前 {{ arrayPreviewData(array.id)?.values.length }} / {{ arrayPreviewData(array.id)?.total_elements }} 个元素<span v-if="canDownload">，下载 NPY 可查看完整数组</span>。</p>
             </template>
           </div>
         </article>

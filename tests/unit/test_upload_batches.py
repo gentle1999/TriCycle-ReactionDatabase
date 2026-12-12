@@ -169,6 +169,7 @@ def test_upload_batch_manifest_rejects_duplicate_client_keys_and_unsafe_paths() 
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_create_upload_batch_preserves_shared_metadata_and_manifest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -208,6 +209,7 @@ async def test_create_upload_batch_preserves_shared_metadata_and_manifest(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_upload_batch_file_uses_client_file_id_as_idempotency_binding(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -244,6 +246,7 @@ async def test_upload_batch_file_uses_client_file_id_as_idempotency_binding(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_recover_upload_batch_exposes_interrupted_upload_recovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -268,6 +271,7 @@ async def test_recover_upload_batch_exposes_interrupted_upload_recovery(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_upload_batch_files_preserves_client_file_order_in_one_service_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

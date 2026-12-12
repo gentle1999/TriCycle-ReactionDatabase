@@ -6,7 +6,7 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -293,6 +293,7 @@ class IdentityEmailSettings(_TricycleSettingsBase):
     mcp_token_last_used_interval_seconds: int = Field(default=300, ge=1, le=86_400)
     auth_mode: Literal["development", "oidc"] = "development"
     development_user_id: UUID = DEVELOPMENT_USER_ID
+    development_access_token: SecretStr | None = Field(default=None, min_length=24)
     oidc_issuer: str | None = None
     oidc_audience: str | None = None
     oidc_jwks_url: str | None = None

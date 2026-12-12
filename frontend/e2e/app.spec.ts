@@ -1,5 +1,16 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
+test.beforeEach(async ({ page, baseURL }, testInfo) => {
+  if (testInfo.tags.includes("@anonymous")) return;
+  const token = process.env.TRICYCLE_DEVELOPMENT_ACCESS_TOKEN;
+  if (!token || baseURL !== "http://127.0.0.1:5173") return;
+  const login = await page.request.post("/api/auth/login", {
+    headers: { Authorization: "Bearer " + token },
+    maxRedirects: 0,
+  });
+  expect(login.status()).toBe(204);
+});
+
 function isAdvancedFilterResponse(response: import("@playwright/test").Response): boolean {
   try {
     const payload = response.request().postDataJSON() as { filter_expression?: unknown };
@@ -315,7 +326,7 @@ test("thermodynamic statistics render charts and export the current project", as
           organization_name: "Development",
           organization_role: "owner",
           project_role: "manager",
-          permissions: ["artifact:read"],
+          permissions: ["artifact:read", "artifact:download"],
         }],
       }),
     });
@@ -895,13 +906,13 @@ test("reaction query help is reachable from quick and advanced query controls", 
   await expect(dialog.getByRole("link", { name: "查看反应查询帮助" })).toBeVisible();
 });
 
-test("reaction editor mirrors ChemDoodle reaction changes into its RXN field", async ({ page }) => {
+test("reaction editor mirrors ChemDoodle reaction changes into its RXN field", async ({ page, request }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "高级查询", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "高级查询" });
   const editor = dialog.locator('.reaction-editor-field[data-renderer="chemdoodle-reaction"]');
   await expect(editor.frameLocator("iframe").locator("#editor-canvas")).toBeVisible();
-  const conversion = await page.request.post("/api/chemistry/reactions", {
+  const conversion = await request.post("/api/chemistry/reactions", {
     data: { reaction_smiles: "C=C>>CC" },
   });
   expect(conversion.ok()).toBe(true);
@@ -2862,7 +2873,7 @@ test("NexusX transport entry points stay on the frontend origin", async ({ page 
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
-test("a protected route renders the login state after a 401", async ({ page }) => {
+test("a protected route renders the login state after a 401", { tag: "@anonymous" }, async ({ page }) => {
   await page.route("**/api/auth/me", async (route) => {
     await route.fulfill({
       status: 401,
@@ -2871,6 +2882,7 @@ test("a protected route renders the login state after a 401", async ({ page }) =
     });
   });
 
+  await page.route("**/api/workspace/projects", route => route.fulfill({ json: [] }));
   await page.goto("/account");
   await expect(page).toHaveURL(/\/login\?redirect=\/account/);
   await expect(page.getByRole("heading", { name: /^登录/ })).toBeVisible();
@@ -2991,6 +3003,7 @@ test("project management creates, edits, archives, and lists archived projects",
     organization_name: organization.name,
     slug: "initial-project",
     name: "Initial Project",
+    is_public: true,
     status: "active",
     role: "manager",
     organization_role: "owner",
@@ -2998,6 +3011,9 @@ test("project management creates, edits, archives, and lists archived projects",
     created_at: "2026-08-16T00:00:00Z",
   }];
 
+  await page.route("**/api/auth/me", route => route.fulfill({
+    json: { id: "manager", display_name: "Manager", identity: { subject: "manager" }, projects: [] },
+  }));
   await page.route("**/api/organizations", async (route) => {
     await route.fulfill({ contentType: "application/json", body: JSON.stringify([organization]) });
   });
@@ -3013,13 +3029,14 @@ test("project management creates, edits, archives, and lists archived projects",
       return;
     }
     if (url.pathname === "/api/projects" && request.method() === "POST") {
-      const body = request.postDataJSON() as { organization_id: string; slug: string; name: string };
+      const body = request.postDataJSON() as { organization_id: string; slug: string; name: string; is_public: boolean };
       const created = {
         ...projects[0],
         id: "00000000-0000-7000-8000-000000000983",
         organization_id: body.organization_id,
         slug: body.slug,
         name: body.name,
+        is_public: body.is_public,
       };
       projects.push(created);
       await route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify(created) });
@@ -3034,18 +3051,23 @@ test("project management creates, edits, archives, and lists archived projects",
   await page.goto("/projects");
   await expect(page.getByRole("link", { name: "管理组织" })).toHaveCount(0);
   await page.getByRole("button", { name: "新建项目" }).click();
+  await expect(page.getByLabel("公开项目")).not.toBeChecked();
+  await page.getByLabel("公开项目").check();
   await page.getByLabel("项目标识").fill("created-project");
   await page.getByLabel("项目名称").fill("Created Project");
   await page.getByRole("button", { name: "创建", exact: true }).click();
   await expect(page.locator(".project-card").filter({ hasText: "Created Project" })).toBeVisible();
 
+  await expect(page.locator(".project-card").filter({ hasText: "Created Project" })).toContainText("公开");
   const initial = page.locator(".project-card").first();
   await expect(initial).toContainText("Initial Project");
   await initial.getByRole("button", { name: "编辑" }).click();
+  await expect(initial.getByLabel("公开项目")).toBeChecked();
+  await initial.getByLabel("公开项目").uncheck();
   await initial.getByLabel("名称").fill("Renamed Project");
   await initial.getByRole("button", { name: "保存" }).click();
   const renamed = page.locator(".project-card").filter({ hasText: "Renamed Project" });
-  await expect(renamed).toBeVisible();
+  await expect(renamed).toContainText("私有");
 
   page.once("dialog", (dialog) => dialog.accept());
   await renamed.getByRole("button", { name: "归档" }).click();
@@ -3182,13 +3204,13 @@ test("a recovered session clears the outage notice and returns to the original r
 
   await page.goto("/geometries?search=water");
   await expect(page).toHaveURL(/\/artifacts\?.*unavailable=true/);
-  await expect(page.getByText("服务暂时不可用；当前仍可浏览公开 Artifact。", { exact: true })).toBeVisible();
+  await expect(page.getByText("服务暂时不可用，正在尝试重新连接。", { exact: true })).toBeVisible();
 
   unavailable = false;
   await expect(page).toHaveURL(/\/geometries\?/, { timeout: 10_000 });
   await expect(page).toHaveURL(/search=water/);
   await expect(page).not.toHaveURL(/unavailable|redirect=/);
-  await expect(page.getByText("服务暂时不可用；当前仍可浏览公开 Artifact。", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("服务暂时不可用，正在尝试重新连接。", { exact: true })).toHaveCount(0);
 });
 
 test("upload queue isolates failures, retries them, and can cancel an active request", async ({ page }) => {
@@ -3370,13 +3392,13 @@ test("project manager can confirm and delete an artifact", async ({ page }) => {
   expect(deleted).toBe(true);
 });
 
-test("anonymous user can preview a public artifact and access its download link", async ({ page }, testInfo) => {
+test("anonymous user browses public projects and previews artifacts without download controls", { tag: "@anonymous" }, async ({ page }, testInfo) => {
   const artifact = {
     id: "00000000-0000-7000-8000-000000000901",
     original_filename: "public-gaussian.log",
     size_bytes: 26,
     content_sha256: "693fba26e4552dac665428bf9d65810ad261b5885a0519ad64ce8572922fe462",
-    visibility: "public",
+    visibility: "project",
     artifact_kind: "calculation_output",
     storage_status: "available",
     project_id: "00000000-0000-7000-8000-000000000902",
@@ -3395,6 +3417,20 @@ test("anonymous user can preview a public artifact and access its download link"
       body: JSON.stringify({ detail: "authentication required" }),
     });
   });
+  await page.route("**/api/workspace/projects", route => route.fulfill({ json: [{
+    project_id: artifact.project_id, project_name: "Public sample", is_public: true,
+    organization_id: "00000000-0000-7000-8000-000000000999", organization_name: "Sample",
+    permissions: ["artifact:read"],
+  }] }));
+  await page.route("**/api/workspace/totals*", route => route.fulfill({ json: {
+    reactions: 0, mappedReactions: 0, geometries: 0, artifacts: 1, frames: 0,
+  } }));
+  await page.route("**/api/workspace/reactions", route => route.fulfill({
+    json: { items: [], page: { total: 0, limit: 50, offset: 0 } },
+  }));
+  await page.route("**/api/workspace/artifacts", route => route.fulfill({
+    json: { items: [artifact], sources: {}, page: { total: 1, limit: 50, offset: 0 } },
+  }));
   await page.route("**/api/artifacts?*", async (route) => {
     await route.fulfill({
       contentType: "application/json",
@@ -3420,7 +3456,15 @@ test("anonymous user can preview a public artifact and access its download link"
 
   await page.goto("/");
   await expect(page.getByText("匿名访问", { exact: true })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "反应路径", level: 1, exact: true })).toBeVisible();
+  await expect(page.getByLabel("当前项目")).toHaveValue("all");
+  await expect(page.getByRole("button", { name: "数据导出" })).toHaveCount(0);
+  await page.getByRole("button", { name: "原始文件", exact: true }).click();
   await expect(page.getByRole("heading", { name: "原始文件" })).toBeVisible();
+  await expect(page.getByText(artifact.original_filename)).toBeVisible();
+  await expect(page.getByRole("link", { name: /上传|下载/ })).toHaveCount(0);
+  await page.getByLabel("当前项目").selectOption(artifact.project_id);
+  await expect(page).toHaveURL(new RegExp("project_id=" + artifact.project_id));
 
   const artifactTableLayout = await page.locator(".data-table-wrap").evaluate((wrapper) => {
     const table = wrapper.querySelector<HTMLTableElement>("table.artifacts-table");
@@ -3445,7 +3489,8 @@ test("anonymous user can preview a public artifact and access its download link"
   await page.waitForTimeout(250);
   await page.screenshot({ path: testInfo.outputPath("anonymous-artifact-preview.png") });
 
-  const downloadLink = page.getByRole("link", { name: "下载原文件" });
-  await expect(downloadLink).toHaveAttribute("href", `/api/artifacts/${artifact.id}/download`);
-  await expect(downloadLink).toHaveAttribute("download", artifact.original_filename);
+  await expect(page.getByRole("link", { name: /下载/ })).toHaveCount(0);
+  await expect(page.locator("a[download]")).toHaveCount(0);
+  await page.goto("/uploads");
+  await expect(page).toHaveURL(/\/login\?redirect=/);
 });

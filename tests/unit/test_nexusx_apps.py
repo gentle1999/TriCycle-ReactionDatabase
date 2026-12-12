@@ -18,6 +18,8 @@ from tricycle_reaction_db.api.apps import (
 from tricycle_reaction_db.api.core import MolecularTopologyCoreDTO
 from tricycle_reaction_db.api.run_services import SERVICES
 
+pytestmark = pytest.mark.usefixtures("authenticated_http")
+
 
 async def _client(app):  # type: ignore[no-untyped-def]
     return AsyncClient(

@@ -123,7 +123,7 @@ function saveBlob(blob: Blob, filename: string): void {
 
 async function downloadEnergyTimeCsv(): Promise<void> {
   const projectId = currentProjectId.value;
-  if ((!projectId && !projectContext.browseScope.value) || csvDownloading.value) return;
+  if (!canDownloadScope.value || (!projectId && !projectContext.browseScope.value) || csvDownloading.value) return;
   const projectSlug = currentProject.value?.project_slug ?? projectId?.slice(0, 8) ?? "workspace";
   csvDownloading.value = true;
   csvError.value = "";
@@ -225,7 +225,7 @@ function formatDate(value: string | null | undefined): string {
 
         <p v-if="!currentProjectId && !projectContext.browseScope.value" class="export-message is-muted">请先在页面顶部选择项目。</p>
         <div v-if="csvError" class="export-message is-error" role="alert">{{ csvError }}</div>
-        <button class="command-button export-action" type="button" :disabled="csvDownloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadEnergyTimeCsv">
+        <button class="command-button export-action" type="button" :disabled="!canDownloadScope || csvDownloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadEnergyTimeCsv">
           <Download :size="15" aria-hidden="true" />
           {{ csvDownloading ? "正在导出…" : "下载 CSV" }}
         </button>

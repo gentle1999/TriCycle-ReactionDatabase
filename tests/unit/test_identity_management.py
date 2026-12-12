@@ -24,6 +24,7 @@ from tricycle_reaction_db.domain.identity import DEVELOPMENT_USER_ID
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_organization_route_exposes_empty_organizations_for_project_creation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -56,6 +57,7 @@ async def test_organization_route_exposes_empty_organizations_for_project_creati
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_organization_route_creates_an_owner_membership_boundary(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

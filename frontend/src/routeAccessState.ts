@@ -20,7 +20,7 @@ export function withoutAccessState(query: LocationQuery): LocationQueryRaw {
 
 export function internalRedirect(value: unknown): string | null {
   const candidate = Array.isArray(value) ? value[0] : value;
-  return typeof candidate === "string" && candidate.startsWith("/") && !candidate.startsWith("//")
+  return typeof candidate === "string" && candidate.startsWith("/") && !candidate.startsWith("//") && !/[\\\x00-\x1f]/.test(candidate)
     ? candidate
     : null;
 }

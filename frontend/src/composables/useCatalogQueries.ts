@@ -165,7 +165,7 @@ export function useCatalogQueries(options: CatalogQueryOptions) {
   const artifacts = usePaginatedQuery({
     queryKey: computed(() => artifactPageQueryKey(options.artifactOffset.value)),
     enabled: computed(() =>
-      options.activeView.value === "artifacts",
+      options.activeView.value === "artifacts" && canBrowse.value,
     ),
     offset: options.artifactOffset,
     fetchPage: fetchArtifactPage,

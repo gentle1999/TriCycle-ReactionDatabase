@@ -63,7 +63,7 @@ async function saveProfile(): Promise<void> {
   profileMessage.value = null;
   try {
     const updated = await api.updateProfile({ display_name: profile.value.display_name.trim() });
-    if (updated) queryClient.setQueryData(["session"], updated);
+    if (updated) queryClient.setQueryData(["session"], { user: updated, projects: updated.projects });
     profileMessage.value = "账户资料已更新。";
   } catch (error) {
     profileError.value = error instanceof ApiError ? error.message : "账户资料更新失败。";

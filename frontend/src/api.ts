@@ -580,6 +580,16 @@ export const api = {
     signal?: AbortSignal,
   ) => requestJson<ChemistryValidationResult>("/api/chemistry/reactions/validate", body, signal),
   currentUser: (signal?: AbortSignal) => requestCurrentUser(signal),
+  publicProjects: (signal?: AbortSignal) =>
+    request<CurrentUser["projects"]>("/api/workspace/projects", signal),
+  developmentLogin: async (token: string) => {
+    const response = await fetch(apiUrl("/api/auth/login"), {
+      method: "POST",
+      credentials: "include",
+      headers: { Authorization: "Bearer " + token.trim() },
+    });
+    if (!response.ok) throw new ApiError(response.status, response.statusText);
+  },
   organizations: (signal?: AbortSignal) => request<OrganizationAccessView[]>("/api/organizations", signal),
   createOrganization: (body: { slug: string; name: string }, signal?: AbortSignal) =>
     requestMutation<OrganizationAccessView>("/api/organizations", "POST", body, signal),
@@ -608,9 +618,9 @@ export const api = {
     })}`, signal),
   projects: (includeArchived = false, signal?: AbortSignal) =>
     request<ProjectView[]>(`/api/projects?include_archived=${includeArchived ? "true" : "false"}`, signal),
-  createProject: (body: { organization_id: string; slug: string; name: string }, signal?: AbortSignal) =>
+  createProject: (body: { organization_id: string; slug: string; name: string; is_public?: boolean }, signal?: AbortSignal) =>
     requestMutation<ProjectView>("/api/projects", "POST", body, signal),
-  updateProject: (id: string, body: { slug?: string; name?: string; status?: string }, signal?: AbortSignal) =>
+  updateProject: (id: string, body: { slug?: string; name?: string; status?: string; is_public?: boolean }, signal?: AbortSignal) =>
     requestMutation<ProjectView>(`/api/projects/${encodeURIComponent(id)}`, "PATCH", body, signal),
   projectMembers: (id: string, signal?: AbortSignal) =>
     request<ProjectMemberView[]>(`/api/projects/${encodeURIComponent(id)}/members`, signal),
@@ -1086,54 +1096,32 @@ export function scientificArrayDownloadUrl(id: string, projectId?: string): stri
   );
 }
 
-export async function getTopologyMolfile(
-  topologyId: string,
-  projectId?: string,
-  signal?: AbortSignal,
-): Promise<string> {
+async function getDepictionMolfile(path: string, projectId?: string, signal?: AbortSignal): Promise<string> {
   const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
-  const response = await fetch(
-    apiUrl(`/api/depictions/topology/${encodeURIComponent(topologyId)}.mol${query}`),
-    { headers: { accept: "chemical/x-mdl-molfile" }, credentials: "include", signal },
-  );
-  if (!response.ok) {
-    throw new ApiError(response.status, response.statusText);
-  }
+  const response = await fetch(apiUrl(`/api/depictions/${path}.mol${query}`), {
+    headers: { accept: "text/plain" }, credentials: "include", signal,
+  });
+  if (!response.ok) throw new ApiError(response.status, response.statusText);
   return response.text();
 }
 
-export async function getGeometrySdf(
-  geometryId: string,
-  projectId?: string,
-  signal?: AbortSignal,
-): Promise<string> {
-  const response = await fetch(
-    apiUrl(
-      `/api/depictions/geometry/${encodeURIComponent(geometryId)}.sdf${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`,
-    ),
-    { headers: { accept: "chemical/x-mdl-sdfile" }, credentials: "include", signal },
-  );
-  if (!response.ok) {
-    throw new ApiError(response.status, response.statusText);
-  }
-  return response.text();
+export function getTopologyMolfile(topologyId: string, projectId?: string, signal?: AbortSignal): Promise<string> {
+  return getDepictionMolfile(`topology/${encodeURIComponent(topologyId)}`, projectId, signal);
 }
 
-export async function getTransitionStateAnchorSdf(
+export function getGeometryMolfile(geometryId: string, projectId?: string, signal?: AbortSignal): Promise<string> {
+  return getDepictionMolfile(`geometry/${encodeURIComponent(geometryId)}`, projectId, signal);
+}
+
+export function getTransitionStateAnchorMolfile(
   frameId: string,
   anchor: "negative" | "center" | "positive",
   projectId?: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
-  const response = await fetch(
-    apiUrl(
-      `/api/depictions/calculation-frame/${encodeURIComponent(frameId)}/transition-state/${anchor}.sdf${query}`,
-    ),
-    { headers: { accept: "chemical/x-mdl-sdfile" }, credentials: "include", signal },
+  return getDepictionMolfile(
+    `calculation-frame/${encodeURIComponent(frameId)}/transition-state/${anchor}`, projectId, signal,
   );
-  if (!response.ok) throw new ApiError(response.status, response.statusText);
-  return response.text();
 }
 
 export function transitionStateModeDofAnimationUrl(frameId: string, projectId?: string): string {

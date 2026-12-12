@@ -147,10 +147,15 @@ in local development:
 | MCP | `/nexusx/mcp/` | MCP client access with a generated MCP token |
 | Voyager | `/nexusx/voyager/` | Data-model exploration |
 
-Public artifacts can be explicitly marked public. Project data and write
-operations require the corresponding project permission. In production, use
-OIDC; the development identity mode exists only to make local development and
-automated tests reproducible.
+Visitors can browse reactions, geometries, frames, file previews and statistics
+in public projects without signing in. Uploads, downloads, exports and deletions
+require the corresponding project permissions. Project managers and organization
+administrators can change visibility from the project editor. Migration `0075`
+publishes existing projects. Archived projects stay hidden and new projects
+start private.
+
+Production uses OIDC. Development also starts anonymous. Set
+`TRICYCLE_DEVELOPMENT_ACCESS_TOKEN` to enable [developer login](docs/en/development.md#authentication-and-api).
 
 ## Importing Existing Files
 
@@ -313,6 +318,10 @@ Install the local browser dependencies before running Playwright on a new host:
 ```bash
 npx --prefix frontend playwright install --with-deps chromium
 ```
+
+For authenticated browser tests, export the same `TRICYCLE_DEVELOPMENT_ACCESS_TOKEN`
+as the local test API. Playwright uses this credential only on the default
+`http://127.0.0.1:5173` origin. Guest tests start without a session.
 
 Continuous integration runs linting, type checks, unit tests, Alembic fresh
 database checks, PostgreSQL/RDKit and RustFS integration suites, frontend build,

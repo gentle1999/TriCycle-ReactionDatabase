@@ -15,7 +15,7 @@ from tricycle_reaction_db.application.services.authentication import (
     reset_current_principal,
     set_current_principal,
 )
-from tricycle_reaction_db.db.models import ArtifactFile
+from tricycle_reaction_db.db.models import ArtifactFile, Project
 from tricycle_reaction_db.db.session import session_factory
 from tricycle_reaction_db.domain.enums import (
     ArtifactKind,
@@ -26,7 +26,7 @@ from tricycle_reaction_db.domain.identity import (
     DEVELOPMENT_IDENTITY_ISSUER,
     DEVELOPMENT_IDENTITY_SUBJECT,
     DEVELOPMENT_USER_ID,
-    SYSTEM_PROJECT_ID,
+    SYSTEM_ORGANIZATION_ID,
 )
 from tricycle_reaction_db.storage.rustfs import RustFSObjectStore, RustFSSettings
 
@@ -42,7 +42,8 @@ pytestmark = [
 
 
 @pytest.mark.asyncio
-async def test_public_artifact_is_anonymous_and_project_artifact_requires_membership() -> None:
+async def test_public_project_allows_preview_but_download_requires_membership() -> None:
+    project_id = uuid4()
     payload = f"Gaussian artifact access {uuid4()}\n".encode()
     digest = sha256(payload).hexdigest()
     object_key = f"integration/access/{digest}.log"
@@ -60,10 +61,20 @@ async def test_public_artifact_is_anonymous_and_project_artifact_requires_member
 
     try:
         async with session_factory() as session:
+            session.add(
+                Project(
+                    id=project_id,
+                    organization_id=SYSTEM_ORGANIZATION_ID,
+                    name="Preview test",
+                    slug=f"preview-{project_id}",
+                    is_public=True,
+                )
+            )
+            await session.flush()
             artifact = ArtifactFile(
-                project_id=SYSTEM_PROJECT_ID,
+                project_id=project_id,
                 created_by_user_id=DEVELOPMENT_USER_ID,
-                visibility=ArtifactVisibility.PUBLIC,
+                visibility=ArtifactVisibility.PROJECT,
                 bucket=settings.bucket,
                 object_key=object_key,
                 content_sha256=digest,
@@ -81,13 +92,13 @@ async def test_public_artifact_is_anonymous_and_project_artifact_requires_member
         assert artifact_id is not None
 
         public_page = await ArtifactQueryService.list_artifacts(
-            project_id=SYSTEM_PROJECT_ID,
+            project_id=project_id,
             limit=200,
             offset=0,
         )
         assert artifact_id in {item.id for item in public_page.items}
         direct_page = await ArtifactQueryService.list_artifacts(
-            project_id=SYSTEM_PROJECT_ID,
+            project_id=project_id,
             artifact_id=artifact_id,
             limit=200,
             offset=0,
@@ -96,23 +107,24 @@ async def test_public_artifact_is_anonymous_and_project_artifact_requires_member
         preview = await ArtifactContentService.preview(
             artifact_id,
             max_bytes=4096,
-            project_id=SYSTEM_PROJECT_ID,
+            project_id=project_id,
         )
         assert preview.preview_text.encode() == payload
+        with pytest.raises(ArtifactNotFoundError):
+            await ArtifactContentService.download(artifact_id, project_id=project_id)
         download = await ArtifactContentService.download(
-            artifact_id,
-            project_id=SYSTEM_PROJECT_ID,
+            artifact_id, project_id=project_id, user_id=DEVELOPMENT_USER_ID
         )
         assert b"".join(iter_artifact_download(download)) == payload
 
         async with session_factory() as session:
-            persisted = await session.get(ArtifactFile, artifact_id)
-            assert persisted is not None
-            persisted.visibility = ArtifactVisibility.PROJECT
+            project = await session.get(Project, project_id)
+            assert project is not None
+            project.is_public = False
             await session.commit()
 
         anonymous_page = await ArtifactQueryService.list_artifacts(
-            project_id=SYSTEM_PROJECT_ID,
+            project_id=project_id,
             limit=200,
             offset=0,
         )
@@ -121,12 +133,12 @@ async def test_public_artifact_is_anonymous_and_project_artifact_requires_member
             await ArtifactContentService.preview(
                 artifact_id,
                 max_bytes=4096,
-                project_id=SYSTEM_PROJECT_ID,
+                project_id=project_id,
             )
         with pytest.raises(ArtifactNotFoundError, match="artifact not found"):
             await ArtifactContentService.download(
                 artifact_id,
-                project_id=SYSTEM_PROJECT_ID,
+                project_id=project_id,
             )
 
         principal = AuthenticatedPrincipal(
@@ -140,7 +152,7 @@ async def test_public_artifact_is_anonymous_and_project_artifact_requires_member
         token = set_current_principal(principal)
         try:
             authenticated_page = await ArtifactQueryService.list_artifacts(
-                project_id=SYSTEM_PROJECT_ID,
+                project_id=project_id,
                 limit=200,
                 offset=0,
             )
@@ -151,7 +163,7 @@ async def test_public_artifact_is_anonymous_and_project_artifact_requires_member
             artifact_id,
             max_bytes=4096,
             user_id=DEVELOPMENT_USER_ID,
-            project_id=SYSTEM_PROJECT_ID,
+            project_id=project_id,
         )
         assert member_preview.preview_text.encode() == payload
     finally:
@@ -160,6 +172,10 @@ async def test_public_artifact_is_anonymous_and_project_artifact_requires_member
                 persisted = await session.get(ArtifactFile, artifact_id)
                 if persisted is not None:
                     await session.delete(persisted)
-                    await session.commit()
+                    await session.flush()
+                project = await session.get(Project, project_id)
+                if project:
+                    await session.delete(project)
+                await session.commit()
         with RustFSObjectStore(settings) as store:
             store.delete(object_key)

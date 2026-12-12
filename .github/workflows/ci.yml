@@ -365,6 +365,8 @@ jobs:
       - run: uv run --frozen tricycle-bootstrap --mode development
       - run: uv run --frozen python scripts/validate_da_bench_fixture.py
       - run: uv run --frozen tricycle-seed-da-bench
+      - name: Configure an isolated browser test identity
+        run: echo "TRICYCLE_DEVELOPMENT_ACCESS_TOKEN=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
       - name: Start API
         run: |
           uv run --frozen tricycle-api > /tmp/reaction-database-api.log 2>&1 &

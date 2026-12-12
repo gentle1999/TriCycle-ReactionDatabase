@@ -4,13 +4,14 @@ import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
 import { api, artifactDownloadUrl } from "@/api";
+import { useSession } from "@/composables/useSession";
 import type { ArtifactBatchDownloadProgress } from "@/api";
 import { emptyArtifactFilters, type ArtifactFilterValues, type ArtifactSort, type ArtifactSortBy } from "@/artifactQuery";
 import { formatBytes, formatDurationSeconds, labelFor, shortId, statusTone } from "@/format";
 import { CATALOG_PAGE_SIZE_MAX } from "@/pagination";
 import { queryClient } from "@/queryClient";
 import { withoutAccessState } from "@/routeAccessState";
-import type { ArtifactSummary, CalculationFrameSummary, CurrentUser, Page, PageInfo, UploadBatchItem } from "@/types";
+import type { ArtifactSummary, CalculationFrameSummary, Page, PageInfo, UploadBatchItem } from "@/types";
 import ArtifactIngestionStatus from "./ArtifactIngestionStatus.vue";
 import CalculationFrameList from "./CalculationFrameList.vue";
 import ArtifactAdvancedQueryModal from "./ArtifactAdvancedQueryModal.vue";
@@ -24,7 +25,6 @@ const props = defineProps<{
   filterText: string;
   loading: boolean;
   querying: boolean;
-  currentUser: CurrentUser | null;
   selectedProjectId: string | null;
   projectNames?: Map<string, string>;
   expandedArtifactId: string | null;
@@ -38,6 +38,7 @@ const props = defineProps<{
 }>();
 
 const route = useRoute();
+const { projects, projectAccess, isAuthenticated } = useSession();
 const navigationQuery = computed(() => withoutAccessState(route.query));
 function ownerQuery(projectId: string) {
   return props.projectNames ? { ...navigationQuery.value, project_id: projectId } : navigationQuery.value;
@@ -88,23 +89,23 @@ const operationError = ref("");
 const operationResult = ref("");
 
 const uploadProjects = computed(() =>
-  (props.currentUser?.projects ?? []).filter((project) => project.permissions.includes("artifact:upload")),
+  projects.value.filter((project) => project.permissions.includes("artifact:upload")),
 );
 const canUpload = computed(() => Boolean(
   uploadProjects.value.some(project => props.projectNames?.has(project.project_id) || project.project_id === props.selectedProjectId),
 ));
 const deletableProjectIds = computed(() => new Set(
-  (props.currentUser?.projects ?? [])
+  projects.value
     .filter((project) => project.permissions.includes("artifact:delete"))
     .map((project) => project.project_id),
 ));
 const reparseableProjectIds = computed(() => new Set(
-  (props.currentUser?.projects ?? [])
+  projects.value
     .filter((project) => project.permissions.includes("artifact:upload"))
     .map((project) => project.project_id),
 ));
 const downloadableProjectIds = computed(() => new Set(
-  (props.currentUser?.projects ?? [])
+  projects.value
     .filter((project) => project.permissions.includes("artifact:download"))
     .map((project) => project.project_id),
 ));
@@ -253,7 +254,7 @@ function canDeleteArtifact(artifact: ArtifactSummary): boolean {
 
 function canDownloadArtifact(artifact: ArtifactSummary): boolean {
   return artifact.storage_status === "available"
-    && (artifact.visibility === "public" || downloadableProjectIds.value.has(artifact.project_id));
+    && downloadableProjectIds.value.has(artifact.project_id);
 }
 
 function operationErrorMessage(error: unknown): string {
@@ -483,7 +484,7 @@ watch(
       <div class="filter-result-count"><strong>{{ total >= 0 ? total : artifacts.length }}</strong><span>{{ total >= 0 ? "个匹配文件" : "个本页文件" }}</span></div>
       <div class="artifact-upload-toolbar">
         <RouterLink v-if="projectNames" class="command-button command-button-muted" :to="{ name: 'artifacts', query: { scope: route.query.scope, catalog: 'frames' } }">计算帧</RouterLink>
-        <RouterLink v-if="canUpload || projectNames" class="command-button" :to="{ name: 'uploads', query: { scope: route.query.scope, project_id: selectedProjectId ?? undefined } }">
+        <RouterLink v-if="canUpload || (isAuthenticated && projectNames)" class="command-button" :to="{ name: 'uploads', query: { scope: route.query.scope, project_id: selectedProjectId ?? undefined } }">
           <UploadCloud :size="16" aria-hidden="true" />{{ canUpload ? "批量上传" : "上传任务" }}
         </RouterLink>
       </div>
@@ -582,7 +583,7 @@ watch(
       <table class="data-table artifacts-table">
         <thead>
           <tr>
-            <th class="selection-header">
+            <th v-if="isAuthenticated" class="selection-header">
               <input
                 type="checkbox"
                 :checked="allSelectableSelected"
@@ -655,14 +656,14 @@ watch(
         </thead>
         <tbody>
           <tr v-if="loading && !artifacts.length">
-            <td colspan="12"><div class="table-loading">正在加载原始文件</div></td>
+            <td :colspan="isAuthenticated ? 12 : 11"><div class="table-loading">正在加载原始文件</div></td>
           </tr>
           <tr v-else-if="!artifacts.length">
-            <td colspan="12"><div class="compact-empty">没有匹配的原始文件</div></td>
+            <td :colspan="isAuthenticated ? 12 : 11"><div class="compact-empty">没有匹配的原始文件</div></td>
           </tr>
           <template v-for="artifact in artifacts" v-else :key="artifact.id">
           <tr class="artifact-row" :class="{ 'is-expanded': artifact.id === expandedArtifactId }" @click="emit('toggleFrames', artifact.id)">
-            <td class="selection-cell">
+            <td v-if="isAuthenticated" class="selection-cell">
               <input
                 type="checkbox"
                 class="artifact-select-checkbox"
@@ -694,9 +695,9 @@ watch(
             <td>{{ labelFor(artifact.artifact_kind) }}</td>
             <td>
               <span class="visibility-label">
-                <Globe2 v-if="artifact.visibility === 'public'" :size="14" aria-hidden="true" />
+                <Globe2 v-if="projectAccess(artifact.project_id)?.is_public" :size="14" aria-hidden="true" />
                 <LockKeyhole v-else :size="14" aria-hidden="true" />
-                {{ artifact.visibility === "public" ? "公开" : "项目内" }}
+                {{ projectAccess(artifact.project_id)?.is_public ? "公开" : "项目内" }}
               </span>
             </td>
             <td class="number-cell">{{ formatBytes(artifact.size_bytes) }}</td>
@@ -734,7 +735,7 @@ watch(
                 <button class="table-action" type="button" title="预览文件" aria-label="预览文件" :disabled="artifact.storage_status !== 'available'" @click.stop="emit('preview', artifact.id)">
                   <Eye :size="15" aria-hidden="true" />
                 </button>
-                <a class="table-action" :class="{ 'is-disabled': artifact.storage_status !== 'available' }" :href="artifactDownloadUrl(artifact.id, projectNames ? artifact.project_id : selectedProjectId ?? undefined)" :download="artifact.original_filename" title="下载文件" aria-label="下载文件" @click.stop>
+                <a v-if="canDownloadArtifact(artifact)" class="table-action" :href="artifactDownloadUrl(artifact.id, projectNames ? artifact.project_id : selectedProjectId ?? undefined)" :download="artifact.original_filename" title="下载文件" aria-label="下载文件" @click.stop>
                   <Download :size="15" aria-hidden="true" />
                 </a>
                 <button
@@ -767,7 +768,7 @@ watch(
             </td>
           </tr>
           <tr v-if="artifact.id === expandedArtifactId" class="artifact-frames-row">
-            <td colspan="12">
+            <td :colspan="isAuthenticated ? 12 : 11">
               <div class="artifact-frames-panel">
                 <div class="artifact-frames-content">
                   <section class="artifact-frame-list-pane">

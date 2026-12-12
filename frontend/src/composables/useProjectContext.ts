@@ -12,19 +12,19 @@ export function useProjectContext() {
   const route = useRoute();
   const router = useRouter();
   const session = useSession();
-  const projects = computed(() => session.user.value?.projects ?? []);
+  const projects = session.projects;
   const browseScope = computed(() => crossProjectScope(route.query.scope));
   const organizationId = computed(() => scopeOrganization(browseScope.value));
   const scopedProjects = computed(() => projects.value.filter(p =>
     !organizationId.value || p.organization_id === organizationId.value));
-  const catalogScope = computed(() => browseScope.value && session.user.value ? {
+  const catalogScope = computed(() => browseScope.value ? {
     scope: browseScope.value,
     key: [browseScope.value, ...scopedProjects.value.map(p => p.project_id)].join("/"),
   } : null);
   const projectNames = computed(() => new Map(scopedProjects.value.map(p => [p.project_id, p.project_name])));
   const scopeLabel = computed(() => organizationId.value
     ? scopedProjects.value[0]?.organization_name ?? "组织"
-    : "全部可读项目");
+    : session.user.value ? "全部可读项目" : "全部公开项目");
   const routeProjectId = computed(() => {
     const value = route.query.project_id;
     return typeof value === "string" && value.length > 0 ? value : null;
@@ -79,7 +79,7 @@ export function useProjectContext() {
   watch(
     [projects, routeProjectId, () => route.name],
     ([available, requested]) => {
-      if (browseScope.value || !available.length || requested || !currentProjectId.value) return;
+      if (!session.user.value || browseScope.value || !available.length || requested || !currentProjectId.value) return;
       void router.isReady().then(() => {
         const currentRoute = router.currentRoute.value;
         if (

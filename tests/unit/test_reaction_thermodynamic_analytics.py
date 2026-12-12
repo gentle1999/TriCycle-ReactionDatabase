@@ -169,7 +169,8 @@ async def test_export_csv_uses_the_same_visible_profile_predicate(
     predicate = object()
     observed: dict[str, Any] = {}
 
-    async def resolve_scope(*, project_id: object) -> object:
+    async def resolve_scope(*, project_id: object, permission: object) -> object:
+        assert permission == "artifact:download"
         observed["project_id"] = project_id
         return scope
 

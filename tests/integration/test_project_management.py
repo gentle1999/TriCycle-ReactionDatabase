@@ -24,6 +24,11 @@ from tricycle_reaction_db.application.services import (
     ProjectManagementConflictError,
     ProjectManagementService,
 )
+from tricycle_reaction_db.application.services.authorization import (
+    AuthorizationService,
+    ProjectAccessDeniedError,
+    ProjectPermission,
+)
 from tricycle_reaction_db.db.models import (
     Organization,
     OrganizationMembership,
@@ -96,6 +101,35 @@ async def test_authenticated_user_can_create_an_organization_and_first_project()
         assert project.data_source == {"archive": "gaussian-2026-09"}
         assert project.model_checkpoint == {"name": "rxnresid", "sha256": "a" * 64}
         assert project.calculation_protocol == {"method": "wb97xd", "basis": "def2-svp"}
+
+        assert project.is_public is False
+        assert not await AuthorizationService.has_project_permission(
+            None, project.id, ProjectPermission.ARTIFACT_READ
+        )
+        published = await ProjectManagementService.update_project(
+            project.id, ProjectUpdate(is_public=True), owner
+        )
+        assert published.is_public
+        for reader in (None, uuid4()):
+            for permission in ProjectPermission:
+                assert await AuthorizationService.has_project_permission(
+                    reader, project.id, permission
+                ) == (permission == ProjectPermission.ARTIFACT_READ)
+        outsider = _principal(uuid4())
+        with pytest.raises(ProjectAccessDeniedError):
+            await ProjectManagementService.update_project(
+                project.id, ProjectUpdate(is_public=False), outsider
+            )
+        private = await ProjectManagementService.update_project(
+            project.id, ProjectUpdate(is_public=False), owner
+        )
+        assert not private.is_public
+        assert not await AuthorizationService.has_project_permission(
+            None, project.id, ProjectPermission.ARTIFACT_READ
+        )
+        assert await AuthorizationService.has_project_permission(
+            owner.user_id, project.id, ProjectPermission.ARTIFACT_DOWNLOAD
+        )
 
         with pytest.raises(
             OrganizationManagementConflictError,

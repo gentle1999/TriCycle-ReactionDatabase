@@ -6,6 +6,8 @@ from tricycle_reaction_db.api.app import create_app
 from tricycle_reaction_db.api.routes import graphql as graphql_module
 from tricycle_reaction_db.core.config import ApplicationSettings
 
+pytestmark = pytest.mark.usefixtures("authenticated_http")
+
 
 def _settings(**domains: dict[str, object]) -> ApplicationSettings:
     return copied_application_settings(application_settings(_env_file=None), **domains)

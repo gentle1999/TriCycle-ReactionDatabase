@@ -33,9 +33,37 @@ _PUBLIC_PATHS = {
     "/api/auth/login",
     "/api/auth/callback",
 }
-_ANONYMOUS_ARTIFACT_PATH = re.compile(r"^/api/artifacts/[^/]+(?:/(?:preview|download))?$")
-_ANONYMOUS_DEPICTION_PATH = re.compile(r"^/api/depictions/")
-_ANONYMOUS_UNITS_DATASET_PATH = re.compile(r"^/api/units-ts-datasets/download/[A-Za-z0-9_-]+$")
+# Only browser catalogue operations may run without credentials. In particular,
+# a GET may stream a download, and several read-only filters use a POST body.
+_CATALOG_GET_PATH = re.compile(
+    r"/api/(?:"
+    r"workspace/(?:projects|totals|(?:catalog|sources)/(?:artifacts|frames|geometries|topologies|reactions|mapped-reactions)(?:/[^/]+)?)"
+    r"|artifacts(?:/[^/]+(?:/preview)?)?"
+    r"|(?:logical-reactions|calculation-frames)(?:/[^/]+)?"
+    r"|mapped-reactions(?:/thermodynamics/statistics|/[^/]+(?:/(?:thermodynamics|energy-profile))?)?"
+    r"|topologies|scientific-arrays/[^/]+/preview"
+    r"|depictions/(?:reaction\.svg|topology/[^/]+\.(?:svg|mol)|geometry/[^/]+\.(?:svg|mol)"
+    r"|calculation-frame/[^/]+/transition-state(?:\.svg|/(?:negative|center|positive)\.mol))"
+    r")"
+)
+_CATALOG_POST_PATHS = {
+    "/api/workspace/reactions",
+    "/api/workspace/geometries",
+    "/api/workspace/artifacts",
+    "/api/workspace/statistics",
+    "/api/mapped-reactions/thermodynamics/statistics",
+    "/api/formulas/search",
+    "/api/topologies/search",
+    "/api/chemistry/representations",
+    "/api/chemistry/reactions",
+    "/api/chemistry/reactions/validate",
+    "/api/logical_reaction_query_service/list_logical_reactions",
+    "/api/geometry_query_service/list_geometries",
+    "/api/geometry_query_service/get_geometry",
+    "/api/molecular_topology_detail_query_service/get_topology",
+    "/api/transition_state_inference_query_service/list_transition_state_inferences",
+    "/api/parse_revision_query_service/list_parse_revisions",
+}
 _CSRF_FORM_PATHS = {"/api/artifacts/batch-download/form"}
 _bearer_scheme = HTTPBearer(auto_error=False)
 BearerCredential = Annotated[
@@ -54,15 +82,9 @@ def _is_public_request(request: Request) -> bool:
 
 
 def _allows_anonymous_principal(request: Request) -> bool:
-    if request.method != "GET":
-        return False
-    path = request.url.path
-    return (
-        path == "/api/artifacts"
-        or _ANONYMOUS_ARTIFACT_PATH.fullmatch(path) is not None
-        or _ANONYMOUS_UNITS_DATASET_PATH.fullmatch(path) is not None
-        or _ANONYMOUS_DEPICTION_PATH.match(path) is not None
-    )
+    if request.method == "POST":
+        return request.url.path in _CATALOG_POST_PATHS
+    return request.method == "GET" and _CATALOG_GET_PATH.fullmatch(request.url.path) is not None
 
 
 def _is_mcp_request(request: Request) -> bool:
@@ -144,7 +166,7 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
         try:
             if (
                 authorization is not None
-                and authorization.startswith("Bearer mcp_")
+                and authorization.removeprefix("Bearer ").lstrip().startswith("mcp_")
                 and not _is_mcp_request(request)
             ):
                 raise AuthenticationError("MCP access token may only be used with /mcp/")
@@ -157,12 +179,6 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                         session_token,
                     )
                 )
-                if principal is None:
-                    request_context_token = set_request_context_active()
-                    try:
-                        return await call_next(request)
-                    finally:
-                        reset_request_context_active(request_context_token)
             else:
                 principal = (
                     await AuthenticationService.authenticate(authorization)
@@ -173,11 +189,18 @@ class AuthenticationMiddleware(BaseHTTPMiddleware):
                     )
                 )
         except AuthenticationError as error:
-            return JSONResponse(
+            response = JSONResponse(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 content={"detail": str(error)},
                 headers={"WWW-Authenticate": "Bearer"},
             )
+            # The browser probes /me before browsing. An expired session must
+            # not keep breaking its subsequent anonymous catalogue requests.
+            if authorization is None and session_token and request.url.path == "/api/auth/me":
+                identity = get_settings().identity
+                response.delete_cookie(identity.session_cookie_name, path="/")
+                response.delete_cookie(identity.csrf_cookie_name, path="/")
+            return response
         request.state.principal = principal
         request_context_token = set_request_context_active()
         context_token = set_current_principal(principal)

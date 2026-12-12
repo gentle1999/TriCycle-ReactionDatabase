@@ -122,7 +122,9 @@ def create_app() -> FastAPI:
     application.include_router(upload_batch_router)
     authenticated = [Depends(get_authenticated_principal)]
     optional_principal = [Depends(get_optional_principal)]
-    application.include_router(nexusx_router, dependencies=authenticated)
+    # AuthenticationMiddleware requires credentials outside the explicit
+    # catalogue allowlist, including for every NexusX mutation.
+    application.include_router(nexusx_router, dependencies=optional_principal)
     application.include_router(
         create_graphql_router(
             playground_config,

@@ -11,7 +11,6 @@ import ReactionView from "@/components/ReactionView.vue";
 import type { ArtifactFilterValues, ArtifactSort } from "@/artifactQuery";
 import { useCatalogQueries, type CatalogView } from "@/composables/useCatalogQueries";
 import { useProjectContext } from "@/composables/useProjectContext";
-import { useSession } from "@/composables/useSession";
 import { queryClient } from "@/queryClient";
 import {
   ARTIFACT_PAGE_SIZE_STORAGE_KEY,
@@ -30,9 +29,7 @@ import type { PageInfo } from "@/types";
 
 const route = useRoute();
 const router = useRouter();
-const session = useSession();
 const projectContext = useProjectContext();
-const currentUser = session.user;
 const scope = projectContext.catalogScope;
 const currentProjectId = computed(() => scope.value ? null : projectContext.currentProjectId.value);
 const projectNames = computed(() => scope.value ? projectContext.projectNames.value : undefined);
@@ -359,13 +356,13 @@ function jumpArtifactPage(offset: number): void { setArtifactPage(offset); }
 
 <template>
   <div v-if="route.query.login || forbiddenNotice || route.query.unavailable" class="notice" role="status">
-    <span v-if="route.query.login">请登录后访问受保护资源；当前仍可浏览公开 Artifact。</span>
+    <span v-if="route.query.login">请登录后访问受保护资源。你仍可浏览公开项目。</span>
     <span v-else-if="forbiddenNotice">当前账户没有访问该资源的权限。</span>
-    <span v-else>服务暂时不可用；当前仍可浏览公开 Artifact。</span>
+    <span v-else>服务暂时不可用，正在尝试重新连接。</span>
   </div>
   <div v-if="globalError" class="notice" role="alert">{{ globalError }}</div>
   <main class="workspace-main">
-    <DatabaseTotals :project-id="currentUser ? currentProjectId : null" :scope="scope" />
+    <DatabaseTotals :project-id="currentProjectId" :scope="scope" />
 
     <WorkspaceCatalog v-if="activeView === 'frames'" resource="frames" />
     <ReactionView
@@ -397,7 +394,6 @@ function jumpArtifactPage(offset: number): void { setArtifactPage(offset); }
       :filter-text="artifactFilterText"
       :loading="loading"
       :querying="querying"
-      :current-user="currentUser"
       :selected-project-id="currentProjectId"
       :expanded-artifact-id="expandedArtifactId"
       :expanded-frames="queries.artifactFrames.data.value?.items ?? []"

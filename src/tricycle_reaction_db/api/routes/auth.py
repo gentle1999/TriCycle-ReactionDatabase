@@ -54,7 +54,7 @@ Principal = Annotated[AuthenticatedPrincipal, Depends(get_authenticated_principa
 
 
 def _safe_return_to(value: str | None) -> str:
-    if not value or not value.startswith("/") or value.startswith("//"):
+    if not value or not value.startswith("/") or value.startswith("//") or "\\" in value:
         return "/reactions"
     return value
 
@@ -108,7 +108,10 @@ async def login(request: Request, return_to: str = "/reactions") -> RedirectResp
     settings = get_settings()
     destination = _safe_return_to(return_to)
     if settings.identity.auth_mode == "development":
-        return RedirectResponse(destination, status_code=status.HTTP_303_SEE_OTHER)
+        return RedirectResponse(
+            f"/login?development=1&redirect={quote(destination, safe='')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
     state = secrets.token_urlsafe(32)
     nonce = secrets.token_urlsafe(32)
     code_verifier = secrets.token_urlsafe(64)
@@ -148,6 +151,63 @@ async def login(request: Request, return_to: str = "/reactions") -> RedirectResp
     return response
 
 
+async def _create_browser_session(request: Request, principal: AuthenticatedPrincipal) -> str:
+    raw_token, auth_session = await AuthenticationService.create_session(
+        principal,
+        user_agent=request.headers.get("user-agent"),
+        ip_address=request.client.host if request.client else None,
+    )
+    await AuditService.record(
+        action="auth.login",
+        entity_type="auth_session",
+        entity_id=auth_session.id,
+        actor_user_id=principal.user_id,
+        metadata={"issuer": principal.issuer, "subject": principal.subject},
+    )
+    return raw_token
+
+
+def _set_session_cookies(response: Response, raw_token: str) -> None:
+    settings = get_settings()
+    response.set_cookie(
+        key=settings.identity.session_cookie_name,
+        value=raw_token,
+        httponly=True,
+        secure=settings.identity.session_cookie_secure,
+        samesite="lax",
+        path="/",
+        max_age=settings.identity.session_ttl_seconds,
+    )
+    response.set_cookie(
+        key=settings.identity.csrf_cookie_name,
+        value=AuthenticationService.csrf_token(raw_token),
+        httponly=False,
+        secure=settings.identity.session_cookie_secure,
+        samesite="strict",
+        path="/",
+        max_age=settings.identity.session_ttl_seconds,
+    )
+
+
+@router.post("/login", status_code=status.HTTP_204_NO_CONTENT)
+async def development_login(request: Request, response: Response) -> None:
+    """Exchange an explicitly configured development credential for a browser session."""
+    settings = get_settings()
+    if settings.identity.auth_mode != "development":
+        raise HTTPException(404, "development login unavailable")
+    if settings.identity.development_access_token is None:
+        raise HTTPException(503, "development login is not configured")
+    authorization = request.headers.get("authorization")
+    if authorization is None or authorization.removeprefix("Bearer ").lstrip().startswith("mcp_"):
+        raise HTTPException(401, "development access token required")
+    try:
+        principal = await AuthenticationService.authenticate(authorization)
+    except AuthenticationError as error:
+        raise HTTPException(401, "invalid development access token") from error
+    raw_token = await _create_browser_session(request, principal)
+    _set_session_cookies(response, raw_token)
+
+
 @router.get("/callback")
 async def callback(
     request: Request,
@@ -178,18 +238,7 @@ async def callback(
         if claims.get("nonce") != state_payload.get("nonce"):
             raise AuthenticationError("OIDC callback nonce mismatch")
         principal = await AuthenticationService.principal_from_oidc_claims(claims)
-        raw_token, auth_session = await AuthenticationService.create_session(
-            principal,
-            user_agent=request.headers.get("user-agent"),
-            ip_address=request.client.host if request.client else None,
-        )
-        await AuditService.record(
-            action="auth.login",
-            entity_type="auth_session",
-            entity_id=auth_session.id,
-            actor_user_id=principal.user_id,
-            metadata={"issuer": principal.issuer, "subject": principal.subject},
-        )
+        raw_token = await _create_browser_session(request, principal)
     except (AuthenticationError, jwt.PyJWTError) as callback_error:
         return _callback_error_response(str(callback_error), request)
     OIDC_CALLBACKS.labels(outcome="succeeded").inc()
@@ -197,24 +246,7 @@ async def callback(
         _frontend_url(str(state_payload.get("return_to") or "/reactions"), request),
         status_code=status.HTTP_303_SEE_OTHER,
     )
-    response.set_cookie(
-        key=settings.identity.session_cookie_name,
-        value=raw_token,
-        httponly=True,
-        secure=settings.identity.session_cookie_secure,
-        samesite="lax",
-        path="/",
-        max_age=settings.identity.session_ttl_seconds,
-    )
-    response.set_cookie(
-        key=settings.identity.csrf_cookie_name,
-        value=AuthenticationService.csrf_token(raw_token),
-        httponly=False,
-        secure=settings.identity.session_cookie_secure,
-        samesite="strict",
-        path="/",
-        max_age=settings.identity.session_ttl_seconds,
-    )
+    _set_session_cookies(response, raw_token)
     if id_token is not None:
         response.set_cookie(
             key="tricycle_oidc_id_token",

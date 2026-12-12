@@ -4,6 +4,7 @@ import { computed } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
 import { apiUrl } from "@/api";
+import { useSession } from "@/composables/useSession";
 import { formatDurationSeconds, formatEnergy, formatNumber, shortId } from "@/format";
 import { withoutAccessState } from "@/routeAccessState";
 import type { GeometryDetail } from "@/types";
@@ -16,6 +17,8 @@ const props = defineProps<{
   projectId?: string;
 }>();
 
+const { can } = useSession();
+const canDownload = computed(() => can(props.projectId ?? null, "artifact:download"));
 const emit = defineEmits<{ openFrame: [id: string] }>();
 const route = useRoute();
 const navigationQuery = computed(() => withoutAccessState(route.query));
@@ -52,10 +55,10 @@ function geometryDownloadUrl(format: "sdf" | "xyz"): string {
       <RouterLink :to="{ name: 'topology-detail', params: { topologyId: geometry.topology_id }, query: navigationQuery }" title="查看分子拓扑" aria-label="查看分子拓扑">
         <Network :size="15" aria-hidden="true" /><span>分子拓扑</span>
       </RouterLink>
-      <a :href="geometryDownloadUrl('xyz')" :download="`geometry-${geometry.id}.xyz`" title="下载 XYZ 坐标文件">
+      <a v-if="canDownload" :href="geometryDownloadUrl('xyz')" :download="`geometry-${geometry.id}.xyz`" title="下载 XYZ 坐标文件">
         <Download :size="15" aria-hidden="true" /><span>下载 XYZ</span>
       </a>
-      <a :href="geometryDownloadUrl('sdf')" :download="`geometry-${geometry.id}.sdf`" title="下载 SDF 结构文件">
+      <a v-if="canDownload" :href="geometryDownloadUrl('sdf')" :download="`geometry-${geometry.id}.sdf`" title="下载 SDF 结构文件">
         <Download :size="15" aria-hidden="true" /><span>下载 SDF</span>
       </a>
     </nav>

@@ -5,9 +5,12 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy import delete, event, func
 from sqlmodel import col, select
 
+from tricycle_reaction_db.api.app import create_app
 from tricycle_reaction_db.application.services import authentication as authentication_module
 from tricycle_reaction_db.application.services.audit import AuditService
 from tricycle_reaction_db.db.models import AuditEvent, AuthSession, ExternalIdentity, UserAccount
@@ -339,3 +342,33 @@ async def test_concurrent_first_bearer_provisioning_reloads_unique_identity(
         )
         await session.execute(delete(UserAccount).where(col(UserAccount.id) == user_id))
         await session.commit()
+
+
+@pytest.mark.asyncio
+async def test_development_login_requires_token_and_issues_revocable_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    identity = authentication_module.get_settings().identity
+    token = uuid4().hex
+    monkeypatch.setattr(identity, "development_access_token", SecretStr(token))
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        assert (await client.get("/api/auth/me")).status_code == 401
+        assert (await client.post("/api/auth/login")).status_code == 401
+        bad = await client.post("/api/auth/login", headers={"Authorization": "Bearer invalid"})
+        assert bad.status_code == 401 and not client.cookies
+        logged_in = await client.post(
+            "/api/auth/login", headers={"Authorization": f"Bearer {token}"}
+        )
+        assert logged_in.status_code == 204
+        session = client.cookies[identity.session_cookie_name]
+        csrf = client.cookies[identity.csrf_cookie_name]
+        assert (await client.get("/api/auth/me")).json()["id"] == str(identity.development_user_id)
+        assert (await client.post("/api/auth/logout")).status_code == 403
+        logout = await client.post("/api/auth/logout", headers={identity.csrf_header_name: csrf})
+        assert logout.status_code == 204
+        client.cookies.set(identity.session_cookie_name, session, domain="test.local")
+        assert (await client.get("/api/auth/me")).status_code == 401
+        assert identity.session_cookie_name not in client.cookies
+        assert (await client.get("/api/workspace/projects")).status_code == 200

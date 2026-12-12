@@ -12,10 +12,10 @@ Python 设置读取进程环境和当前工作目录的 `.env`；Compose 使用 
 
 | 功能 | 内容 | 变量数 |
 | --- | --- | ---: |
-| [运行与查询](environment/runtime-query.md) | 服务名称、数据库、GraphQL、查询预算与统计。 | 37 |
+| [运行与查询](environment/runtime-query.md) | 服务名称、数据库、GraphQL、查询预算与统计。 | 38 |
 | [MCP 与数据导出](environment/mcp-export.md) | MCP 响应上限、TS 几何与 UniTS 导出。 | 19 |
 | [导入与后台任务](environment/ingestion-workers.md) | 上传、解析、持久化、维护命令与 worker。 | 56 |
-| [身份认证与邮件](environment/identity-email.md) | OIDC、会话、Bootstrap、邮件与跨域。 | 45 |
+| [身份认证与邮件](environment/identity-email.md) | OIDC、会话、Bootstrap、邮件与跨域。 | 46 |
 | [对象存储与清理](environment/storage.md) | RustFS/S3 连接与垃圾回收。 | 22 |
 | [前端构建与分页](environment/frontend.md) | Vite 构建变量、分页与预取。 | 19 |
 | [Compose 与基础设施](environment/deployment.md) | 容器镜像、PostgreSQL、Caddy、Keycloak 与构建代理。 | 41 |

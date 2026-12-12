@@ -135,6 +135,7 @@ def test_formula_search_service_returns_filtered_page(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_formula_search_rest_endpoint_returns_filtered_page(
     inserted_formulas: list[MolecularFormula],
 ) -> None:
@@ -165,6 +166,7 @@ async def test_formula_search_rest_endpoint_returns_filtered_page(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_nexusx_generated_formula_search_rest_route(
     inserted_formulas: list[MolecularFormula],
 ) -> None:

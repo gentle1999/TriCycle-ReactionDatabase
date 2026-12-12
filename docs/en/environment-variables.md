@@ -12,10 +12,10 @@ See [deployment configuration](deployment-configuration.md) for production cross
 
 | Function | Contents | Variables |
 | --- | --- | ---: |
-| [Runtime and query](environment/runtime-query.md) | Service identity, database, GraphQL, query budgets, and statistics. | 37 |
+| [Runtime and query](environment/runtime-query.md) | Service identity, database, GraphQL, query budgets, and statistics. | 38 |
 | [MCP and data export](environment/mcp-export.md) | MCP response budgets, TS geometry, and UniTS exports. | 19 |
 | [Ingestion and workers](environment/ingestion-workers.md) | Uploads, parsing, persistence, maintenance commands, and workers. | 56 |
-| [Identity and email](environment/identity-email.md) | OIDC, sessions, bootstrap, email, and CORS. | 45 |
+| [Identity and email](environment/identity-email.md) | OIDC, sessions, bootstrap, email, and CORS. | 46 |
 | [Object storage and cleanup](environment/storage.md) | RustFS/S3 connections and garbage collection. | 22 |
 | [Frontend build and pagination](environment/frontend.md) | Vite build variables, pagination, and prefetch. | 19 |
 | [Compose and infrastructure](environment/deployment.md) | Container images, PostgreSQL, Caddy, Keycloak, and build proxies. | 41 |

@@ -15,7 +15,10 @@ from nexusx import DefineSubset, ErDiagram, ErManager  # type: ignore[import-unt
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.background import BackgroundTask
 
-from tricycle_reaction_db.api.authentication import get_optional_principal
+from tricycle_reaction_db.api.authentication import (
+    get_authenticated_principal,
+    get_optional_principal,
+)
 from tricycle_reaction_db.api.routes.auth import _frontend_url
 from tricycle_reaction_db.application.dtos import (
     ArtifactPage,
@@ -99,6 +102,7 @@ ProjectQueryId = Annotated[
 PreviewBytes = Annotated[int, Query(ge=1024, le=512 * 1024)]
 ArrayPayloadBytes = Annotated[int, Query(ge=1, le=256 * 1024 * 1024)]
 ArrayPreviewElements = Annotated[int, Query(ge=1, le=4096)]
+Principal = Annotated[AuthenticatedPrincipal, Depends(get_authenticated_principal)]
 OptionalPrincipal = Annotated[
     AuthenticatedPrincipal | None,
     Depends(get_optional_principal),
@@ -315,7 +319,7 @@ def _remove_temporary_archive(path: str) -> None:
 
 async def _create_artifact_batch_download(
     artifact_ids: list[UUID],
-    principal: OptionalPrincipal,
+    principal: AuthenticatedPrincipal,
     project_id: ProjectQueryId,
 ) -> FileResponse:
     """Return one ZIP containing selected artifacts authorized for the project."""
@@ -328,14 +332,13 @@ async def _create_artifact_batch_download(
     if len(set(artifact_ids)) != len(artifact_ids):
         raise HTTPException(status_code=422, detail="artifact_ids must be unique")
 
-    user_id = principal.user_id if principal is not None else None
     download_slots = asyncio.Semaphore(16)
 
     async def resolve(artifact_id: UUID) -> ArtifactDownload:
         async with download_slots:
             return await ArtifactContentService.download(
                 artifact_id,
-                user_id=user_id,
+                user_id=principal.user_id,
                 project_id=project_id,
             )
 
@@ -388,7 +391,7 @@ async def _create_artifact_batch_download(
 @router.post("/artifacts/batch-download", response_class=FileResponse)
 async def download_artifact_batch(
     payload: ArtifactBatchDownloadRequest,
-    principal: OptionalPrincipal,
+    principal: Principal,
     project_id: ProjectQueryId,
 ) -> FileResponse:
     """Return one ZIP containing selected artifacts authorized for the project."""
@@ -403,7 +406,7 @@ async def download_artifact_batch(
 @router.post("/artifacts/batch-download/form", response_class=FileResponse)
 async def download_artifact_batch_form(
     artifact_ids: Annotated[list[UUID], Form()],
-    principal: OptionalPrincipal,
+    principal: Principal,
     project_id: ProjectQueryId,
 ) -> FileResponse:
     """Stream a native-browser ZIP download without materializing it in JS."""
@@ -456,13 +459,13 @@ async def preview_artifact(
 @router.get("/artifacts/{artifact_id}/download", response_class=StreamingResponse)
 async def download_artifact(
     artifact_id: UUID,
-    principal: OptionalPrincipal,
+    principal: Principal,
     project_id: ProjectQueryId,
 ) -> StreamingResponse:
     try:
         download = await ArtifactContentService.download(
             artifact_id,
-            user_id=principal.user_id if principal is not None else None,
+            user_id=principal.user_id,
             project_id=project_id,
         )
     except (ArtifactNotFoundError, ArtifactForbiddenError) as error:
@@ -494,14 +497,10 @@ async def download_artifact(
 async def create_units_ts_dataset(
     request: Request,
     payload: UnitsTsDatasetExportRequest,
-    principal: OptionalPrincipal,
+    principal: Principal,
 ) -> dict[str, Any]:
     """Queue a UniTS dataset export and return its status and unique download links."""
 
-    if principal is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required"
-        )
     try:
         result = await UnitsTsDatasetExportService.create(payload.project_id, principal.user_id)
     except ProjectAccessDeniedError as error:
@@ -525,15 +524,11 @@ async def create_units_ts_dataset(
     ),
 )
 async def export_units_ts_dataset_jsonl(
-    principal: OptionalPrincipal,
+    principal: Principal,
     project_id: ProjectQueryId,
 ) -> StreamingResponse:
     """Stream UniTS feature records incrementally instead of building a complete NPY first."""
 
-    if principal is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required"
-        )
     try:
         await AuthorizationService.require_project_permission(
             principal.user_id,
@@ -566,15 +561,11 @@ async def export_units_ts_dataset_jsonl(
     ),
 )
 async def export_mapped_reaction_transition_state_geometries(
-    principal: OptionalPrincipal,
+    principal: Principal,
     project_id: ProjectQueryId,
 ) -> StreamingResponse:
     """Stream project-scoped mapped reaction, TS geometry, and RDKit Mol records."""
 
-    if principal is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required"
-        )
     try:
         await AuthorizationService.require_project_permission(
             principal.user_id,
@@ -599,14 +590,10 @@ async def export_mapped_reaction_transition_state_geometries(
 @router.get("/units-ts-datasets/{job_id}")
 async def get_units_ts_dataset_status(
     job_id: UUID,
-    principal: OptionalPrincipal,
+    principal: Principal,
 ) -> dict[str, Any]:
     """Return the generation state for a dataset export job."""
 
-    if principal is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="authentication required"
-        )
     try:
         return await UnitsTsDatasetExportService.status(job_id, principal.user_id)
     except UnitsDatasetExportNotFoundError as error:
@@ -617,11 +604,14 @@ async def get_units_ts_dataset_status(
     "/units-ts-datasets/download/{download_token}",
     response_class=StreamingResponse,
 )
-async def download_units_ts_dataset(download_token: str) -> StreamingResponse:
-    """Stream a completed NPY dataset through its unguessable capability link."""
+async def download_units_ts_dataset(
+    download_token: str,
+    principal: Principal,
+) -> StreamingResponse:
+    """Stream a completed NPY dataset to a user with current download permission."""
 
     try:
-        download = await UnitsTsDatasetExportService.download(download_token)
+        download = await UnitsTsDatasetExportService.download(download_token, principal.user_id)
     except UnitsDatasetExportNotFoundError as error:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(error)) from error
     except UnitsDatasetExportPendingError as error:
@@ -769,6 +759,7 @@ async def query_mapped_reaction_thermodynamic_statistics(
 @router.get(
     "/mapped-reactions/thermodynamics/export.csv",
     response_class=StreamingResponse,
+    dependencies=[Depends(get_authenticated_principal)],
 )
 async def export_mapped_reaction_thermodynamics(
     request: Request,
@@ -792,6 +783,7 @@ async def export_mapped_reaction_thermodynamics(
 @router.post(
     "/mapped-reactions/thermodynamics/export.csv",
     response_class=StreamingResponse,
+    dependencies=[Depends(get_authenticated_principal)],
     summary="Stream project-scoped mapped-reaction thermodynamics as CSV",
     description=(
         "Filters mapped reactions and thermodynamic profiles in the database and streams CSV. "
@@ -998,7 +990,7 @@ async def get_calculation_frame(
 @router.get("/scientific-arrays/{array_id}.npy", response_class=Response)
 async def download_scientific_array(
     array_id: UUID,
-    _principal: OptionalPrincipal,
+    _principal: Principal,
     project_id: ProjectQueryId,
     max_bytes: ArrayPayloadBytes = 32 * 1024 * 1024,
 ) -> Response:

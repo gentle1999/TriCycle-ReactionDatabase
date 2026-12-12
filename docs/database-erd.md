@@ -1456,7 +1456,7 @@ erDiagram
 | `frame_search_rank` | 7 | 1 | 0 | 0 | 0 |
 | `mcp_access_token` | 8 | 1 | 0 | 0 | 5 |
 | `organization_membership` | 5 | 2 | 1 | 1 | 3 |
-| `project` | 11 | 3 | 1 | 2 | 4 |
+| `project` | 12 | 3 | 1 | 2 | 4 |
 | `shared_parse_snapshot_array` | 2 | 2 | 0 | 0 | 1 |
 | `storage_garbage_collection_run` | 13 | 1 | 0 | 6 | 3 |
 | `artifact_file` | 18 | 2 | 1 | 5 | 11 |
@@ -1521,8 +1521,8 @@ erDiagram
 
 - `artifact_file.bucket/object_key/version_id` 定位 RustFS object；
   `content_sha256` 才是跨后端内容身份，S3 ETag 不替代 SHA-256。
-- `artifact_file.project_id/created_by_user_id/visibility` 存在 PostgreSQL；
-  `public` 允许匿名列表、预览和下载，`project` 要求有效项目成员权限。
+- `project.is_public` 控制未登录访客和非成员能否查看活跃项目的记录。归档项目或停用组织不可公开浏览。
+  `artifact_file.visibility` 保留历史元数据，文件下载另需项目 `artifact:download` 权限。
 - Formula、Topology、Geometry、Reaction、TS inference、Calculation 和热力学读取
   均要求显式 `project_id` 与当前用户的项目权限；同一 hash 只表示内容相似，不能跨
   项目复用派生身份。

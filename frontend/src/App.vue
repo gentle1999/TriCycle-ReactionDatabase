@@ -81,7 +81,9 @@ const tabs = computed(() => [
   { id: "geometry" as const, label: t("app.navigation.geometry"), route: "geometries" },
   { id: "artifacts" as const, label: t("app.navigation.artifacts"), route: "artifacts" },
   { id: "statistics" as const, label: t("app.navigation.statistics"), route: "statistics" },
-  { id: "exports" as const, label: t("app.navigation.exports"), route: "exports" },
+  ...(user.value && projects.value.some(p => p.permissions.includes("artifact:download"))
+    ? [{ id: "exports" as const, label: t("app.navigation.exports"), route: "exports" }]
+    : []),
 ]);
 
 async function refreshHealth(): Promise<void> {
@@ -164,7 +166,7 @@ watch(
         </span>
       </RouterLink>
       <div class="topbar-actions">
-        <nav class="utility-nav" :aria-label="t('app.navigation.accountNav')">
+        <nav v-if="user" class="utility-nav" :aria-label="t('app.navigation.accountNav')">
           <RouterLink class="utility-link" :to="{ name: 'organizations', query: navigationQuery }" :title="t('app.navigation.organizations')">
             <Building2 :size="15" aria-hidden="true" /><span>{{ t("app.navigation.organizations") }}</span>
           </RouterLink>
@@ -185,7 +187,7 @@ watch(
             aria-label="当前项目"
             @change="projectContext.selectProject(($event.target as HTMLSelectElement).value)"
           >
-            <option value="all">{{ t("app.navigation.allProjects") }}</option>
+            <option value="all">{{ t(user ? "app.navigation.allProjects" : "app.navigation.publicProjects") }}</option>
             <optgroup v-for="group in projectGroups" :key="group.organizationId" :label="group.organizationName">
               <option :value="'org:' + group.organizationId">{{ t("app.navigation.wholeOrg") }}</option>
               <option v-for="project in group.projects" :key="project.project_id" :value="project.project_id">
@@ -194,7 +196,7 @@ watch(
             </optgroup>
           </select>
         </label>
-        <span class="current-user" :title="user?.primary_email || user?.identity.subject || t('app.navigation.anonymous')">
+        <span class="current-user" :class="{ 'is-guest': !user }" :title="user?.primary_email || user?.identity.subject || t('app.navigation.anonymous')">
           <UserRound :size="14" aria-hidden="true" />
           <span>{{ user?.display_name || t("app.navigation.anonymous") }}</span>
         </span>
@@ -236,8 +238,8 @@ watch(
       </button>
     </nav>
 
-    <WorkspaceSources v-if="user && projectContext.browseScope.value && route.name === 'artifact-detail'" resource="artifacts" :id="String(route.params.artifactId)" />
-    <WorkspaceSources v-if="user && projectContext.browseScope.value && route.name === 'calculation-detail'" resource="frames" :id="String(route.params.frameId)" />
+    <WorkspaceSources v-if="projectContext.browseScope.value && route.name === 'artifact-detail'" resource="artifacts" :id="String(route.params.artifactId)" />
+    <WorkspaceSources v-if="projectContext.browseScope.value && route.name === 'calculation-detail'" resource="frames" :id="String(route.params.frameId)" />
     <RouterView :key="projectContext.catalogScope.value?.key ?? 'project'" />
   </div>
 </template>

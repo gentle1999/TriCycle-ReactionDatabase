@@ -18,6 +18,7 @@ from rdkit_dof import (  # type: ignore[import-untyped]
 from sqlalchemy.orm import undefer
 from sqlmodel import col, select
 
+from tricycle_reaction_db.application.services.authorization import ProjectPermission
 from tricycle_reaction_db.application.services.query_visibility import (
     frame_id_is_visible,
     geometry_id_is_visible,
@@ -281,8 +282,9 @@ async def _get_topology_molecule(
 async def _get_geometry_molecule(
     geometry_id: UUID,
     project_id: UUID,
+    permission: ProjectPermission = ProjectPermission.ARTIFACT_READ,
 ) -> Chem.Mol | None:
-    scope = await query_visibility_scope(project_id=project_id)
+    scope = await query_visibility_scope(permission, project_id=project_id)
     async with session_factory() as session:
         return (
             await session.execute(
@@ -318,13 +320,21 @@ async def get_topology_molfile(
     return draw_molecule_molfile(molecule)
 
 
+async def get_geometry_molfile(geometry_id: UUID, project_id: UUID) -> str | None:
+    """Send only the conformer block used by the in-browser 3D viewer."""
+    molecule = await _get_geometry_molecule(geometry_id, project_id)
+    return None if molecule is None else Chem.MolToMolBlock(molecule, kekulize=False)
+
+
 async def get_geometry_sdf(
     geometry_id: UUID,
     project_id: UUID,
 ) -> str | None:
     """Load one stored Geometry.mol and preserve its conformer in an SDF record."""
 
-    molecule = await _get_geometry_molecule(geometry_id, project_id=project_id)
+    molecule = await _get_geometry_molecule(
+        geometry_id, project_id, ProjectPermission.ARTIFACT_DOWNLOAD
+    )
     if molecule is None:
         return None
     return draw_geometry_sdf(molecule)
@@ -336,7 +346,7 @@ async def _get_geometry_xyz_export(
 ) -> tuple[Chem.Mol, int, int] | None:
     """Load a visible Geometry and its persisted electronic state."""
 
-    scope = await query_visibility_scope(project_id=project_id)
+    scope = await query_visibility_scope(ProjectPermission.ARTIFACT_DOWNLOAD, project_id=project_id)
     async with session_factory() as session:
         row = (
             await session.execute(
@@ -388,10 +398,11 @@ _TRANSITION_STATE_ANCHORS: tuple[TransitionStateAnchor, ...] = (
 async def _get_transition_state_anchor_molecules(
     frame_id: UUID,
     project_id: UUID,
+    permission: ProjectPermission = ProjectPermission.ARTIFACT_READ,
 ) -> dict[TransitionStateAnchor, tuple[Chem.Mol, int, int]] | None:
     """Load TS anchors in the original MolOP source atom order."""
 
-    scope = await query_visibility_scope(project_id=project_id)
+    scope = await query_visibility_scope(permission, project_id=project_id)
     async with session_factory() as session:
         frame_row = (
             await session.execute(
@@ -539,6 +550,13 @@ async def get_transition_state_mode_dof_depiction(
     return draw_transition_state_mode_dof_svg(_interpolate_transition_state_mode_frames(anchors))
 
 
+async def get_transition_state_anchor_molfile(
+    frame_id: UUID, anchor: TransitionStateAnchor, project_id: UUID
+) -> str | None:
+    anchors = await _get_transition_state_anchor_molecules(frame_id, project_id)
+    return None if anchors is None else Chem.MolToMolBlock(anchors[anchor][0], kekulize=False)
+
+
 async def get_transition_state_anchor_sdf(
     frame_id: UUID,
     anchor: Literal["negative", "center", "positive"],
@@ -546,7 +564,9 @@ async def get_transition_state_anchor_sdf(
 ) -> str | None:
     """Return one TS-mode anchor in the shared MolOP source coordinate frame."""
 
-    anchors = await _get_transition_state_anchor_molecules(frame_id, project_id=project_id)
+    anchors = await _get_transition_state_anchor_molecules(
+        frame_id, project_id, ProjectPermission.ARTIFACT_DOWNLOAD
+    )
     if anchors is None:
         return None
     molecule, charge, multiplicity = anchors[anchor]
@@ -562,8 +582,10 @@ __all__ = [
     "draw_geometry_sdf",
     "draw_geometry_xyz",
     "get_geometry_dof_depiction",
+    "get_geometry_molfile",
     "get_geometry_sdf",
     "get_geometry_xyz",
+    "get_transition_state_anchor_molfile",
     "get_transition_state_anchor_sdf",
     "get_transition_state_mode_dof_depiction",
     "get_topology_depiction",

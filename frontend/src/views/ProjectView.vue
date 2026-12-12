@@ -213,7 +213,7 @@ function auditDetail(event: AuditEventView): string {
       <span class="eyebrow">Access denied</span><h1 id="project-page-title">项目不可访问</h1><p>当前会话没有该项目的访问记录，或项目已被归档。</p><RouterLink class="command-button" :to="{ name: 'projects' }">返回项目</RouterLink>
     </section>
     <template v-else>
-      <header class="page-heading"><span class="eyebrow">{{ project.organization_name }}</span><h1 id="project-page-title">{{ project.project_name }}</h1><p>{{ project.project_slug }} · {{ project.project_role || project.organization_role || "只读访问" }}</p></header>
+      <header class="page-heading"><span class="eyebrow">{{ project.organization_name }}</span><h1 id="project-page-title">{{ project.project_name }}</h1><p>{{ project.project_slug }} · {{ project.is_public ? "公开" : "私有" }} · {{ project.project_role || project.organization_role || "只读访问" }}</p></header>
       <nav class="project-links" aria-label="项目导航"><RouterLink :to="{ name: 'project', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">概览</RouterLink><RouterLink v-if="canManage" :to="{ name: 'project-members', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">成员与邀请</RouterLink></nav>
 
       <template v-if="!isMembersRoute">

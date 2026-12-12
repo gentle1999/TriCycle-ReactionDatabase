@@ -41,6 +41,9 @@ const router = useRouter();
 const currentProjectId = projectContext.currentProjectId;
 const currentProject = projectContext.currentProject;
 const navigationQuery = computed(() => withoutAccessState(route.query));
+const canDownload = computed(() => projectContext.browseScope.value
+  ? projectContext.scopedProjects.value.some(p => p.permissions.includes("artifact:download"))
+  : projectContext.can("artifact:download"));
 const downloading = ref(false);
 const daCenter = ref(false);
 const downloadError = ref("");
@@ -403,7 +406,7 @@ function clearFilters(): void {
 }
 
 async function downloadExport(): Promise<void> {
-  if ((!currentProjectId.value && !projectContext.browseScope.value) || downloading.value) return;
+  if (!canDownload.value || (!currentProjectId.value && !projectContext.browseScope.value) || downloading.value) return;
   downloading.value = true;
   downloadError.value = "";
   try {
@@ -432,7 +435,7 @@ async function downloadExport(): Promise<void> {
         <h1>反应路径分布统计</h1>
         <p>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? "当前项目" }} · 按可见 MappedReaction 物化热力学 profile 汇总</p>
       </div>
-      <button class="command-button" type="button" :disabled="downloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadExport">
+      <button v-if="canDownload" class="command-button" type="button" :disabled="downloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadExport">
         <Download :size="15" aria-hidden="true" />
         <span>{{ downloading ? "正在导出" : "导出筛选结果 CSV" }}</span>
       </button>

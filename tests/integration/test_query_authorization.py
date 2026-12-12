@@ -89,6 +89,7 @@ from tricycle_reaction_db.domain.enums import (
     ParseCompleteness,
     ParseStatus,
     ProjectRole,
+    ProjectStatus,
     QMSoftware,
     ReactionClass,
     ScientificArrayKind,
@@ -1115,40 +1116,73 @@ async def test_reaction_visibility_filters_mixed_calculation_sources(
 
 
 @pytest.mark.asyncio
-async def test_anonymous_public_artifact_list_and_detail_are_consistent(
+async def test_public_project_browsing_and_revocation(
     authorization_sample: AuthorizationSample,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sample = authorization_sample
+    owner = sample.project_a_id
+    params = {"project_id": str(owner)}
+    private = {"project_id": str(sample.project_b_id)}
+    async with session_factory() as session:
+        project = await session.get(Project, owner)
+        assert project is not None and not project.is_public
+        project.is_public = True
+        await session.commit()
 
-    async def authenticate_optional(_: str | None) -> None:
-        return None
-
-    monkeypatch.setattr(AuthenticationService, "authenticate_optional", authenticate_optional)
     async with AsyncClient(
-        transport=ASGITransport(app=create_app()),
-        base_url="http://test",
+        transport=ASGITransport(app=create_app()), base_url="http://test"
     ) as client:
-        artifacts = await client.get(
-            "/api/artifacts",
-            params={"project_id": str(sample.project_b_id), "limit": 200},
+        projects = (await client.get("/api/workspace/projects")).json()
+        public = next(item for item in projects if item["project_id"] == str(owner))
+        assert public["is_public"] and public["permissions"] == ["artifact:read"]
+        assert public["project_role"] is None and "owner_user_id" not in public
+        assert all(item["project_id"] != str(sample.project_b_id) for item in projects)
+        for resource, record_id in (
+            ("artifacts", sample.artifact_a_id),
+            ("calculation-frames", sample.frame_a_id),
+            ("logical-reactions", sample.shared_logical_reaction_id),
+            ("mapped-reactions", sample.shared_mapped_reaction_id),
+        ):
+            url = f"/api/{resource}/{record_id}"
+            response = await client.get(url, params=params)
+            assert response.status_code == 200, (url, response.text)
+            assert (await client.get(url, params=private)).status_code == 404
+        for url in (
+            f"/api/depictions/geometry/{sample.shared_geometry_id}.mol",
+            f"/api/scientific-arrays/{sample.scientific_array_a_id}/preview",
+            "/api/workspace/totals",
+        ):
+            assert (await client.get(url, params=params)).status_code == 200
+        geometry = await client.post(
+            "/api/geometry_query_service/get_geometry",
+            json={**params, "geometry_id": str(sample.shared_geometry_id)},
         )
-        public_detail = await client.get(
-            f"/api/artifacts/{sample.public_artifact_id}",
-            params={"project_id": str(sample.project_b_id)},
+        assert geometry.status_code == 200 and geometry.json()["id"] == str(
+            sample.shared_geometry_id
         )
-        private_detail = await client.get(
-            f"/api/artifacts/{sample.artifact_b_id}",
-            params={"project_id": str(sample.project_b_id)},
-        )
-
-    assert artifacts.status_code == 200
-    assert sample.public_artifact_id in {UUID(item["id"]) for item in artifacts.json()["items"]}
-    assert sample.artifact_b_id not in {UUID(item["id"]) for item in artifacts.json()["items"]}
-    assert public_detail.status_code == 200
-    assert UUID(public_detail.json()["id"]) == sample.public_artifact_id
-    assert private_detail.status_code == 404
-    assert private_detail.json() == {"detail": "artifact not found"}
+        for resource in ("artifacts", "reactions", "geometries"):
+            page = await client.post("/api/workspace/" + resource, json={})
+            assert page.status_code == 200, page.text
+            assert page.json()["items"]
+            assert str(sample.project_b_id) not in page.text
+        # The historical per-file public flag cannot expose a private project.
+        assert (await client.get("/api/artifacts", params=private)).json()["items"] == []
+        assert (
+            await client.get(f"/api/artifacts/{sample.public_artifact_id}", params=private)
+        ).status_code == 404
+        for is_public, status in ((False, ProjectStatus.ACTIVE), (True, ProjectStatus.ARCHIVED)):
+            async with session_factory() as session:
+                project = await session.get(Project, owner)
+                assert project is not None
+                project.is_public = is_public
+                project.status = status
+                await session.commit()
+            assert (await client.get("/api/artifacts", params=params)).json()["items"] == []
+            assert (await client.get("/api/workspace/totals", params=params)).status_code == 403
+            assert (
+                await client.get(f"/api/calculation-frames/{sample.frame_a_id}", params=params)
+            ).status_code == 404
+            assert str(owner) not in (await client.get("/api/workspace/projects")).text
 
 
 @pytest.mark.asyncio
@@ -1527,7 +1561,7 @@ async def test_same_depiction_url_is_not_reused_across_authorization_contexts(
 
     monkeypatch.setattr(AuthenticationService, "authenticate_optional", authenticate_optional)
     url = (
-        f"/api/depictions/geometry/{sample.shared_geometry_id}.sdf?project_id={sample.project_a_id}"
+        f"/api/depictions/geometry/{sample.shared_geometry_id}.mol?project_id={sample.project_a_id}"
     )
     async with AsyncClient(
         transport=ASGITransport(app=create_app()),
@@ -1539,9 +1573,8 @@ async def test_same_depiction_url_is_not_reused_across_authorization_contexts(
 
     assert allowed.status_code == 200
     assert allowed.headers["cache-control"] == "private, no-store"
-    assert allowed.headers["content-disposition"] == (
-        f'attachment; filename="geometry-{sample.shared_geometry_id}.sdf"'
-    )
+    assert "content-disposition" not in allowed.headers
+    assert allowed.headers["content-type"].startswith("text/plain")
     assert denied.status_code == anonymous.status_code == 404
     assert denied.json() == anonymous.json() == {"detail": "molecular geometry not found"}
 
@@ -1621,7 +1654,15 @@ async def test_depiction_authorization_matrix_covers_all_roles_and_formats(
             return None
         return principals.get(authorization.removeprefix("Bearer "))
 
-    monkeypatch.setattr(AuthenticationService, "authenticate_optional", authenticate_optional)
+    async def authenticate(authorization: str | None) -> AuthenticatedPrincipal:
+        from tricycle_reaction_db.application.services.authentication import AuthenticationError
+
+        principal = await authenticate_optional(authorization)
+        if principal is None:
+            raise AuthenticationError("authentication required")
+        return principal
+
+    monkeypatch.setattr(AuthenticationService, "authenticate", authenticate)
     visible_urls = [
         f"/api/depictions/geometry/{sample.shared_geometry_id}.svg?project_id={sample.project_a_id}",
         f"/api/depictions/geometry/{sample.shared_geometry_id}.sdf?project_id={sample.project_a_id}",
@@ -1677,7 +1718,12 @@ async def test_depiction_authorization_matrix_covers_all_roles_and_formats(
                 for visible_url, missing_url in zip(visible_urls, missing_urls, strict=False):
                     denied = await client.get(visible_url, headers=headers)
                     absent = await client.get(missing_url, headers=headers)
-                    assert denied.status_code == absent.status_code == 404, (
+                    expected = (
+                        401
+                        if role_name is None and (".sdf?" in visible_url or ".xyz?" in visible_url)
+                        else 404
+                    )
+                    assert denied.status_code == absent.status_code == expected, (
                         role_name,
                         visible_url,
                         denied.text,

@@ -2,7 +2,7 @@
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Pause, Play } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
-import { getTransitionStateAnchorSdf } from "@/api";
+import { getTransitionStateAnchorMolfile } from "@/api";
 import { loadChemRenderer } from "@/chem/useChemRenderer";
 
 type Anchor = "negative" | "center" | "positive";
@@ -149,12 +149,12 @@ function resizeMovie(): void {
 
 function copyWithCoordinates(
   ChemDoodle: ChemDoodleApi,
-  sdf: string,
+  molfile: string,
   center: ChemDoodleMoleculeModel,
   endpoint: ChemDoodleMoleculeModel,
   fraction: number,
 ): ChemDoodleMoleculeModel {
-  const molecule = ChemDoodle.readMOL(sdf, 1);
+  const molecule = ChemDoodle.readMOL(molfile, 1);
   if (!molecule || molecule.atoms.length !== center.atoms.length || molecule.atoms.length !== endpoint.atoms.length) {
     throw new Error("TS mode anchors have incompatible atom order");
   }
@@ -170,19 +170,19 @@ function copyWithCoordinates(
 
 function buildInterpolatedFrames(
   ChemDoodle: ChemDoodleApi,
-  sdfs: Record<Anchor, string>,
+  molfiles: Record<Anchor, string>,
 ): unknown[] {
-  const center = ChemDoodle.readMOL(sdfs.center, 1);
-  const negative = ChemDoodle.readMOL(sdfs.negative, 1);
-  const positive = ChemDoodle.readMOL(sdfs.positive, 1);
-  if (!center || !negative || !positive) throw new Error("TS mode anchor SDF 无法解析");
+  const center = ChemDoodle.readMOL(molfiles.center, 1);
+  const negative = ChemDoodle.readMOL(molfiles.negative, 1);
+  const positive = ChemDoodle.readMOL(molfiles.positive, 1);
+  if (!center || !negative || !positive) throw new Error("TS mode anchor MOL 无法解析");
   const frames: unknown[] = [];
   for (let step = 10; step >= 1; step -= 1) {
-    frames.push(copyWithCoordinates(ChemDoodle, sdfs.negative, center, negative, step / 10));
+    frames.push(copyWithCoordinates(ChemDoodle, molfiles.negative, center, negative, step / 10));
   }
   frames.push(center);
   for (let step = 1; step <= 10; step += 1) {
-    frames.push(copyWithCoordinates(ChemDoodle, sdfs.positive, center, positive, step / 10));
+    frames.push(copyWithCoordinates(ChemDoodle, molfiles.positive, center, positive, step / 10));
   }
   return frames;
 }
@@ -261,9 +261,9 @@ async function loadMovie(): Promise<void> {
     const ChemDoodle = await loadChemRenderer() as MovieApi;
     if (!ChemDoodle?.MovieCanvas3D) throw new Error("ChemDoodle MovieCanvas3D 未加载");
     const [negative, center, positive] = await Promise.all([
-      getTransitionStateAnchorSdf(props.frameId, "negative", props.projectId, controller.signal),
-      getTransitionStateAnchorSdf(props.frameId, "center", props.projectId, controller.signal),
-      getTransitionStateAnchorSdf(props.frameId, "positive", props.projectId, controller.signal),
+      getTransitionStateAnchorMolfile(props.frameId, "negative", props.projectId, controller.signal),
+      getTransitionStateAnchorMolfile(props.frameId, "center", props.projectId, controller.signal),
+      getTransitionStateAnchorMolfile(props.frameId, "positive", props.projectId, controller.signal),
     ]);
     if (controller.signal.aborted) return;
     cachedMolecules = buildInterpolatedFrames(ChemDoodle, { negative, center, positive });

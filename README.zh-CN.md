@@ -122,8 +122,9 @@ PostgreSQL/RustFS endpoint、secret 管理与部署专属品牌配置；不要�
 | MCP | `/nexusx/mcp/` | MCP 客户端访问 |
 | Voyager | `/nexusx/voyager/` | 数据模型浏览 |
 
-Artifact 可以被明确设置为 `public`。项目数据和写操作需要对应项目权限。生产环境使用 OIDC；
-development identity 仅用于可复现的本地开发和自动化测试。
+访客无需登录即可浏览公开项目的反应、构象、计算帧、文件预览和统计。上传、下载、导出和删除仍需登录并具备对应权限。项目管理员或组织管理员可在「项目 → 编辑」中切换「公开项目」。迁移 `0075` 会将已有项目设为公开，归档项目保持不可访问，新项目默认私有。
+
+生产环境使用 OIDC。开发模式也默认匿名，配置 `TRICYCLE_DEVELOPMENT_ACCESS_TOKEN` 后才可使用开发账户登录，详见[认证与授权](docs/development.md#认证与授权)。
 
 ## 导入已有文件
 

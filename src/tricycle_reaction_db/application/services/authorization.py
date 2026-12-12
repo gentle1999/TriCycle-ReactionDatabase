@@ -7,7 +7,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, exists, or_
+from sqlalchemy import and_, exists, false, or_
 from sqlalchemy.orm import aliased
 from sqlmodel import col, select
 
@@ -76,7 +76,7 @@ class ProjectAccess:
 class AuthorizationService:
     @staticmethod
     def project_permission_predicate(
-        user_id: UUID,
+        user_id: UUID | None,
         project_id: Any,
         permission: ProjectPermission,
     ) -> Any:
@@ -84,6 +84,25 @@ class AuthorizationService:
 
         organization_ref = aliased(Organization)
         project_ref = aliased(Project)
+        public_access = (
+            exists(
+                select(1)
+                .select_from(project_ref)
+                .join(
+                    organization_ref, col(project_ref.organization_id) == col(organization_ref.id)
+                )
+                .where(
+                    col(project_ref.id) == project_id,
+                    col(project_ref.is_public).is_(True),
+                    col(project_ref.status) == ProjectStatus.ACTIVE,
+                    col(organization_ref.status) == OrganizationStatus.ACTIVE,
+                )
+            )
+            if permission is ProjectPermission.ARTIFACT_READ
+            else false()
+        )
+        if user_id is None:
+            return public_access
         organization_access = exists(
             select(1)
             .select_from(OrganizationMembership)
@@ -126,7 +145,7 @@ class AuthorizationService:
                 col(ProjectMembership.role).in_(project_roles),
             )
         )
-        return or_(organization_access, direct_access)
+        return or_(organization_access, direct_access, public_access)
 
     @staticmethod
     async def organization_accesses(user_id: UUID) -> list[OrganizationAccessView]:
@@ -182,9 +201,10 @@ class AuthorizationService:
 
     @staticmethod
     async def project_accesses(
-        user_id: UUID,
+        user_id: UUID | None,
         *,
         include_archived: bool = False,
+        include_public: bool = True,
     ) -> list[ProjectAccess]:
         async with session_factory() as session:
             statement = (
@@ -216,6 +236,12 @@ class AuthorizationService:
                             (OrganizationRole.OWNER, OrganizationRole.ADMIN)
                         ),
                         col(ProjectMembership.user_id).is_not(None),
+                        and_(
+                            col(Project.is_public).is_(True),
+                            col(Project.status) == ProjectStatus.ACTIVE,
+                        )
+                        if include_public
+                        else false(),
                     ),
                 )
                 .order_by(col(Organization.slug), col(Project.slug))
@@ -238,6 +264,8 @@ class AuthorizationService:
                 permissions = frozenset(ProjectPermission)
             elif project_role is not None:
                 permissions = _PROJECT_ROLE_PERMISSIONS[project_role]
+            elif include_public and project.is_public and project.status == ProjectStatus.ACTIVE:
+                permissions = frozenset({ProjectPermission.ARTIFACT_READ})
             else:
                 continue
             accesses.append(
@@ -254,7 +282,7 @@ class AuthorizationService:
     @classmethod
     async def accessible_project_ids(
         cls,
-        user_id: UUID,
+        user_id: UUID | None,
         permission: ProjectPermission,
     ) -> set[UUID]:
         async with session_factory() as session:
@@ -276,7 +304,7 @@ class AuthorizationService:
     @classmethod
     async def has_project_permission(
         cls,
-        user_id: UUID,
+        user_id: UUID | None,
         project_id: UUID,
         permission: ProjectPermission,
     ) -> bool:
@@ -306,24 +334,11 @@ class AuthorizationService:
     @classmethod
     async def require_project_permission(
         cls,
-        user_id: UUID,
+        user_id: UUID | None,
         project_id: UUID,
         permission: ProjectPermission,
     ) -> None:
-        async with session_factory() as session:
-            accessible_project = (
-                select(1)
-                .select_from(Project)
-                .join(Organization, col(Project.organization_id) == col(Organization.id))
-                .where(
-                    Project.id == project_id,
-                    Project.status == ProjectStatus.ACTIVE,
-                    Organization.status == OrganizationStatus.ACTIVE,
-                    cls.project_permission_predicate(user_id, col(Project.id), permission),
-                )
-            )
-            allowed = bool((await session.exec(select(exists(accessible_project)))).one())
-        if not allowed:
+        if not await cls.has_project_permission(user_id, project_id, permission):
             raise ProjectAccessDeniedError(
                 f"user does not have {permission.value} on project {project_id}"
             )
@@ -356,6 +371,26 @@ class AuthorizationService:
             raise ProjectAccessDeniedError("system curator permission is required")
 
     @classmethod
+    async def project_access_views(cls, user_id: UUID | None) -> list[ProjectAccessView]:
+        accesses = await cls.project_accesses(user_id)
+        return [
+            ProjectAccessView(
+                project_id=access.project.id,
+                project_slug=access.project.slug,
+                project_name=access.project.name,
+                is_public=access.project.is_public,
+                organization_id=access.organization.id,
+                organization_slug=access.organization.slug,
+                organization_name=access.organization.name,
+                organization_role=access.organization_role,
+                project_role=access.project_role,
+                permissions=sorted(permission.value for permission in access.permissions),
+            )
+            for access in accesses
+            if access.project.id is not None and access.organization.id is not None
+        ]
+
+    @classmethod
     async def current_user_view(cls, principal: AuthenticatedPrincipal) -> CurrentUserView:
         async with session_factory() as session:
             user = await session.get(UserAccount, principal.user_id)
@@ -363,28 +398,13 @@ class AuthorizationService:
             raise RuntimeError("authenticated user is not provisioned in the database")
         if user.status is not UserStatus.ACTIVE:
             raise ProjectAccessDeniedError("user account is suspended")
-        accesses = await cls.project_accesses(principal.user_id)
         return CurrentUserView(
             id=user.id,
             display_name=user.display_name,
             primary_email=user.primary_email,
             is_service_account=user.is_service_account,
             identity=IdentityView(issuer=principal.issuer, subject=principal.subject),
-            projects=[
-                ProjectAccessView(
-                    project_id=access.project.id,
-                    project_slug=access.project.slug,
-                    project_name=access.project.name,
-                    organization_id=access.organization.id,
-                    organization_slug=access.organization.slug,
-                    organization_name=access.organization.name,
-                    organization_role=access.organization_role,
-                    project_role=access.project_role,
-                    permissions=sorted(permission.value for permission in access.permissions),
-                )
-                for access in accesses
-                if access.project.id is not None and access.organization.id is not None
-            ],
+            projects=await cls.project_access_views(principal.user_id),
         )
 
 

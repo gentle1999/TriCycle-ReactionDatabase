@@ -13,10 +13,12 @@ from tricycle_reaction_db.application.services.depictions import (
     draw_molecule_molfile,
     draw_reaction_svg,
     get_geometry_dof_depiction,
+    get_geometry_molfile,
     get_geometry_sdf,
     get_geometry_xyz,
     get_topology_depiction,
     get_topology_molfile,
+    get_transition_state_anchor_molfile,
     get_transition_state_anchor_sdf,
     get_transition_state_mode_dof_depiction,
 )
@@ -416,6 +418,23 @@ async def topology_depiction(
     )
 
 
+@router.get("/api/depictions/geometry/{geometry_id}.mol", response_class=Response)
+async def geometry_molfile(geometry_id: UUID, project_id: ProjectQueryId) -> Response:
+    return _molfile_response(await get_geometry_molfile(geometry_id, project_id))
+
+
+@router.get(
+    "/api/depictions/calculation-frame/{frame_id}/transition-state/{anchor}.mol",
+    response_class=Response,
+)
+async def transition_state_anchor_molfile(
+    frame_id: UUID, anchor: Literal["negative", "center", "positive"], project_id: ProjectQueryId
+) -> Response:
+    return _molfile_response(
+        await get_transition_state_anchor_molfile(frame_id, anchor, project_id)
+    )
+
+
 @router.get(
     "/api/depictions/topology/{topology_id}.mol",
     response_class=Response,
@@ -425,15 +444,22 @@ async def topology_molfile(
     project_id: ProjectQueryId,
 ) -> Response:
     molfile = await get_topology_molfile(topology_id, project_id=project_id)
+    return _molfile_response(molfile, "molecular topology not found")
+
+
+def _molfile_response(
+    molfile: str | None, detail: str = "molecular geometry not found"
+) -> Response:
     if molfile is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail="molecular topology not found",
+            detail=detail,
         )
     return Response(
         content=molfile,
-        media_type="chemical/x-mdl-molfile",
-        headers={"Cache-Control": "private, no-store"},
+        # Show the renderer input as plain text on direct browser navigation.
+        media_type="text/plain",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
     )
 
 

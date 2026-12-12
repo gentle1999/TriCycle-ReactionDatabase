@@ -63,11 +63,9 @@ class ScientificArrayContentService:
         cls,
         array_id: UUID,
         project_id: UUID,
+        permission: ProjectPermission,
     ) -> ScientificArray:
-        scope = await query_visibility_scope(
-            ProjectPermission.ARTIFACT_DOWNLOAD,
-            project_id=project_id,
-        )
+        scope = await query_visibility_scope(permission, project_id=project_id)
         async with session_factory() as session:
             row = (
                 await session.execute(
@@ -104,7 +102,7 @@ class ScientificArrayContentService:
         project_id: UUID,
     ) -> ScientificArrayDownload:
         """Serialize an array, optionally limiting its raw bytes for the calling transport."""
-        array = await cls._load_array(array_id, project_id=project_id)
+        array = await cls._load_array(array_id, project_id, ProjectPermission.ARTIFACT_DOWNLOAD)
         if max_bytes is not None and array.array_nbytes > max_bytes:
             raise ScientificArrayPayloadTooLargeError(
                 f"array payload is {array.array_nbytes} bytes; limit is {max_bytes}"
@@ -130,7 +128,7 @@ class ScientificArrayContentService:
         max_elements: int,
         project_id: UUID,
     ) -> ScientificArrayPreviewData:
-        array = await cls._load_array(array_id, project_id=project_id)
+        array = await cls._load_array(array_id, project_id, ProjectPermission.ARTIFACT_READ)
         values = np.asarray(array.data).reshape(-1)
         preview_values = [_json_value(value) for value in values[:max_elements]]
         return ScientificArrayPreviewData(

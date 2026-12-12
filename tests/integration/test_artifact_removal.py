@@ -66,6 +66,7 @@ async def _stage_auxiliary(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("development_query_principal")
 async def test_artifact_removal_retires_catalogue_and_deletes_object() -> None:
     payload = f"artifact removal {uuid4()}\n".encode()
     uploaded_artifact_id, upload_batch_id = await _stage_auxiliary(

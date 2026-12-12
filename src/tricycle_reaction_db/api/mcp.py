@@ -1150,7 +1150,7 @@ async def export_mapped_reaction_thermodynamics_csv(
         await AuthorizationService.require_project_permission(
             principal.user_id,
             requested_project_id,
-            ProjectPermission.ARTIFACT_READ,
+            ProjectPermission.ARTIFACT_DOWNLOAD,
         )
         stream = await ReactionThermodynamicAnalyticsService.export_csv(
             requested_project_id,

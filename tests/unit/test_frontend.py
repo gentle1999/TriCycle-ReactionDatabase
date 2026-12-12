@@ -173,6 +173,7 @@ def test_transition_state_mode_dof_svg_uses_native_smil_animation() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_fastapi_does_not_serve_frontend_or_static_assets() -> None:
     transport = ASGITransport(app=create_app())
     async with AsyncClient(transport=transport, base_url="http://test") as client:

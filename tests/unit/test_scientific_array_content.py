@@ -5,6 +5,7 @@ from uuid import UUID
 import numpy as np
 import pytest
 
+from tricycle_reaction_db.application.services.authorization import ProjectPermission
 from tricycle_reaction_db.application.services.scientific_array_content import (
     ScientificArrayContentService,
     ScientificArrayPayloadTooLargeError,
@@ -19,7 +20,10 @@ async def test_npy_download_supports_unlimited_bytes_and_explicit_transport_limi
     project_id = UUID("00000000-0000-7000-8000-000000000792")
     data = np.arange(128 * 1024, dtype=np.float64)
 
-    async def load_array(requested_array_id: UUID, project_id: UUID) -> SimpleNamespace:
+    async def load_array(
+        requested_array_id: UUID, project_id: UUID, permission: ProjectPermission
+    ) -> SimpleNamespace:
+        assert permission is ProjectPermission.ARTIFACT_DOWNLOAD
         assert requested_array_id == array_id
         return SimpleNamespace(
             data=data,

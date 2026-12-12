@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
-import { getGeometrySdf } from "@/api";
+import { getGeometryMolfile } from "@/api";
 import { loadChemRenderer } from "@/chem/useChemRenderer";
 
 const props = withDefaults(
@@ -168,10 +168,10 @@ async function renderGeometry(): Promise<void> {
   try {
     const ChemDoodle = await loadChemRenderer();
 
-    const sdf = await getGeometrySdf(props.geometryId, props.projectId, requestController.signal);
+    const molfile = await getGeometryMolfile(props.geometryId, props.projectId, requestController.signal);
     // ChemDoodle otherwise applies its 20 px 2D bond-length multiplier to MOL coordinates.
-    const molecule = ChemDoodle.readMOL(sdf, 1);
-    if (!molecule) throw new Error("SDF 无法解析");
+    const molecule = ChemDoodle.readMOL(molfile, 1);
+    if (!molecule) throw new Error("MOL 无法解析");
     currentMolecule = molecule;
     if (viewer) {
       resizeViewer();

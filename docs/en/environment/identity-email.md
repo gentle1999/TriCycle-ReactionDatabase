@@ -13,6 +13,7 @@ OIDC, sessions, bootstrap, email, and CORS.
 | `TRICYCLE_MCP_TOKEN_LAST_USED_INTERVAL_SECONDS` | `300` | ≥1, ≤86400 |
 | `TRICYCLE_AUTH_MODE` | `development` | — |
 | `TRICYCLE_DEVELOPMENT_USER_ID` | `00000000-0000-7000-8000-000000000002` | — |
+| `TRICYCLE_DEVELOPMENT_ACCESS_TOKEN` | `unset` | — |
 | `TRICYCLE_OIDC_ISSUER` | `unset` | — |
 | `TRICYCLE_OIDC_AUDIENCE` | `unset` | — |
 | `TRICYCLE_OIDC_JWKS_URL` | `unset` | — |

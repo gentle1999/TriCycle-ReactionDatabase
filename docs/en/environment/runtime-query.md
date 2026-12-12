@@ -19,6 +19,7 @@ Service identity, database, GraphQL, query budgets, and statistics.
 | `TRICYCLE_DEBUG` | `false` | — |
 | `TRICYCLE_API_HOST` | `0.0.0.0` | — |
 | `TRICYCLE_API_PORT` | `8000` | ≥1, ≤65535 |
+| `TRICYCLE_FRAME_INDEX_DIRECTORY` | `unset` | — |
 | `TRICYCLE_GEOMETRY_MATCH_INPUT_BATCH_SIZE` | `128` | ≥1, ≤100000 |
 | `TRICYCLE_ANALYTICS_HISTOGRAM_BIN_COUNT` | `12` | ≥1, ≤1000 |
 | `TRICYCLE_ANALYTICS_MAX_SCATTER_POINTS` | `1000` | ≥1, ≤1000000 |

@@ -17,9 +17,9 @@ const searchQuery = ref("");
 const selectedOrganizationId = ref(typeof route.query.organization_id === "string" ? route.query.organization_id : "all");
 const showCreate = ref(route.query.create === "true");
 const formError = ref<string | null>(null);
-const createForm = ref({ organization_id: selectedOrganizationId.value === "all" ? "" : selectedOrganizationId.value, slug: "", name: "" });
+const createForm = ref({ organization_id: selectedOrganizationId.value === "all" ? "" : selectedOrganizationId.value, slug: "", name: "", is_public: false });
 const editingId = ref<string | null>(null);
-const editForm = ref({ slug: "", name: "" });
+const editForm = ref({ slug: "", name: "", is_public: false });
 
 const query = useQuery({
   queryKey: computed(() => ["projects", includeArchived.value]),
@@ -91,7 +91,7 @@ const createMutation = useMutation({
   mutationFn: () => api.createProject(createForm.value),
   onSuccess: async () => {
     showCreate.value = false;
-    createForm.value = { organization_id: "", slug: "", name: "" };
+    createForm.value = { organization_id: "", slug: "", name: "", is_public: false };
     formError.value = null;
     await invalidate();
   },
@@ -99,14 +99,14 @@ const createMutation = useMutation({
 });
 
 const updateMutation = useMutation({
-  mutationFn: ({ id, body }: { id: string; body: { slug?: string; name?: string; status?: string } }) => api.updateProject(id, body),
+  mutationFn: ({ id, body }: { id: string; body: { slug?: string; name?: string; status?: string; is_public?: boolean } }) => api.updateProject(id, body),
   onSuccess: async () => { editingId.value = null; formError.value = null; await invalidate(); },
   onError: (error) => { formError.value = error instanceof ApiError ? error.message : "项目更新失败。"; },
 });
 
 function beginEdit(project: ProjectView): void {
   editingId.value = project.id;
-  editForm.value = { slug: project.slug, name: project.name };
+  editForm.value = { slug: project.slug, name: project.name, is_public: project.is_public };
   formError.value = null;
 }
 
@@ -139,7 +139,7 @@ function toggleProjectForm(): void {
 }
 
 function submitEdit(id: string): void {
-  updateMutation.mutate({ id, body: { slug: editForm.value.slug, name: editForm.value.name } });
+  updateMutation.mutate({ id, body: { ...editForm.value } });
 }
 
 function clearFilters(): void {
@@ -209,6 +209,8 @@ function projectRoleLabel(project: ProjectView): string {
         <label>项目标识<input v-model="createForm.slug" required pattern="[a-z0-9]+(?:-[a-z0-9]+)*" placeholder="project-name" /></label>
         <label>项目名称<input v-model="createForm.name" required placeholder="项目名称" /></label>
       </div>
+      <label class="toggle-field"><input v-model="createForm.is_public" type="checkbox" /> 公开项目</label>
+      <small>公开后，任何人都可查看项目记录和文件预览。上传、下载和删除仍需相应权限。</small>
       <button class="command-button" type="submit" :disabled="createMutation.isPending.value">创建</button>
     </form>
 
@@ -236,11 +238,13 @@ function projectRoleLabel(project: ProjectView): string {
             <template v-if="editingId === project.id">
               <label>标识<input v-model="editForm.slug" required /></label>
               <label>名称<input v-model="editForm.name" required /></label>
+              <label class="toggle-field"><input v-model="editForm.is_public" type="checkbox" /> 公开项目</label>
+              <small>公开后，访客可查看所有记录和文件预览，无法上传、下载或删除。</small>
               <div class="inline-actions"><button class="command-button" type="button" :disabled="updateMutation.isPending.value" @click="submitEdit(project.id)">保存</button><button class="text-button" type="button" @click="editingId = null">取消</button></div>
             </template>
             <template v-else>
               <RouterLink :to="{ name: 'project', params: { projectId: project.id }, query: { project_id: project.id } }"><strong>{{ project.name }}</strong><span>{{ project.slug }}</span></RouterLink>
-              <div class="project-card-meta"><span class="role-pill">{{ projectRoleLabel(project) }}</span><span :class="project.status === 'archived' ? 'status-pill archived' : 'status-pill'">{{ project.status === "archived" ? "已归档" : "活跃" }}</span></div>
+              <div class="project-card-meta"><span :class="project.is_public ? 'status-pill' : 'status-pill muted'">{{ project.is_public ? "公开" : "私有" }}</span><span class="role-pill">{{ projectRoleLabel(project) }}</span><span :class="project.status === 'archived' ? 'status-pill archived' : 'status-pill'">{{ project.status === "archived" ? "已归档" : "活跃" }}</span></div>
               <small>创建于 {{ project.created_at ? new Date(project.created_at).toLocaleDateString() : "—" }}</small>
               <div v-if="canManage(project)" class="inline-actions"><button class="text-button" type="button" @click="beginEdit(project)">编辑</button><button v-if="project.status !== 'archived'" class="text-button danger" type="button" @click="archive(project)">归档</button><button v-else class="text-button" type="button" :disabled="updateMutation.isPending.value" @click="restore(project)"><ArchiveRestore :size="14" aria-hidden="true" />恢复</button><RouterLink class="text-button" :to="{ name: 'project-members', params: { projectId: project.id }, query: { project_id: project.id } }">成员</RouterLink></div>
             </template>

@@ -140,6 +140,9 @@ class CalculationResultQueryService(UseCaseService):  # type: ignore[misc]
     ) -> CalculationResultPage:
         """List frames that own at least one advanced result container."""
 
+        if result_kind is not None and result_kind not in ADVANCED_RESULT_KINDS:
+            choices = ", ".join(sorted(ADVANCED_RESULT_KINDS))
+            raise ValueError(f"unsupported result_kind; expected one of: {choices}")
         scope = await query_visibility_scope(project_id=project_id)
         predicates: list[Any] = [frame_id_is_visible(scope, col(CalculationFrame.id))]
         if frame_id is not None:
@@ -157,9 +160,6 @@ class CalculationResultQueryService(UseCaseService):  # type: ignore[misc]
 
         result_predicates = [_result_exists(model) for _, model in _RESULT_MODELS]
         if result_kind is not None:
-            if result_kind not in ADVANCED_RESULT_KINDS:
-                choices = ", ".join(sorted(ADVANCED_RESULT_KINDS))
-                raise ValueError(f"unsupported result_kind; expected one of: {choices}")
             selected_model = dict(_RESULT_MODELS)[result_kind]
             predicates.append(_result_exists(selected_model))
         else:

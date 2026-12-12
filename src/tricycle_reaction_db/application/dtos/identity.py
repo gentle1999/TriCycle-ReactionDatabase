@@ -30,6 +30,7 @@ class ProjectAccessView(BaseModel):
     project_id: UUID
     project_slug: str
     project_name: str
+    is_public: bool = False
     organization_id: UUID
     organization_slug: str
     organization_name: str
@@ -97,6 +98,7 @@ class ProjectCreate(BaseModel):
     organization_id: UUID
     slug: str = Field(min_length=1, max_length=128, pattern=_SLUG_PATTERN)
     name: str = Field(min_length=1, max_length=512)
+    is_public: bool = False
     data_source: dict[str, Any] = Field(default_factory=dict)
     model_checkpoint: dict[str, Any] = Field(default_factory=dict)
     calculation_protocol: dict[str, Any] = Field(default_factory=dict)
@@ -108,6 +110,7 @@ class ProjectUpdate(BaseModel):
     slug: str | None = Field(default=None, min_length=1, max_length=128, pattern=_SLUG_PATTERN)
     name: str | None = Field(default=None, min_length=1, max_length=512)
     status: ProjectStatus | None = None
+    is_public: bool | None = None
 
 
 class ProjectView(BaseModel):
@@ -121,6 +124,7 @@ class ProjectView(BaseModel):
     created_by_user_id: UUID | None = None
     slug: str
     name: str
+    is_public: bool = False
     data_source: dict[str, Any] = Field(default_factory=dict)
     model_checkpoint: dict[str, Any] = Field(default_factory=dict)
     calculation_protocol: dict[str, Any] = Field(default_factory=dict)

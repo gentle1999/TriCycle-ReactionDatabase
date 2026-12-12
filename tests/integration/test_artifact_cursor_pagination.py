@@ -20,6 +20,7 @@ from tricycle_reaction_db.domain.identity import SYSTEM_PROJECT_ID, SYSTEM_USER_
 
 pytestmark = [
     pytest.mark.integration,
+    pytest.mark.usefixtures("development_query_principal"),
     pytest.mark.skipif(
         os.getenv("TRICYCLE_RUN_DATABASE_TESTS") != "1",
         reason="set TRICYCLE_RUN_DATABASE_TESTS=1 to run database tests",
@@ -99,9 +100,10 @@ async def test_artifact_keyset_first_page_skips_count_and_cursor_pages_skip_offs
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", capture)
 
-    assert len(statements) == 1
-    assert statements[0].lstrip().upper().startswith("SELECT")
-    assert "COUNT(" not in statements[0].upper()
+    assert len(statements) == 2
+    assert statements[0].lstrip().upper().startswith("SELECT EXISTS")
+    assert statements[1].lstrip().upper().startswith("SELECT")
+    assert "COUNT(" not in statements[1].upper()
     assert first_page.page.total == -1
     assert first_page.page.next_cursor is not None
 
@@ -121,8 +123,9 @@ async def test_artifact_keyset_first_page_skips_count_and_cursor_pages_skip_offs
             )
         finally:
             event.remove(engine.sync_engine, "before_cursor_execute", capture)
-        assert len(statements) == 1
-        assert " OFFSET " not in statements[0].upper()
+        assert len(statements) == 2
+        assert statements[0].lstrip().upper().startswith("SELECT EXISTS")
+        assert " OFFSET " not in statements[1].upper()
         assert page.page.total == -1
         observed_ids.update(item.id for item in page.items)
         cursor = page.page.next_cursor
@@ -148,7 +151,8 @@ async def test_artifact_offset_compatibility_path_keeps_exact_total(
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", capture)
 
-    assert len(statements) == 2
+    assert len(statements) == 3
+    assert statements[0].lstrip().upper().startswith("SELECT EXISTS")
     assert any("COUNT(" in statement.upper() for statement in statements)
     assert page.page.total == len(expected_ids)
     assert {item.id for item in page.items} == expected_ids

@@ -33,23 +33,24 @@ def test_project_role_permission_matrix() -> None:
 
 
 @pytest.mark.asyncio
-async def test_public_artifact_does_not_require_a_principal(
+async def test_public_file_flag_does_not_bypass_project_visibility(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async def unexpected(*_: object) -> None:
-        raise AssertionError("public artifact must not perform a project membership lookup")
+    async def denied(user_id: UUID | None, project_id: UUID, permission: ProjectPermission) -> None:
+        assert user_id is None
+        assert project_id == PROJECT_ID
+        assert permission is ProjectPermission.ARTIFACT_READ
+        raise ProjectAccessDeniedError()
 
-    monkeypatch.setattr(AuthorizationService, "require_project_permission", unexpected)
+    monkeypatch.setattr(AuthorizationService, "require_project_permission", denied)
     reference = SimpleNamespace(
         visibility=ArtifactVisibility.PUBLIC,
         project_id=PROJECT_ID,
     )
 
-    await ArtifactContentService._authorize(
-        reference,  # type: ignore[arg-type]
-        None,
-        ProjectPermission.ARTIFACT_READ,
-    )
+    for permission in (ProjectPermission.ARTIFACT_READ, ProjectPermission.ARTIFACT_DOWNLOAD):
+        with pytest.raises(ArtifactNotFoundError):
+            await ArtifactContentService._authorize(reference, None, permission)  # type: ignore[arg-type]
 
 
 @pytest.mark.asyncio

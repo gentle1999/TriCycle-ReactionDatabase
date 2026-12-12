@@ -12,7 +12,10 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy import String, and_, cast, false, func, literal, or_, select, tuple_
 from sqlmodel import col
 
-from tricycle_reaction_db.api.authentication import get_authenticated_principal
+from tricycle_reaction_db.api.authentication import (
+    get_authenticated_principal,
+    get_optional_principal,
+)
 from tricycle_reaction_db.api.routes.auth import _frontend_url
 from tricycle_reaction_db.application.dtos import (
     ArtifactPage,
@@ -20,6 +23,7 @@ from tricycle_reaction_db.application.dtos import (
     GeometryPage,
     LogicalReactionPage,
     MappedReactionThermodynamicStatistics,
+    ProjectAccessView,
     UploadBatchPage,
 )
 from tricycle_reaction_db.application.services.additional_queries import GeometryQueryService
@@ -86,18 +90,26 @@ from tricycle_reaction_db.domain.enums import (
 
 router = APIRouter(prefix="/api/workspace", tags=["workspace"])
 Principal = Annotated[AuthenticatedPrincipal, Depends(get_authenticated_principal)]
+Reader = Annotated[AuthenticatedPrincipal | None, Depends(get_optional_principal)]
 Resource = Literal["artifacts", "frames", "geometries", "topologies", "reactions", "uploads"]
 
 
+@router.get("/projects")
+async def projects(principal: Reader) -> list[ProjectAccessView]:
+    """Return catalogue names and permissions without project management metadata."""
+    return await AuthorizationService.project_access_views(principal.user_id if principal else None)
+
+
 async def _scopes(
-    principal: AuthenticatedPrincipal,
+    principal: AuthenticatedPrincipal | None,
     organization_id: UUID | None,
     permission: ProjectPermission = ProjectPermission.ARTIFACT_READ,
 ) -> list[QueryVisibilityScope]:
-    accesses = await AuthorizationService.project_accesses(principal.user_id)
+    accesses = await AuthorizationService.project_accesses(principal.user_id if principal else None)
     return [
         QueryVisibilityScope(
             principal=principal,
+            permission=permission,
             project_ids=frozenset({pid}),
             requested_project_id=pid,
             requested_project_permitted=True,
@@ -200,13 +212,13 @@ class WorkspaceArtifactPage(ArtifactPage):
 
 
 async def _catalog_scope(
-    principal: Principal, organization_id: UUID | None = None
+    principal: Reader, organization_id: UUID | None = None
 ) -> QueryVisibilityScope:
     return _workspace_scope(principal, await _scopes(principal, organization_id))
 
 
 def _workspace_scope(
-    principal: AuthenticatedPrincipal, scopes: list[QueryVisibilityScope]
+    principal: AuthenticatedPrincipal | None, scopes: list[QueryVisibilityScope]
 ) -> QueryVisibilityScope:
     return QueryVisibilityScope(
         principal=principal,
@@ -340,7 +352,9 @@ LookupResource = Literal[
 
 
 def _entries(
-    resource: LookupResource, scopes: list[QueryVisibilityScope], principal: AuthenticatedPrincipal
+    resource: LookupResource,
+    scopes: list[QueryVisibilityScope],
+    principal: AuthenticatedPrincipal | None,
 ) -> Any:
     def projection(key: Any, model: Any, label: Any, owner: Any) -> Any:
         return select(
@@ -396,6 +410,8 @@ def _entries(
             )
         )
     if resource == "uploads":
+        if principal is None:
+            raise HTTPException(401, "authentication required")
         return projection(
             col(UploadBatch.id),
             UploadBatch,
@@ -463,7 +479,7 @@ def _entries(
 @router.get("/catalog/{resource}")
 async def catalog(
     resource: Resource,
-    principal: Principal,
+    principal: Reader,
     organization_id: UUID | None = None,
     search: Annotated[str, Query(max_length=256)] = "",
     da_reaction_center: bool = False,
@@ -585,7 +601,7 @@ async def catalog(
 async def sources(
     resource: LookupResource,
     record_id: UUID,
-    principal: Principal,
+    principal: Reader,
     organization_id: UUID | None = None,
 ) -> list[Source]:
     scopes = await _scopes(principal, organization_id)
@@ -619,7 +635,7 @@ class AnalyticsFilter(BaseModel):
 
 @router.post("/statistics")
 async def statistics(
-    query: AnalyticsFilter, principal: Principal
+    query: AnalyticsFilter, principal: Reader
 ) -> MappedReactionThermodynamicStatistics:
     scopes = await _scopes(principal, query.organization_id)
     try:
@@ -634,7 +650,7 @@ async def statistics(
 async def export(
     query: AnalyticsFilter, principal: Principal, request: Request
 ) -> StreamingResponse:
-    scopes = await _scopes(principal, query.organization_id)
+    scopes = await _scopes(principal, query.organization_id, ProjectPermission.ARTIFACT_DOWNLOAD)
     streams = []
     try:
         for scope in scopes:

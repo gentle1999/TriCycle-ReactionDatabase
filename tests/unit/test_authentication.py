@@ -10,7 +10,6 @@ from starlette.requests import Request
 
 from tests.config_helpers import application_settings, copied_application_settings
 from tricycle_reaction_db.api import authentication as api_authentication
-from tricycle_reaction_db.api import core
 from tricycle_reaction_db.api.app import create_app
 from tricycle_reaction_db.api.routes import auth as auth_routes
 from tricycle_reaction_db.api.routes import uploads as upload_routes
@@ -22,7 +21,6 @@ from tricycle_reaction_db.application.dtos import (
 )
 from tricycle_reaction_db.application.services import (
     ArtifactContentService,
-    ArtifactDownload,
     ArtifactForbiddenError,
     AuthenticatedPrincipal,
     AuthenticationError,
@@ -200,11 +198,15 @@ def test_production_oidc_discovery_rejects_unsafe_metadata(
 @pytest.mark.parametrize(
     ("method", "path", "expected"),
     [
-        ("GET", "/api/depictions/geometry/example.sdf", True),
+        ("GET", "/api/depictions/geometry/example.sdf", False),
+        ("GET", "/api/depictions/geometry/example.mol", True),
         ("GET", "/api/depictions/topology/example.mol", True),
         ("GET", "/api/depictions/calculation-frame/example/transition-state.svg", True),
         ("POST", "/api/depictions/geometry/example.sdf", False),
-        ("GET", "/api/logical-reactions", False),
+        ("GET", "/api/logical-reactions", True),
+        ("POST", "/api/workspace/geometries", True),
+        ("POST", "/api/geometry_query_service/get_geometry", True),
+        ("POST", "/api/reaction_command_service/create_logical_reaction", False),
     ],
 )
 def test_anonymous_principal_route_intent(
@@ -261,17 +263,24 @@ async def test_development_login_redirect_is_relative(
         response = await client.get("/api/auth/login?return_to=%2Freactions")
 
     assert response.status_code == 303
-    assert response.headers["location"] == "/reactions"
+    assert response.headers["location"] == "/login?development=1&redirect=%2Freactions"
 
 
 @pytest.mark.asyncio
-async def test_optional_authentication_only_allows_anonymous_in_oidc_mode(
+async def test_no_credentials_are_anonymous_in_both_modes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     development = application_settings(_env_file=None)
     monkeypatch.setattr(authentication_module, "get_settings", lambda: development)
-    principal = await AuthenticationService.authenticate_optional(None)
-    assert principal is not None
+    assert await AuthenticationService.authenticate_optional(None) is None
+    with pytest.raises(AuthenticationError):
+        await AuthenticationService.authenticate(None)
+    with pytest.raises(AuthenticationError):
+        await AuthenticationService.authenticate("Bearer invalid")
+    token = "test-only-development-access-token"
+    configured = application_settings(_env_file=None, identity={"development_access_token": token})
+    monkeypatch.setattr(authentication_module, "get_settings", lambda: configured)
+    principal = await AuthenticationService.authenticate(f"Bearer {token}")
     assert principal.user_id == DEVELOPMENT_USER_ID
 
     oidc = application_settings(
@@ -594,7 +603,7 @@ def test_session_state_change_requires_bound_double_submit_csrf_token() -> None:
 
 
 @pytest.mark.asyncio
-async def test_anonymous_user_can_preview_and_download_public_artifact(
+async def test_anonymous_user_can_preview_but_cannot_download_public_artifact(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async def preview(artifact_id: UUID, **_: object) -> ArtifactPreview:
@@ -610,24 +619,9 @@ async def test_anonymous_user_can_preview_and_download_public_artifact(
             truncated=False,
         )
 
-    async def download(artifact_id: UUID, **_: object) -> ArtifactDownload:
-        assert artifact_id == PUBLIC_ARTIFACT_ID
-        return ArtifactDownload(
-            id=artifact_id,
-            original_filename="public.log",
-            media_type="text/plain",
-            size_bytes=16,
-            content_sha256="a" * 64,
-            bucket="public-artifacts",
-            object_key="raw/public.log",
-            version_id="version-1",
-        )
-
     monkeypatch.setattr(AuthenticationService, "authenticate", _reject_authentication)
     monkeypatch.setattr(AuthenticationService, "authenticate_optional", _optional_anonymous)
     monkeypatch.setattr(ArtifactContentService, "preview", staticmethod(preview))
-    monkeypatch.setattr(ArtifactContentService, "download", staticmethod(download))
-    monkeypatch.setattr(core, "iter_artifact_download", lambda _: iter([b"Gaussian output\n"]))
 
     async with AsyncClient(
         transport=ASGITransport(app=create_app()),
@@ -644,11 +638,43 @@ async def test_anonymous_user_can_preview_and_download_public_artifact(
 
     assert preview_response.status_code == 200
     assert preview_response.json()["preview_text"] == "Gaussian output\n"
-    assert download_response.status_code == 200
-    assert download_response.content == b"Gaussian output\n"
-    assert download_response.headers["content-disposition"].startswith(
-        'attachment; filename="public.log"'
-    )
+    assert download_response.status_code == 401
+    assert "content-disposition" not in download_response.headers
+
+
+@pytest.mark.asyncio
+async def test_anonymous_writes_downloads_and_management_require_credentials() -> None:
+    routes = [
+        ("POST", "/api/artifacts"),
+        ("POST", "/api/artifacts/batch"),
+        ("POST", "/api/upload-batches"),
+        ("GET", "/api/workspace/uploads"),
+        ("GET", "/api/workspace/catalog/uploads"),
+        ("GET", "/api/projects"),
+        ("PATCH", f"/api/projects/{PUBLIC_PROJECT_ID}"),
+        ("DELETE", f"/api/artifacts/{PUBLIC_ARTIFACT_ID}"),
+        ("POST", f"/api/artifacts/{PUBLIC_ARTIFACT_ID}/reparse"),
+        ("GET", f"/api/artifacts/{PUBLIC_ARTIFACT_ID}/download"),
+        ("POST", "/api/artifacts/batch-download"),
+        ("POST", "/api/artifacts/batch-download/form"),
+        ("GET", f"/api/scientific-arrays/{PUBLIC_ARTIFACT_ID}.npy"),
+        ("GET", f"/api/depictions/geometry/{PUBLIC_ARTIFACT_ID}.sdf"),
+        ("GET", f"/api/depictions/geometry/{PUBLIC_ARTIFACT_ID}.xyz"),
+        ("GET", "/api/units-ts-datasets/download/test"),
+        ("GET", "/api/units-ts-datasets/export.jsonl"),
+        ("GET", "/api/mapped-reactions/transition-state-geometries/export.jsonl"),
+        ("GET", "/api/mapped-reactions/thermodynamics/export.csv"),
+        ("POST", "/api/mapped-reactions/thermodynamics/export.csv"),
+        ("GET", "/api/workspace/export/units.jsonl"),
+        ("POST", "/api/workspace/export.csv"),
+        ("POST", "/graphql"),
+    ]
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app()), base_url="http://test"
+    ) as client:
+        for method, path in routes:
+            response = await client.request(method, path)
+            assert response.status_code == 401, path
 
 
 @pytest.mark.asyncio
@@ -686,7 +712,7 @@ async def test_protected_routes_and_invalid_tokens_still_require_authentication(
         transport=ASGITransport(app=create_app()),
         base_url="http://test",
     ) as client:
-        protected = await client.get("/api/logical-reactions")
+        protected = await client.get("/api/projects")
         invalid_public = await client.get(
             f"/api/artifacts/{PUBLIC_ARTIFACT_ID}/preview",
             headers={"Authorization": "Bearer invalid"},
@@ -698,6 +724,7 @@ async def test_protected_routes_and_invalid_tokens_still_require_authentication(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_authenticated_artifact_upload_uses_unified_endpoint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -740,6 +767,7 @@ async def test_authenticated_artifact_upload_uses_unified_endpoint(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_authenticated_artifact_uploads_are_processed_concurrently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -789,6 +817,7 @@ async def test_authenticated_artifact_uploads_are_processed_concurrently(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_authenticated_batch_upload_preserves_each_raw_file(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -833,6 +862,7 @@ async def test_authenticated_batch_upload_preserves_each_raw_file(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_oversized_file_does_not_reject_valid_batch_siblings(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -940,6 +970,7 @@ async def test_oversized_file_does_not_reject_valid_batch_siblings(
         ),
     ],
 )
+@pytest.mark.usefixtures("authenticated_http")
 async def test_authenticated_batch_upload_rejects_resource_limits(
     monkeypatch: pytest.MonkeyPatch,
     files: list[tuple[str, tuple[str, bytes, str]]],
@@ -977,6 +1008,7 @@ async def test_authenticated_batch_upload_rejects_resource_limits(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_batch_route_preserves_service_level_limit_as_http_413(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -999,6 +1031,7 @@ async def test_batch_route_preserves_service_level_limit_as_http_413(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_batch_route_returns_processing_error_as_http_422(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1021,6 +1054,7 @@ async def test_batch_route_returns_processing_error_as_http_422(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_authenticated_validate_does_not_require_an_import(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1058,6 +1092,7 @@ async def test_authenticated_validate_does_not_require_an_import(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
 async def test_authenticated_reparse_uses_stored_artifact_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

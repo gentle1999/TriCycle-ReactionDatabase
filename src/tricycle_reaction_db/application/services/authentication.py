@@ -90,7 +90,7 @@ def current_principal() -> AuthenticatedPrincipal | None:
 
 
 def set_current_principal(
-    principal: AuthenticatedPrincipal,
+    principal: AuthenticatedPrincipal | None,
 ) -> Token[AuthenticatedPrincipal | None]:
     return _principal_context.set(principal)
 
@@ -804,21 +804,11 @@ class AuthenticationService:
         authorization: str | None,
         session_token: str | None = None,
     ) -> AuthenticatedPrincipal | None:
-        settings = get_settings()
-        if (
-            authorization is None
-            and session_token is not None
-            and settings.identity.auth_mode == "oidc"
-        ):
-            return await AuthenticationService.authenticate_session(session_token)
-        if authorization is None and settings.identity.auth_mode == "oidc":
+        if authorization is None and session_token is None:
             return None
         if session_token is None:
             return await AuthenticationService.authenticate(authorization)
-        return await AuthenticationService.authenticate(
-            authorization,
-            session_token=session_token,
-        )
+        return await AuthenticationService.authenticate(authorization, session_token=session_token)
 
     @staticmethod
     async def authenticate(
@@ -836,7 +826,16 @@ class AuthenticationService:
                 raise AuthenticationError("Bearer access token required")
             if raw_token.startswith("mcp_"):
                 return await AuthenticationService.authenticate_mcp_access_token(raw_token)
+        if authorization is None and session_token is not None:
+            return await AuthenticationService.authenticate_session(session_token)
+        if raw_token is None:
+            raise AuthenticationError("Bearer access token required")
         if settings.identity.auth_mode == "development":
+            expected = settings.identity.development_access_token
+            if expected is None or not hmac.compare_digest(
+                raw_token.encode(), expected.get_secret_value().encode()
+            ):
+                raise AuthenticationError("invalid development access token")
             return AuthenticatedPrincipal(
                 user_id=settings.identity.development_user_id,
                 display_name="Development User",
@@ -845,10 +844,6 @@ class AuthenticationService:
                 issuer=DEVELOPMENT_IDENTITY_ISSUER,
                 subject=DEVELOPMENT_IDENTITY_SUBJECT,
             )
-        if authorization is None and session_token is not None:
-            return await AuthenticationService.authenticate_session(session_token)
-        if raw_token is None:
-            raise AuthenticationError("Bearer access token required")
         claims = await asyncio.to_thread(_decode_oidc_token, raw_token, settings)
         return await _principal_from_oidc_bearer_claims(claims)
 

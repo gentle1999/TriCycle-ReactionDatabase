@@ -22,7 +22,7 @@ from tricycle_reaction_db.application.services.authorization import (
 from tricycle_reaction_db.core.observability import STORAGE_FAILURES
 from tricycle_reaction_db.db.models import ArtifactFile
 from tricycle_reaction_db.db.session import session_factory
-from tricycle_reaction_db.domain.enums import ArtifactVisibility, StorageStatus
+from tricycle_reaction_db.domain.enums import StorageStatus
 from tricycle_reaction_db.ingestion.media_type import (
     detect_artifact_media_type,
     is_text_media_type,
@@ -72,7 +72,6 @@ class ArtifactDownload:
 class _ArtifactReference:
     id: UUID
     project_id: UUID
-    visibility: ArtifactVisibility
     original_filename: str
     media_type: str
     size_bytes: int
@@ -184,7 +183,6 @@ class ArtifactContentService:
         return _ArtifactReference(
             id=artifact.id,
             project_id=artifact.project_id,
-            visibility=ArtifactVisibility(artifact.visibility),
             original_filename=artifact.original_filename,
             media_type=artifact.media_type,
             size_bytes=artifact.size_bytes,
@@ -201,9 +199,7 @@ class ArtifactContentService:
         user_id: UUID | None,
         permission: ProjectPermission,
     ) -> None:
-        if reference.visibility is ArtifactVisibility.PUBLIC:
-            return
-        if user_id is None:
+        if user_id is None and permission is not ProjectPermission.ARTIFACT_READ:
             raise ArtifactNotFoundError("artifact not found")
         try:
             await AuthorizationService.require_project_permission(

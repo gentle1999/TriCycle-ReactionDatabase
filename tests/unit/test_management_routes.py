@@ -33,6 +33,8 @@ from tricycle_reaction_db.domain.enums import (
 )
 from tricycle_reaction_db.domain.identity import DEVELOPMENT_USER_ID, SYSTEM_ORGANIZATION_ID
 
+pytestmark = pytest.mark.usefixtures("authenticated_http")
+
 PROJECT_ID = UUID("00000000-0000-7000-8000-000000000721")
 MEMBER_ID = UUID("00000000-0000-7000-8000-000000000722")
 ARTIFACT_ID = UUID("00000000-0000-7000-8000-000000000723")

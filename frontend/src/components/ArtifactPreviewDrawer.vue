@@ -3,6 +3,7 @@ import { Check, Clipboard, Download, X } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
 import { artifactDownloadUrl } from "@/api";
+import { useSession } from "@/composables/useSession";
 import { formatBytes, shortId } from "@/format";
 import type { ArtifactPreview } from "@/types";
 
@@ -14,6 +15,8 @@ const props = defineProps<{
   projectId?: string | null;
 }>();
 
+const { can } = useSession();
+const canDownload = computed(() => can(props.projectId ?? null, "artifact:download"));
 const emit = defineEmits<{ close: [] }>();
 const copied = ref(false);
 const downloadUrl = computed(() =>
@@ -82,7 +85,7 @@ onBeforeUnmount(() => {
               <Clipboard v-else :size="17" aria-hidden="true" />
             </button>
             <a
-              v-if="preview"
+              v-if="preview && canDownload"
               class="icon-button"
               :href="downloadUrl"
               :download="preview.original_filename"
