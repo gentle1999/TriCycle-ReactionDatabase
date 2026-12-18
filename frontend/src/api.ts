@@ -19,6 +19,7 @@ import type {
   MappedReactionSummary,
   MappedReactionThermodynamicStatistics,
   MolecularTopologyDetail,
+  TopologyCatalogItem,
   Page,
   ArtifactUploadResult,
   ArtifactUploadAccepted,
@@ -573,8 +574,6 @@ async function deleteArtifact(id: string, signal?: AbortSignal): Promise<void> {
   }
 }
 
-export interface WorkspaceEntry { key: string; sources: WorkspaceSource[]; frame?: CalculationFrameSummary }
-
 function workspaceUrl(resource: string, scope: string, params = new URLSearchParams()) {
   const organizationId = scopeOrganization(scope);
   if (organizationId) params.set("organization_id", organizationId);
@@ -585,6 +584,17 @@ function workspaceAnalyticsPayload(options: ReactionQueryFilters, organizationId
   const payload = reactionAnalyticsPayload(options);
   delete payload.project_id;
   return {...payload, organization_id: organizationId ?? null};
+}
+
+// The geometry API accepts either flat filters or one expression. Keep a
+// detail page's topology outside the user-editable group, including OR queries.
+function geometryFilterExpression({ topologyId, filterExpression }: GeometryQueryFilters) {
+  if (!filterExpression) return null;
+  if (!topologyId) return JSON.stringify(filterExpression);
+  return JSON.stringify({
+    operator: "and",
+    conditions: [{ field: "topology_id", value: topologyId }, filterExpression],
+  });
 }
 
 export const api = {
@@ -599,8 +609,6 @@ export const api = {
     request<UploadBatchPage>(workspaceUrl("uploads", scope, new URLSearchParams({ offset: String(offset) })), signal),
   workspaceSources: (resource: string, id: string, organizationId?: string, signal?: AbortSignal) =>
     request<WorkspaceSource[]>(`/api/workspace/sources/${resource}/${encodeURIComponent(id)}?${new URLSearchParams(organizationId ? { organization_id: organizationId } : {})}`, signal),
-  workspaceCatalog: (resource: string, params: URLSearchParams, signal?: AbortSignal) =>
-    request<WorkspaceEntry[]>(`/api/workspace/catalog/${resource}?${params}`, signal),
   workspaceStatistics: (options: ReactionQueryFilters, organizationId?: string, signal?: AbortSignal) =>
     requestJson<MappedReactionThermodynamicStatistics>("/api/workspace/statistics", workspaceAnalyticsPayload(options, organizationId), signal),
   workspaceExport: (options: ReactionQueryFilters, organizationId?: string, signal?: AbortSignal) =>
@@ -1009,7 +1017,7 @@ export const api = {
       options.scope ? workspaceUrl("geometries", options.scope) : "/api/geometry_query_service/list_geometries",
       {
         project_id: options.scope ? undefined : options.projectId ?? null,
-        topology_id: options.topologyId ?? null,
+        topology_id: options.filterExpression ? null : options.topologyId ?? null,
         geometry_hash: options.geometryHash ?? null,
         internal_coordinate_hash: options.internalCoordinateHash ?? null,
         canonicalization_version: options.canonicalizationVersion ?? null,
@@ -1024,7 +1032,7 @@ export const api = {
         imaginary_frequency_status: options.imaginaryFrequencyStatus ?? null,
         minimum_atom_count: options.minimumAtomCount ?? null,
         maximum_atom_count: options.maximumAtomCount ?? null,
-        filter_expression: options.filterExpression ? JSON.stringify(options.filterExpression) : null,
+        filter_expression: geometryFilterExpression(options),
         sort_by: options.sortBy ?? "default",
         sort_direction: options.sortDirection ?? "asc",
         limit: options.limit ?? 50,
@@ -1038,6 +1046,12 @@ export const api = {
       { geometry_id: id, project_id: options.projectId ?? null },
       signal,
     ),
+  topologies: (options: import("./topologyQuery").TopologyRequest, signal?: AbortSignal) => {
+    const { scope, filterExpression, ...body } = options;
+    return requestJson<Page<TopologyCatalogItem>>(workspaceUrl("topologies", scope ?? ""), {
+      ...body, filter_expression: filterExpression && JSON.stringify(filterExpression),
+    }, signal);
+  },
   topology: (id: string, options: { projectId?: string } = {}, signal?: AbortSignal) =>
     requestJson<MolecularTopologyDetail | null>(
       "/api/molecular_topology_detail_query_service/get_topology",

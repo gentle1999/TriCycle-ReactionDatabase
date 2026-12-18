@@ -10,7 +10,8 @@ export interface Page<T> {
   page: PageInfo;
 }
 
-export interface MolecularTopologyDetail {
+export interface MolecularTopologySummary {
+  project_id: string;
   id: string;
   formula_id: string;
   hill_formula: string;
@@ -36,7 +37,15 @@ export interface MolecularTopologyDetail {
   hbd_count: number | null;
   ring_count: number | null;
   scaffold_smiles: string | null;
+}
+
+export interface TopologyCatalogItem extends MolecularTopologySummary {
   geometry_count: number;
+  thermodynamic_geometry_count: number;
+  conformer_count: number;
+}
+
+export interface MolecularTopologyDetail extends TopologyCatalogItem {
   logical_reaction_count: number;
   derivation_count: number;
 }

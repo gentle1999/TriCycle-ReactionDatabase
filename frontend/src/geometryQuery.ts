@@ -1,3 +1,5 @@
+import type { StructureExpression, StructureFieldOption } from "./structureQuery";
+import { ui } from "@/i18n";
 export type GeometryQueryField =
   | "topology_id"
   | "geometry_hash"
@@ -15,12 +17,11 @@ export type GeometryQueryField =
 
 export type GeometryImaginaryFrequencyStatus = "present" | "absent" | "unavailable" | "transition_state";
 
-export type GeometrySortBy =
-  | "default"
-  | "similarity"
-  | "created_at"
-  | "atom_count"
-  | "calculation_count";
+export const GEOMETRY_SORT_FIELDS = [
+  "default", "similarity", "created_at", "atom_count", "calculation_count",
+] as const;
+
+export type GeometrySortBy = typeof GEOMETRY_SORT_FIELDS[number];
 
 export interface GeometrySort {
   sortBy: GeometrySortBy;
@@ -47,49 +48,21 @@ export interface GeometryQueryFilters {
   filterExpression?: GeometryQueryExpression;
 }
 
-export interface GeometryQueryCondition {
-  id: number;
-  field: GeometryQueryField;
-  value: string;
-  molfile: string;
-  negated: boolean;
-}
-
-export type GeometryQueryLogicalOperator = "and" | "or";
-
-export interface GeometryQueryExpressionCondition {
-  field: GeometryQueryField;
-  value: string | number | true;
-  negated?: boolean;
-}
-
-export interface GeometryQueryExpression {
-  operator: GeometryQueryLogicalOperator;
-  conditions: GeometryQueryExpressionCondition[];
-}
-
-export interface GeometryQueryFieldOption {
-  value: GeometryQueryField;
-  label: string;
-  kind: "text" | "integer" | "boolean" | "status" | "smiles" | "mol_block" | "smarts";
-}
+export type GeometryQueryExpression = StructureExpression<GeometryQueryField>;
+export type GeometryQueryFieldOption = StructureFieldOption<GeometryQueryField>;
 
 export const geometryQueryFieldOptions: GeometryQueryFieldOption[] = [
-  { value: "topology_id", label: "拓扑 ID", kind: "text" },
-  { value: "geometry_hash", label: "Geometry hash", kind: "text" },
-  { value: "internal_coordinate_hash", label: "内部坐标 hash", kind: "text" },
-  { value: "canonicalization_version", label: "规范化版本", kind: "text" },
-  { value: "topology_derivation_id", label: "拓扑派生 ID", kind: "text" },
-  { value: "reaction_node_role", label: "反应节点角色", kind: "text" },
-  { value: "topology_smiles", label: "拓扑 SMILES", kind: "smiles" },
-  { value: "topology_mol_block", label: "拓扑 MOL Block", kind: "mol_block" },
-  { value: "topology_smarts", label: "拓扑 SMARTS", kind: "smarts" },
-  { value: "thermodynamic_only", label: "热力学属性", kind: "boolean" },
-  { value: "imaginary_frequency_status", label: "虚频状态", kind: "status" },
-  { value: "minimum_atom_count", label: "最小原子数", kind: "integer" },
-  { value: "maximum_atom_count", label: "最大原子数", kind: "integer" },
+  { value: "topology_id", get label() { return ui("topologyId"); }, kind: "text" },
+  { value: "geometry_hash", get label() { return ui("geometryHash"); }, kind: "text" },
+  { value: "internal_coordinate_hash", get label() { return ui("internalCoordinateHash"); }, kind: "text" },
+  { value: "canonicalization_version", get label() { return ui("normalizationVersion"); }, kind: "text" },
+  { value: "topology_derivation_id", get label() { return ui("topologyDerivationId"); }, kind: "text" },
+  { value: "reaction_node_role", get label() { return ui("reactionNodeRole"); }, kind: "text" },
+  { value: "topology_smiles", get label() { return ui("topologySmiles"); }, kind: "smiles" },
+  { value: "topology_mol_block", get label() { return ui("topologyMolBlock"); }, kind: "mol_block" },
+  { value: "topology_smarts", get label() { return ui("topologySmarts"); }, kind: "smarts" },
+  { value: "thermodynamic_only", get label() { return ui("thermodynamicData"); }, kind: "boolean" },
+  { value: "imaginary_frequency_status", get label() { return ui("imaginaryFrequencyStatus"); }, kind: "status" },
+  { value: "minimum_atom_count", get label() { return ui("minimumAtomCount"); }, kind: "integer", min: 1 },
+  { value: "maximum_atom_count", get label() { return ui("maximumAtomCount"); }, kind: "integer", min: 1 },
 ];
-
-export function geometryQueryFieldOption(field: GeometryQueryField): GeometryQueryFieldOption {
-  return geometryQueryFieldOptions.find((option) => option.value === field) ?? geometryQueryFieldOptions[0];
-}

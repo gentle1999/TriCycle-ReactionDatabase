@@ -18,7 +18,7 @@ export const scopeDetails: Record<string, { catalog: string; resource: string; p
   "artifact-detail": { catalog: "artifacts", resource: "artifacts", param: "artifactId" },
   "calculation-detail": { catalog: "artifacts", resource: "frames", param: "frameId" },
   "geometry-detail": { catalog: "geometries", resource: "geometries", param: "geometryId" },
-  "topology-detail": { catalog: "geometries", resource: "topologies", param: "topologyId" },
+  "topology-detail": { catalog: "topologies", resource: "topologies", param: "topologyId" },
   "reaction-detail": { catalog: "reactions", resource: "reactions", param: "logicalReactionId" },
   "mapped-reaction-detail": { catalog: "reactions", resource: "mapped-reactions", param: "mappedReactionId" },
 };

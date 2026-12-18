@@ -1,5 +1,4 @@
 import { computed, type Ref } from "vue";
-import { useQuery } from "@tanstack/vue-query";
 
 import type { CatalogScope } from "@/browseScope";
 import { api } from "@/api";
@@ -37,34 +36,37 @@ function fetchGeometryPage(
   );
 }
 
-export function useGeometryQueries(
-  projectId: Ref<string | null>,
-  geometryId: Ref<string | null>,
-  offset: Ref<number>,
-  pageSize: Ref<number>,
-  sort: Ref<GeometrySort>,
-  topologySmiles: Ref<string> = computed(() => ""),
-  advancedFilters: Ref<GeometryQueryFilters | null> = computed(() => null),
-  thermodynamicOnly: Ref<boolean> = computed(() => true),
-  scope: Ref<CatalogScope | null> = computed(() => null),
-  showTopologies: Ref<boolean> = computed(() => false),
-) {
-  const catalogProjectId = computed(() => scope.value ? undefined : projectId.value ?? undefined);
+export function useGeometryQueries({
+  projectId, topologyId, scope, offset, pageSize, sort, topologySmiles, advancedFilters, thermodynamicOnly, disabled,
+}: {
+  projectId: Ref<string | null>;
+  topologyId: Ref<string | undefined>;
+  scope: Ref<CatalogScope | null>;
+  offset: Ref<number>;
+  pageSize: Ref<number>;
+  sort: Ref<GeometrySort>;
+  topologySmiles: Ref<string>;
+  advancedFilters: Ref<GeometryQueryFilters | null>;
+  thermodynamicOnly: Ref<boolean>;
+  disabled: Ref<boolean>;
+}) {
   const activeFilters = computed<GeometryQueryFilters>(() => {
-    if (advancedFilters.value) {
-      return { ...advancedFilters.value, projectId: catalogProjectId.value };
-    }
+    const constraints = {
+      projectId: scope.value ? undefined : projectId.value ?? undefined,
+      topologyId: topologyId.value,
+    };
+    if (advancedFilters.value) return { ...advancedFilters.value, ...constraints };
     const smiles = topologySmiles.value.trim();
     return {
-      projectId: catalogProjectId.value,
+      ...constraints,
       similaritySmiles: smiles || undefined,
       similarityMetric: smiles ? "tanimoto" : undefined,
       thermodynamicOnly: thermodynamicOnly.value,
     };
   });
-  const list = usePaginatedQuery({
+  return usePaginatedQuery({
     queryKey: computed(() => geometryPageQueryKey(activeFilters.value, sort.value, pageSize.value, offset.value, scope.value?.key)),
-    enabled: computed(() => !showTopologies.value && (scope.value !== null || projectId.value !== null)),
+    enabled: computed(() => !disabled.value && (scope.value !== null || projectId.value !== null)),
     prefetchRadius: scope.value ? 0 : undefined,
     offset,
     fetchPage: (pageOffset, signal) =>
@@ -72,18 +74,4 @@ export function useGeometryQueries(
     queryKeyForOffset: (pageOffset) => geometryPageQueryKey(activeFilters.value, sort.value, pageSize.value, pageOffset, scope.value?.key),
     staleTime: 30_000,
   });
-
-  const detail = useQuery({
-    queryKey: computed(() => ["geometry", { projectId: projectId.value, geometryId: geometryId.value }]),
-    queryFn: ({ signal }) =>
-      api.geometry(
-        geometryId.value ?? "",
-        { projectId: projectId.value ?? undefined },
-        signal,
-      ),
-    enabled: computed(() => projectId.value !== null && geometryId.value !== null),
-    staleTime: 60_000,
-  });
-
-  return { list, detail };
 }

@@ -6,15 +6,17 @@ import { RouterLink, RouterView, type LocationQueryRaw, useRoute, useRouter } fr
 import WorkspaceSources from "@/components/WorkspaceSources.vue";
 import { api, apiUrl } from "@/api";
 import { frontendAppName, frontendBrandName, frontendTagline } from "@/branding";
+import { withoutCatalogFilters } from "@/catalogFilterUrl";
 import { useProjectContext } from "@/composables/useProjectContext";
 import { useSession } from "@/composables/useSession";
 import { refreshLocale, selectedLocale, supportedLocales } from "@/i18n";
+import { topologyCatalogQuery } from "@/topologyQuery";
 import { queryClient } from "@/queryClient";
 import { internalRedirect, withoutAccessState } from "@/routeAccessState";
 import type { HealthStatus } from "@/types";
 import { useI18n } from "vue-i18n";
 
-type ViewName = "reactions" | "artifacts" | "geometry" | "statistics" | "exports";
+type ViewName = "reactions" | "artifacts" | "topologies" | "geometry" | "statistics" | "exports";
 
 const route = useRoute();
 const router = useRouter();
@@ -40,7 +42,7 @@ const loggingOut = ref(false);
 let recoveringAccessState = false;
 const apiDocsUrl = apiUrl("/docs");
 const navigationQuery = computed(() => {
-  const query = withoutAccessState(route.query);
+  const query = withoutCatalogFilters(route.query);
   if (projectContext.browseScope.value) delete query.project_id;
   return query;
 });
@@ -48,25 +50,37 @@ const navigationQuery = computed(() => {
 const activeView = computed<ViewName>(() => {
   if (route.name === "artifacts" || route.name === "artifact-detail" || route.name === "uploads") return "artifacts";
   if (route.name === "geometries" || route.name === "geometry-detail") return "geometry";
-  if (route.name === "topology-detail" || route.name === "calculation-detail") return "geometry";
+  if (route.name === "topologies" || route.name === "topology-detail" || route.name === "topology-query-help") return "topologies";
+  if (route.name === "calculation-detail") return "geometry";
   if (route.name === "statistics") return "statistics";
   if (route.name === "exports") return "exports";
   return "reactions";
 });
 
+function keepsFilters(target: string): boolean {
+  return (target === "reactions" && ["reactions", "reaction-detail", "mapped-reaction-detail"].includes(String(route.name)))
+    || (target === "geometries" && ["geometries", "geometry-detail"].includes(String(route.name)))
+    || (target === "topologies" && ["topologies", "topology-detail", "topology-query-help"].includes(String(route.name)))
+    || (target === "statistics" && route.name === "statistics");
+}
+
 function queryForTarget(target: string): LocationQueryRaw {
-  const query: LocationQueryRaw = { ...navigationQuery.value };
-  const keepsCatalogPage = (target === "reactions" && activeView.value === "reactions")
+  if (target === "topologies" && keepsFilters(target)) return topologyCatalogQuery(route.query);
+  const query = keepsFilters(target) ? withoutAccessState(route.query) : { ...navigationQuery.value };
+  const keepsCatalogPage = keepsFilters(target)
     || (target === "artifacts" && activeView.value === "artifacts");
   if (projectContext.browseScope.value) {
     delete query.project_id;
     if (query.catalog) delete query.page;
     delete query.catalog;
     delete query.search;
-    if (target !== "reactions") delete query.da;
     delete query.batch;
   }
   if (!keepsCatalogPage) delete query.page;
+  if (!keepsCatalogPage) {
+    delete query.sort_by;
+    delete query.sort_direction;
+  }
   return query;
 }
 
@@ -74,6 +88,7 @@ const reactionsNavigationQuery = computed(() => queryForTarget("reactions"));
 
 const tabs = computed(() => [
   { id: "reactions" as const, label: t("app.navigation.reactions"), route: "reactions" },
+  { id: "topologies" as const, label: t("app.navigation.topologies"), route: "topologies" },
   { id: "geometry" as const, label: t("app.navigation.geometry"), route: "geometries" },
   { id: "artifacts" as const, label: t("app.navigation.artifacts"), route: "artifacts" },
   { id: "statistics" as const, label: t("app.navigation.statistics"), route: "statistics" },
@@ -94,7 +109,7 @@ async function refreshHealth(): Promise<void> {
 
 async function selectTab(view: ViewName): Promise<void> {
   const target = tabs.value.find((tab) => tab.id === view)?.route ?? "reactions";
-  await router.push({ name: target, query: queryForTarget(target) });
+  await router.push({ name: target, query: queryForTarget(target), hash: keepsFilters(target) ? route.hash : "" });
 }
 
 async function recoverRouteAfterSession(): Promise<void> {
@@ -124,8 +139,9 @@ async function refreshApplication(): Promise<void> {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ["catalog", "totals"] }),
       queryClient.invalidateQueries({ queryKey: ["catalog", "artifacts", { projectId }] }),
-      queryClient.invalidateQueries({ queryKey: ["catalog", "frames", { projectId }] }),
+      queryClient.invalidateQueries({ queryKey: ["catalog", "artifact-frames"] }),
       queryClient.invalidateQueries({ queryKey: ["catalog", "reactions", { projectId }] }),
+      queryClient.invalidateQueries({ queryKey: ["catalog", "topologies"] }),
       queryClient.invalidateQueries({ queryKey: ["geometries"] }),
       queryClient.invalidateQueries({ queryKey: ["thermodynamic-statistics", { projectId }] }),
     ]);
@@ -158,7 +174,7 @@ watch(
 <template>
   <div class="app-shell">
     <header class="topbar">
-      <RouterLink class="brand" :to="{ name: 'reactions', query: reactionsNavigationQuery }" :aria-label="`${frontendAppName}${t('app.navigation.reactions')}`">
+      <RouterLink class="brand" :to="{ name: 'reactions', query: reactionsNavigationQuery, hash: keepsFilters('reactions') ? route.hash : '' }" :aria-label="`${frontendAppName}${t('app.navigation.reactions')}`">
         <span class="brand-mark" aria-hidden="true"><Database :size="21" /></span>
         <span>
           <strong>{{ frontendAppName }}</strong>

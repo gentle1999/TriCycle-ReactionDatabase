@@ -5,9 +5,14 @@ export const REACTION_PAGE_SIZE_MAX = configuredInteger(import.meta.env.VITE_REA
 export const CATALOG_PAGE_SIZE_MAX = configuredInteger(import.meta.env.VITE_CATALOG_PAGE_SIZE_MAX, 500, 1);
 export const DEFAULT_REACTION_PAGE_SIZE = configuredInteger(import.meta.env.VITE_DEFAULT_REACTION_PAGE_SIZE, 12, 1);
 export const DEFAULT_CATALOG_PAGE_SIZE = configuredInteger(import.meta.env.VITE_DEFAULT_CATALOG_PAGE_SIZE, 50, 1);
+export const DEFAULT_TOPOLOGY_CARD_PAGE_SIZE = 3;
+export const TOPOLOGY_CARD_PAGE_SIZE_MAX = 6;
 
 export const REACTION_PAGE_SIZE_STORAGE_KEY = "tricycle.pagination.reactions";
+export const TOPOLOGY_PAGE_SIZE_STORAGE_KEY = "tricycle.pagination.topologies";
 export const GEOMETRY_PAGE_SIZE_STORAGE_KEY = "tricycle.pagination.geometries";
+export const TOPOLOGY_GEOMETRY_PAGE_SIZE_STORAGE_KEY = "tricycle.pagination.topology-geometries";
+export const TOPOLOGY_REACTION_PAGE_SIZE_STORAGE_KEY = "tricycle.pagination.topology-reactions";
 export const ARTIFACT_PAGE_SIZE_STORAGE_KEY = "tricycle.pagination.artifacts";
 
 function boundedFallback(fallback: number, max: number): number {

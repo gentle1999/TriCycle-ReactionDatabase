@@ -1486,8 +1486,7 @@ main {
   border-right: 1px solid var(--line-strong);
 }
 
-.panel-heading h1,
-.table-toolbar h1 {
+.panel-heading h1 {
   margin: 4px 0 17px;
   font-size: 25px;
   line-height: 1.1;
@@ -1540,6 +1539,7 @@ main {
   transform: translateY(-50%);
 }
 
+.geometry-filter-form .search-field.is-validation-idle input { padding-right: 8px; }
 .search-field.is-validation-invalid input { border-color: var(--danger); }
 
 .select-field select {
@@ -2181,22 +2181,6 @@ canvas.ChemDoodleWebComponent {
   color: var(--ink-soft);
 }
 
-.table-view {
-  padding-top: 28px;
-}
-
-.table-toolbar {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 24px;
-  margin-bottom: 16px;
-}
-
-.table-toolbar h1 {
-  margin-bottom: 0;
-}
-
 .upload-controls {
   display: flex;
   align-items: center;
@@ -2258,16 +2242,6 @@ canvas.ChemDoodleWebComponent {
   color: var(--teal);
   background: var(--teal-soft);
   border-color: var(--teal);
-}
-
-.filter-row {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-
-.filter-row .select-field {
-  width: 160px;
 }
 
 .data-table-wrap {
@@ -2392,14 +2366,6 @@ table.data-table {
 .data-table td code {
   color: var(--ink-soft);
   font-size: 9px;
-}
-
-.clickable-row {
-  cursor: pointer;
-}
-
-.clickable-row:hover {
-  background: #f5f7f4;
 }
 
 .table-actions,
@@ -3833,34 +3799,6 @@ table.data-table {
     white-space: nowrap;
   }
 
-  .table-view {
-    padding-top: 22px;
-  }
-
-  .table-toolbar {
-    display: block;
-  }
-
-  .filter-row,
-  .table-toolbar > .search-field,
-  .table-toolbar > .upload-controls {
-    width: 100%;
-    margin-top: 13px;
-  }
-
-  .table-toolbar > .upload-controls select {
-    min-width: 0;
-    flex: 1;
-  }
-
-  .filter-row .search-field {
-    flex: 1;
-  }
-
-  .filter-row .select-field {
-    width: 130px;
-  }
-
   .data-table-wrap {
     margin-right: -14px;
     border-right: 0;
@@ -3891,11 +3829,13 @@ table.data-table {
 }
 
 /* Catalog refresh: quiet result rows with a clear scientific reading order. */
-.workspace-main {
+.workspace-main,
+.entity-detail-page {
   max-width: 1800px;
 }
 
 .reaction-browser,
+.topology-browser,
 .geometry-browser,
 .artifact-browser {
   min-width: 0;
@@ -3905,6 +3845,7 @@ table.data-table {
 }
 
 .reaction-filter-sidebar,
+.topology-filter-sidebar,
 .geometry-filter-sidebar,
 .artifact-filter-sidebar {
   min-width: 0;
@@ -3913,6 +3854,7 @@ table.data-table {
 }
 
 .reaction-filter-sidebar .panel-heading p,
+.topology-filter-sidebar .panel-heading p,
 .geometry-filter-sidebar .panel-heading p,
 .artifact-filter-sidebar .panel-heading p {
   margin: 0 0 22px;
@@ -4063,15 +4005,18 @@ table.data-table {
 }
 
 .reaction-results,
+.topology-results,
 .geometry-results,
 .artifact-results {
   min-width: 0;
   padding: 30px 0 52px 30px;
 }
 
+/* Reserve the same gap above tables and cards, even while a query is running. */
 .catalog-query-status-slot {
+  display: flex;
+  align-items: center;
   min-height: 38px;
-  padding-top: 8px;
 }
 
 .catalog-query-status {
@@ -5115,32 +5060,40 @@ table.data-table {
 .advanced-query-panel-enter-from,
 .advanced-query-panel-leave-to { opacity: 0; transform: translate(-50%, -48%) scale(.985); }
 
-.reaction-results-header,
-.geometry-results-header,
-.artifact-results-header {
+.catalog-results-header {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-end;
-  justify-content: space-between;
-  gap: 18px;
+  justify-content: flex-end;
+  gap: 12px;
   padding-bottom: 14px;
   border-bottom: 1px solid var(--line-strong);
 }
 
-.reaction-results-header h2,
-.geometry-results-header h2,
-.artifact-results-header h2 { margin: 5px 0 0; font-size: 22px; }
+.catalog-results-header h2 { margin: 5px 0 0; font-size: 22px; }
 
+/* Keep the title and sort fields together when pagination needs its own line. */
 .catalog-header-actions {
-  display: flex;
-  align-items: flex-end;
-  justify-content: flex-end;
-  gap: 12px;
+  display: contents;
+}
+
+.catalog-results-header > :first-child {
+  min-height: 48px;
+  margin-right: auto;
+}
+
+.catalog-header-actions .catalog-pagination {
+  margin-top: 0;
 }
 
 .catalog-sort-controls {
   display: grid;
   grid-template-columns: minmax(116px, 1fr) 72px;
   gap: 7px;
+}
+
+.catalog-sort-controls:lang(en) {
+  grid-template-columns: minmax(132px, 1fr) 104px;
 }
 
 .catalog-sort-controls label {
@@ -5967,7 +5920,85 @@ table.data-table {
     display: none;
   }
 }
-.geometry-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 14px; padding-top: 16px; }
+.topology-options { min-width: 0; color: var(--ink-soft); font-size: 11px; }
+.topology-options summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  list-style: none;
+  cursor: pointer;
+  padding: 4px 0;
+}
+.topology-options summary::-webkit-details-marker { display: none; }
+.topology-options summary span + span { margin-left: auto; text-align: right; color: var(--ink); }
+.topology-options summary svg { flex-shrink: 0; }
+.topology-options[open] summary svg { transform: rotate(180deg); }
+.topology-form {
+  margin-top: 8px;
+  display: grid;
+  gap: 14px;
+  grid-template-columns: minmax(0, 1fr);
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+.topology-form label:not(.topology-check) { display: grid; gap: 5px; min-width: 0; }
+.topology-form input[type=number], .topology-form select {
+  width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 7px;
+  border-radius: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+}
+.topology-check { display: flex; gap: 8px; align-items: center; }
+.topology-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 8px; }
+.topology-card { position: relative; height: 100%; }
+.topology-card img {
+  display: block;
+  width: 100%;
+  height: 210px;
+  padding: 10px;
+  object-fit: contain;
+  background: #f8faf7;
+  border-bottom: 1px solid var(--line);
+}
+.topology-card .geometry-card-title strong { margin-right: 10px; font-size: 13px; }
+.topology-card .geometry-card-facts { padding-bottom: 0; }
+.topology-facts-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 7px 13px;
+}
+.topology-facts-grid > div {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 3px;
+  min-width: 0;
+  padding: 7px 9px;
+}
+.topology-card .topology-facts-grid > div:nth-child(odd) { padding-left: 0; }
+.topology-card .topology-facts-grid > div:nth-child(even) { padding-right: 0; border-left: 1px solid var(--line); }
+.topology-card .topology-facts-grid > div:nth-child(n + 3) { border-top: 1px solid var(--line); }
+.topology-facts-grid dt { color: var(--ink-soft); font-size: 10px; overflow-wrap: anywhere; }
+.topology-facts-grid dd { margin: 0; font: 600 12px/1.2 var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.topology-count dd { font-size: 15px; }
+.topology-count.has-thermo dd { color: var(--teal); }
+:lang(en).topology-card .topology-facts-grid > div { flex-direction: column; }
+@media (max-width: 600px) {
+  .topology-card img { height: 146px; padding: 6px; }
+  .topology-card .topology-facts-grid { margin: 6px 9px; }
+  .topology-card .topology-facts-grid > div { flex-direction: column; padding: 5px; }
+  .topology-card .topology-facts-grid dt { font-size: 9px; }
+}
+@media (max-width: 370px) {
+  .topology-results .geometry-card-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
+.geometry-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr)); gap: 14px; }
 
 .geometry-card-grid > .geometry-card-shell {
   width: 100%;
@@ -6020,8 +6051,6 @@ a.geometry-card { text-decoration: none; }
 }
 
 .geometry-detail-page-content {
-  max-width: 900px;
-  margin: 0 auto;
   padding: 28px 0 52px;
 }
 
@@ -6220,17 +6249,25 @@ a.geometry-card { text-decoration: none; }
 
 @media (max-width: 900px) {
   .reaction-browser,
+  .topology-browser,
   .geometry-browser,
   .artifact-browser { grid-template-columns: 1fr; }
-  .reaction-results-header,
-  .geometry-results-header,
-  .artifact-results-header { align-items: flex-start; flex-direction: column; }
-  .catalog-header-actions { width: 100%; flex-wrap: wrap; justify-content: space-between; }
+  .catalog-results-header { align-items: flex-start; flex-direction: column; }
+  .catalog-header-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 12px;
+    width: 100%;
+  }
   .catalog-sort-controls { flex: 1 1 260px; }
   .reaction-filter-sidebar,
+  .topology-filter-sidebar,
   .geometry-filter-sidebar,
   .artifact-filter-sidebar { padding: 20px 0; border-right: 0; border-bottom: 1px solid var(--line-strong); }
   .reaction-results,
+  .topology-results,
   .geometry-results,
   .artifact-results { padding: 22px 0 40px; }
   .artifact-frames-content { grid-template-columns: 1fr; }
@@ -6267,7 +6304,7 @@ a.geometry-card { text-decoration: none; }
   .reaction-card-footer { padding: 9px 13px 11px; }
   .reaction-card-footer code { flex-basis: 100%; margin-left: 0; }
   .mapped-reaction-expansion { margin-top: 0; padding: 17px 0 25px; border-top-width: 2px; }
-  .thermo-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .thermo-metrics { grid-template-columns: repeat(auto-fit, minmax(min(100%, max(50%, 128px)), 1fr)); }
   .thermo-metrics > div:nth-child(odd) { border-left: 0; }
   .thermo-metrics > div:nth-child(n + 3) { border-top: 1px solid var(--line); }
   .thermo-runtime-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -6277,10 +6314,20 @@ a.geometry-card { text-decoration: none; }
   .reaction-potential-energy-header { align-items: start; flex-direction: column; gap: 6px; }
   .reaction-potential-energy-context { max-width: 100%; text-align: left; }
   .reaction-potential-energy-echart { height: 320px; }
-  .reaction-potential-energy-metrics { grid-template-columns: 1fr; }
+  .potential-profile-options { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .reaction-potential-energy-metrics dl,
+  .reaction-potential-energy-metrics dl.with-profile { grid-template-columns: 1fr; }
   .reaction-potential-energy-metrics div,
   .reaction-potential-energy-metrics div:first-child { border-left: 0; border-top: 1px solid var(--line); }
   .reaction-potential-energy-metrics div:first-child { border-top: 0; }
+  .reaction-potential-energy-metrics dl > div {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+  }
+  .reaction-potential-energy-metrics dd { font-size: 13px; }
   .geometry-filter-form { grid-template-columns: 1fr; }
   .geometry-filter-form > .filter-actions { align-self: auto; }
   .geometry-filter-form .filter-actions,
@@ -6344,15 +6391,6 @@ a.geometry-card { text-decoration: none; }
 
   .metrics-band span {
     min-height: 24px;
-  }
-
-  .filter-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 118px;
-  }
-
-  .filter-row .select-field {
-    width: 118px;
   }
 
   .array-list-row {
@@ -6426,7 +6464,24 @@ a.geometry-card { text-decoration: none; }
   white-space: nowrap;
 }
 
+.profile-level-filter {
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  margin-top: 12px;
+}
+
+.profile-level-filter select {
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+.analytics-filter-options .profile-level-filter {
+  width: min(100%, 340px);
+  margin-top: 0;
+}
+
 .analytics-filter-options {
+  flex-wrap: wrap;
   min-height: 46px;
   display: flex;
   align-items: center;
@@ -6661,8 +6716,6 @@ a.geometry-card { text-decoration: none; }
 }
 
 .entity-detail-page {
-  width: min(1180px, calc(100% - 48px));
-  margin: 0 auto;
   padding-bottom: 68px;
 }
 
@@ -6754,8 +6807,6 @@ a.geometry-card { text-decoration: none; }
 }
 
 .frame-detail-page-content {
-  max-width: 900px;
-  margin: 0 auto;
   padding: 28px 0;
 }
 
@@ -6803,6 +6854,14 @@ a.geometry-card { text-decoration: none; }
   font-size: 10px;
   overflow-wrap: anywhere;
 }
+
+.file-protocols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(340px, 100%), 1fr));
+  gap: 20px;
+}
+.file-protocols h3 { font-size: 13px; margin: 0 0 10px; overflow-wrap: anywhere; }
+.file-protocols article { min-width: 0; }
 
 .artifact-detail-facts {
   margin: 0;
@@ -7019,75 +7078,30 @@ a.geometry-card { text-decoration: none; }
   overflow-wrap: anywhere;
 }
 
-.topology-primary-facts {
+.topology-facts-panel .topology-facts-grid,
+.entity-count-band {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 0;
-  border-bottom: 1px solid var(--line);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
-
-.topology-primary-facts > div {
-  min-width: 0;
-  padding: 12px 10px 12px 0;
-}
-
-.topology-primary-facts dt,
-.topology-primary-facts dd {
-  margin: 0;
-}
-
-.topology-primary-facts dt {
-  color: var(--ink-soft);
-  font-size: 9px;
-}
-
-.topology-primary-facts dd {
-  margin-top: 5px;
-  overflow: hidden;
-  font-family: var(--mono);
-  font-size: 11px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
+.topology-facts-panel .topology-facts-grid { margin: 12px 0; }
+.topology-facts-panel .topology-facts-grid > div { flex-direction: column; padding: 10px; }
+.topology-facts-panel .topology-facts-grid dd { font-size: 13px; }
 
 .topology-descriptors {
   margin-top: 12px;
 }
 
-.entity-count-band {
-  min-height: 88px;
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  align-items: center;
-  border-top: 1px solid var(--line-strong);
-  border-bottom: 1px solid var(--line-strong);
-}
-
 .entity-count-band > div {
-  padding: 0 24px;
-  border-left: 1px solid var(--line);
+  display: grid;
+  align-content: space-between;
+  gap: 5px;
+  padding: 12px;
 }
-
-.entity-count-band > div:first-child {
-  padding-left: 0;
-  border-left: 0;
-}
-
-.entity-count-band span,
-.entity-count-band strong {
-  display: block;
-}
-
-.entity-count-band span {
-  color: var(--ink-soft);
-  font-size: 9px;
-}
-
-.entity-count-band strong {
-  margin-top: 5px;
-  font-family: var(--mono);
-  font-size: 18px;
-}
+.topology-facts-panel .topology-facts-grid > div:not(:nth-child(4n + 1)),
+.entity-count-band > div:not(:first-child) { border-left: 1px solid var(--line); }
+.topology-facts-panel .topology-facts-grid > div:nth-child(n + 5) { border-top: 1px solid var(--line); }
+.entity-count-band span { color: var(--ink-soft); font-size: 11px; }
+.entity-count-band strong { font: 600 18px var(--mono); }
 
 .entity-related-section {
   padding-top: 32px;
@@ -7118,11 +7132,18 @@ a.geometry-card { text-decoration: none; }
   padding: 24px 0;
 }
 
-.topology-geometry-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-  padding-top: 16px;
+.related-geometry-browser {
+  min-height: 0;
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.related-geometry-browser .panel-heading h2 {
+  margin: 4px 0 12px;
+  font-size: 18px;
+}
+
+.entity-related-section > .reaction-card-list {
+  margin-top: 16px;
 }
 
 .topology-reaction-list {
@@ -7175,6 +7196,15 @@ a.geometry-card { text-decoration: none; }
   position: relative;
   min-width: 0;
 }
+
+.frame-list-item.is-selectable {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+}
+.frame-list-item.is-selectable input { margin-left: 6px; }
+.artifact-detail-section-header:has(.artifact-bulk-actions) { flex-wrap: wrap; }
 
 .frame-list-item .frame-list-row {
   padding-right: 42px;
@@ -7278,10 +7308,6 @@ a.geometry-card { text-decoration: none; }
   .topology-overview {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  .topology-geometry-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
 }
 
 @media (max-width: 620px) {
@@ -7291,10 +7317,6 @@ a.geometry-card { text-decoration: none; }
   .query-help-mark { width: 42px; height: 42px; }
   .query-help-list > div { grid-template-columns: 1fr; gap: 5px; }
   .query-help-logic-grid { grid-template-columns: 1fr; }
-
-  .entity-detail-page {
-    width: min(100% - 28px, 1180px);
-  }
 
   .artifact-detail-overview {
     grid-template-columns: minmax(0, 1fr);
@@ -7326,14 +7348,14 @@ a.geometry-card { text-decoration: none; }
     max-width: 132px;
   }
 
-  .topology-primary-facts,
-  .topology-geometry-grid {
-    grid-template-columns: minmax(0, 1fr);
+  .topology-facts-panel .topology-facts-grid,
+  .entity-count-band {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
-
-  .entity-count-band > div {
-    padding: 0 12px;
-  }
+  .topology-facts-panel .topology-facts-grid > div:nth-child(odd),
+  .entity-count-band > div:nth-child(odd) { border-left: 0; }
+  .topology-facts-panel .topology-facts-grid > div:nth-child(n + 3),
+  .entity-count-band > div:nth-child(n + 3) { border-top: 1px solid var(--line); }
 
   .topology-reaction-list > a {
     grid-template-columns: minmax(0, 1fr) 16px;
