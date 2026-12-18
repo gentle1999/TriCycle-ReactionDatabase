@@ -11,6 +11,8 @@ from molop.structure.ts_analysis import most_frequent_topology, sample_vibration
 from openbabel import openbabel as ob  # type: ignore[import-untyped]
 from rdkit import Chem
 
+from tricycle_reaction_db.ingestion.molop import reconstruct_in_source_axes
+
 ENDPOINT_PROVENANCE_PROP = "_tricycle_ts_endpoint_provenance"
 
 
@@ -34,7 +36,7 @@ def strict_side_endpoint(frame: Any, signed_direction: int) -> Chem.Mol:
     candidates = []
     for amplitude in sample_vibration_amplitudes(0.6, 1.4, 8, "harmonic_potential"):
         for molecule in frame.ts_vibration(ratio=-signed_direction * float(amplitude), steps=1):
-            graph = molecule.rdmol
+            graph = reconstruct_in_source_axes(molecule)
             if (
                 graph is not None
                 and getattr(molecule, "topology_reconstruction_status", None)

@@ -1,3 +1,5 @@
+from xml.etree import ElementTree
+
 import pytest
 from httpx import ASGITransport, AsyncClient
 from rdkit import Chem
@@ -25,6 +27,28 @@ def test_rdkit_depiction_returns_svg_without_mutating_molecule() -> None:
     assert "<svg" in svg
     assert "bond-" in svg
     assert Chem.MolToSmiles(molecule) == original_smiles
+
+
+def test_topology_svg_preserves_bridgehead_nitrogen_wedges() -> None:
+    # Keep the bridgehead tags as they are stored in the topology graph.
+    molecule = Chem.MolFromSmiles("C1=C[N@@]2O[N@]1CC2", sanitize=False)
+    molecule.UpdatePropertyCache()
+    Chem.GetSymmSSSR(molecule)
+    molecule = Chem.AddHs(molecule)
+
+    svg = ElementTree.fromstring(draw_molecule_svg(molecule))
+    paths = svg.findall("{*}path")
+    for bond_index in range(molecule.GetNumBonds()):
+        assert any(f"bond-{bond_index}" in p.get("class", "").split() for p in paths)
+    # Each nitrogen must have a filled wedge, not just a plain line to carbon.
+    for nitrogen in (2, 4):
+        assert any(
+            f"atom-{nitrogen}" in p.get("class", "").split()
+            and "bond-" in p.get("class", "")
+            and p.get("d", "").endswith("Z")
+            and "fill:none" not in p.get("style", "")
+            for p in paths
+        )
 
 
 def test_rdkit_molfile_has_2d_coordinates_without_mutating_molecule() -> None:

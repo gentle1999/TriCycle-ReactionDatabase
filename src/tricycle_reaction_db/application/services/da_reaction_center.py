@@ -1,19 +1,47 @@
 """Diels–Alder substructure matches with conserved atom correspondence across endpoints."""
 
 from functools import lru_cache
-from typing import Any
 
 from rdkit import Chem
-from sqlalchemy import select
-from sqlmodel import col
-
-from tricycle_reaction_db.db.models import MappedReaction
 
 # Traverse the newly formed ring from the dienophile to the diene termini.
-_RING = {
-    "alkene": Chem.MolFromSmarts("[#6,#7]1-[#6,#7]-[#6,#7]-[#6,#7]=[#6,#7]-[#6,#7]-1"),
-    "alkyne": Chem.MolFromSmarts("[#6]1=[#6]-[#6,#7]-[#6,#7]=[#6,#7]-[#6,#7]-1"),
-}
+_RINGS = (
+    ("alkene", Chem.MolFromSmarts("[#6,#7]1-[#6,#7]-[#6,#7]-[#6,#7]=[#6,#7]-[#6,#7]-1")),
+    ("alkyne", Chem.MolFromSmarts("[#6]1=[#6]-[#6,#7]-[#6,#7]=[#6,#7]-[#6,#7]-1")),
+    # Fused aromatic rings can delocalize the diene flanks or the new ring itself.
+    ("alkene", Chem.MolFromSmarts("[#6,#7]1-[#6,#7]-[#6,#7]:[#6,#7]=[#6,#7]:[#6,#7]-1")),
+    ("alkyne", Chem.MolFromSmarts("[#6]1:[#6]:[#6,#7]-,:[#6,#7]:[#6,#7]-,:[#6,#7]:1")),
+)
+_CHARGED_ALKYNE = Chem.MolFromSmarts("[S+;D2]=[C-;D2]-[C-;D2]=[S+;D2]")
+_NEUTRAL_ADDUCT = Chem.MolFromSmarts("[S+0;D2]-[C+0;D3]=[C+0;D3]-[S+0;D2]")
+
+
+def _sulfur_alkynes(
+    left: Chem.Mol, right: Chem.Mol, product_order: list[int]
+) -> set[tuple[int, int]]:
+    """Require the same four mapped atoms in both sulfur valence representations."""
+    charged = set(left.GetSubstructMatches(_CHARGED_ALKYNE, uniquify=False, maxMatches=0))
+    if not charged:
+        return set()
+    neutral = {
+        tuple(product_order[i] for i in match)
+        for match in right.GetSubstructMatches(_NEUTRAL_ADDUCT, uniquify=False, maxMatches=0)
+    }
+    return {(e, f) for _, e, f, _ in charged & neutral}
+
+
+def _only_two_new_bonds(left: Chem.Mol, right: Chem.Mol, product_order: list[int]) -> bool:
+    """Exclude additional bond formation or cleavage, including detached explicit H."""
+    if right.GetNumBonds() != left.GetNumBonds() + 2:
+        return False
+    added = 0
+    for index in range(right.GetNumBonds()):
+        bond = right.GetBondWithIdx(index)
+        i = product_order[bond.GetBeginAtomIdx()]
+        j = product_order[bond.GetEndAtomIdx()]
+        if left.GetBondBetweenAtoms(i, j) is None:
+            added += 1
+    return added == 2
 
 
 @lru_cache(maxsize=8192)
@@ -36,18 +64,23 @@ def has_da_center(smiles: str) -> bool:
     ):
         return False
     component = {i: n for n, frag in enumerate(Chem.GetMolFrags(left)) for i in frag}
-    for branch, pattern in _RING.items():
+    product_order = [atoms[number] for number in product_maps]
+    sulfur_alkynes = _sulfur_alkynes(left, right, product_order)
+    for branch, pattern in _RINGS:
         # Keep distinct traversals of symmetric rings; only the actual forming edges qualify.
         for ring in right.GetSubstructMatches(pattern, uniquify=False, maxMatches=0):
-            e, f, a, b, c, d = (atoms[product_maps[i]] for i in ring)
+            e, f, a, b, c, d = (product_order[i] for i in ring)
             if component[e] == component[a] or component[f] != component[e]:
                 continue
             if left.GetBondBetweenAtoms(f, a) or left.GetBondBetweenAtoms(d, e):
                 continue
             pi = left.GetBondBetweenAtoms(e, f)
-            if pi is None or pi.GetBondTypeAsDouble() not in (
-                (1.5, 2.0) if branch == "alkene" else (3.0,)
-            ):
+            if pi is None:
+                continue
+            order = pi.GetBondTypeAsDouble()
+            if branch == "alkene" and order not in (1.5, 2.0):
+                continue
+            if branch == "alkyne" and order != 3.0 and (e, f) not in sulfur_alkynes:
                 continue
             path = [left.GetBondBetweenAtoms(i, j) for i, j in ((a, b), (b, c), (c, d))]
             allowed_orders = ((1.5, 2.0), (1.0, 1.5), (1.5, 2.0))
@@ -55,12 +88,5 @@ def has_da_center(smiles: str) -> bool:
                 bond is not None and bond.GetBondTypeAsDouble() in allowed
                 for bond, allowed in zip(path, allowed_orders, strict=True)
             ):
-                return True
+                return _only_two_new_bonds(left, right, product_order)
     return False
-
-
-async def da_center_predicate(session: Any, visibility: Any) -> Any:
-    statement = select(col(MappedReaction.id), col(MappedReaction.mapped_reaction_smiles))
-    rows = await session.stream(statement.where(visibility))
-    ids = [rid async for rid, smiles in rows if smiles and has_da_center(smiles)]
-    return col(MappedReaction.id).in_(ids)

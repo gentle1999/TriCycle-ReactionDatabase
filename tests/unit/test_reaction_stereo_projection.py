@@ -8,7 +8,6 @@ from tricycle_reaction_db.application.services.reaction_stereo_projection import
 from tricycle_reaction_db.application.services.topology_abstraction import (
     StereoFeature,
     assigned_stereo_features,
-    clear_stereo_features,
 )
 from tricycle_reaction_db.core.chemistry_config import InversionLabileRule
 from tricycle_reaction_db.ingestion.normalization import normalize_topology_with_mapping
@@ -160,31 +159,30 @@ def test_aromatic_trivalent_sulfur_matches_chalcogen_rule() -> None:
     assert inversion_labile_atom_indices(molecule) == (("trivalent-chalcogen-cation", 0),)
 
 
-def test_sulfur_chirality_is_cleared_for_charge_separated_oxygen() -> None:
-    topology, topology_maps = _normalized_topology_with_source_maps(
-        "[CH3:1][S@+:2]([O-:3])[CH2:4][Cl:5]"
-    )
+def test_sulfinyl_chirality_is_protected_even_if_other_endpoint_is_labile() -> None:
+    for smiles in ("[CH3:1][S@+:2]([O-:3])[CH2:4][Cl:5]", "[CH3:1][S@:2](=[O:3])[CH2:4][Cl:5]"):
+        topology, maps = _normalized_topology_with_source_maps(smiles)
+        index = maps.index(2)
+        assert inversion_labile_atom_indices(topology.mol) == ()
+        assert StereoFeature("atom", index) in assigned_stereo_features(topology.mol)
+        assert stereo_features_to_clear_for_atom_maps(topology, maps, [2]) == ()
 
-    sulfur_index = next(
-        atom.GetIdx() for atom in topology.mol.GetAtoms() if atom.GetAtomicNum() == 16
-    )
-    assert inversion_labile_atom_indices(topology.mol) == (
-        ("trivalent-chalcogen-cation", sulfur_index),
-    )
-    assert StereoFeature("atom", sulfur_index) in assigned_stereo_features(topology.mol)
+    sulfonium = Chem.MolFromSmiles("C[S@+](CC)CCC")
+    assert inversion_labile_atom_indices(sulfonium) == (("trivalent-chalcogen-cation", 1),)
 
-    labile_maps = {
-        atom_map
-        for _rule_id, atom_map in inversion_labile_atom_map_numbers(
-            topology,
-            topology_maps,
-        )
-    }
-    selected = stereo_features_to_clear_for_atom_maps(
-        topology,
-        topology_maps,
-        labile_maps,
-    )
 
-    assert selected == (StereoFeature("atom", sulfur_index),)
-    assert assigned_stereo_features(clear_stereo_features(topology.mol, selected)) == ()
+def test_inversion_projection_protects_bridgeheads_even_when_other_side_is_labile():
+    from types import SimpleNamespace
+
+    from tricycle_reaction_db.ingestion.normalization import clear_inversion_labile_atom_chirality
+
+    parser = Chem.SmilesParserParams()
+    parser.sanitize = False
+    parser.removeHs = False
+    mol = Chem.MolFromSmiles("O=CC1=C[N@]2N=C[N@@]1[N@H]2", parser)
+    mol.UpdatePropertyCache(strict=False)
+    assert {index for _, index in inversion_labile_atom_indices(mol)} == {8}
+    cleaned = clear_inversion_labile_atom_chirality(mol)
+    assert {atom.GetIdx() for atom in cleaned.GetAtoms() if atom.GetChiralTag()} == {4, 7}
+    topology = SimpleNamespace(mol=cleaned, atom_count=cleaned.GetNumAtoms())
+    assert stereo_features_to_clear_for_atom_maps(topology, range(1, 10), [5, 8]) == ()

@@ -3,9 +3,11 @@
 from importlib.metadata import version
 from typing import Any, Literal
 
+import numpy as np
 from molgr.config import CONFIG as MOLGR_CONFIG
 from molop.config import molopconfig
 from molop.io.base_models.ChemFileFrame import BaseCalcFrame
+from molop.io.base_models.Molecule import Molecule
 from rdkit import Chem
 
 from tricycle_reaction_db.application.dtos.chemistry import (
@@ -15,6 +17,10 @@ from tricycle_reaction_db.core.units import ANGSTROM, magnitude_in
 from tricycle_reaction_db.ingestion.normalization import (
     normalize_molecule,
     normalize_molgr_stereochemistry,
+)
+from tricycle_reaction_db.ingestion.reconstruction_axes import (
+    AXES_POLICY,
+    reconstruction_coordinates,
 )
 
 MOLOP_VERSION = version("molop")
@@ -55,10 +61,54 @@ def configure_molecular_graph_reconstruction(*, allow_native_parallel: bool = Fa
     )
 
 
-def normalize_molop_frame(frame: BaseCalcFrame[Any]) -> NormalizedMoleculeRecord:
-    """Normalize one public MolOP frame without accessing parser-private state."""
+def reconstruct_in_source_axes(frame: Molecule) -> Chem.Mol | None:
+    """Infer a graph in canonical axes and return the original Cartesian conformer.
 
-    rdmol = frame.rdmol
+    Leave explicitly supplied bonds and failed reconstructions alone. Only the
+    detached XYZ passed to MolGR changes. MolOP's result hook keeps its cache,
+    electron labels, source permutation and reconstruction status consistent.
+    """
+    status = frame.topology_reconstruction_status
+    if status in {"provided", "failed", "suspicious_fallback"} or (
+        frame.bonds and status != "succeeded"
+    ):
+        supplied: Chem.Mol | None = frame.rdmol
+        return supplied
+    if status == "succeeded":
+        cached: Chem.Mol | None = frame.rdmol
+        if cached is not None and cached.HasProp("_tricycle_reconstruction_axes"):
+            return cached
+    original = np.asarray(magnitude_in(frame.coords, ANGSTROM), dtype=np.float64)
+    local = Molecule.from_coords(
+        frame.atom_symbols, reconstruction_coordinates(original), frame.charge, frame.multiplicity
+    )
+    local.topology_reconstruction_backend = frame.topology_reconstruction_backend
+    local.topology_reconstruction_failure_policy = frame.topology_reconstruction_failure_policy
+    local.topology_make_dative_bonds = frame.topology_make_dative_bonds
+    local.topology_make_stereochemistry = frame.topology_make_stereochemistry
+    graph: Chem.Mol | None = local.rdmol
+    if graph is not None:
+        if graph.GetNumConformers() != 1 or [
+            atom.GetAtomicNum()
+            for atom in graph.GetAtoms()  # type: ignore[no-untyped-call]
+        ] != list(frame.atoms):
+            raise ValueError("MolGR did not preserve the source atoms and conformer")
+        graph.GetConformer().SetPositions(original)
+        graph.SetProp("_tricycle_reconstruction_axes", AXES_POLICY)
+    frame.topology_reconstruction_backend = local.topology_reconstruction_backend
+    frame.topology_reconstruction_failure_policy = local.topology_reconstruction_failure_policy
+    frame.topology_make_dative_bonds = local.topology_make_dative_bonds
+    frame.topology_make_stereochemistry = local.topology_make_stereochemistry
+    frame.topology_reconstruction_config_sha256 = local.topology_reconstruction_config_sha256
+    frame.topology_reconstruction_diagnostics = local.topology_reconstruction_diagnostics
+    frame._apply_reconstruction_result(graph)
+    return graph
+
+
+def normalize_molop_frame(frame: BaseCalcFrame[Any]) -> NormalizedMoleculeRecord:
+    """Normalize a MolOP calculation frame while preserving observed coordinates."""
+
+    rdmol = reconstruct_in_source_axes(frame)
     if not isinstance(rdmol, Chem.Mol):
         raise ValueError("MolOP frame does not provide a reconstructed RDKit molecule")
     if [atom.GetAtomicNum() for atom in rdmol.GetAtoms()] != list(frame.atoms):  # type: ignore[no-untyped-call]
@@ -70,12 +120,12 @@ def normalize_molop_frame(frame: BaseCalcFrame[Any]) -> NormalizedMoleculeRecord
         "value",
         frame.topology_reconstruction_status,
     )
-    # MolGR has already perceived a trusted frame's stereochemistry. Keep its
-    # atom/bond markers authoritative through the ingestion boundary.
-    mol = normalize_molgr_stereochemistry(
-        rdmol, trust_source_stereochemistry=reconstruction_status != "suspicious_fallback"
-    )
     coordinates = magnitude_in(frame.coords, ANGSTROM)
+    mol = normalize_molgr_stereochemistry(
+        rdmol,
+        trust_source_stereochemistry=reconstruction_status != "suspicious_fallback",
+        source_coordinates=coordinates,
+    )
     reconstruction_backend = frame.topology_reconstruction_backend or "unknown"
     return normalize_molecule(
         mol,
@@ -89,6 +139,9 @@ def normalize_molop_frame(frame: BaseCalcFrame[Any]) -> NormalizedMoleculeRecord
             "molgr_backend": reconstruction_backend,
             "molgr_config_sha256": frame.topology_reconstruction_config_sha256,
             "molgr_status": reconstruction_status,
+            "reconstruction_axes": (
+                AXES_POLICY if rdmol.HasProp("_tricycle_reconstruction_axes") else "source"
+            ),
             "make_dative_bonds": frame.topology_make_dative_bonds,
             "qm_software": frame.qm_software,
             "qm_software_version": frame.qm_software_version,
@@ -100,4 +153,5 @@ __all__ = [
     "configure_molecular_graph_reconstruction",
     "MOLECULAR_GRAPH_RECONSTRUCTION_FAILURE_POLICY",
     "normalize_molop_frame",
+    "reconstruct_in_source_axes",
 ]

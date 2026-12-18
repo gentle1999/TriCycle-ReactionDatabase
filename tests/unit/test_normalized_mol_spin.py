@@ -58,6 +58,20 @@ def test_normalized_mol_retains_spin_while_smiles_round_trips(metal: str) -> Non
     assert molecule.GetAtomWithIdx(0).GetIntProp(METAL_SPIN) == 1
 
 
+def test_topology_total_combines_molgr_metal_spin_and_ordinary_radicals() -> None:
+    molecule = Chem.AddHs(Chem.MolFromSmiles("[Fe]<-N/C=C/F.[CH3]"))
+    metal = molecule.GetAtomWithIdx(0)
+    metal.SetIntProp(METAL_SPIN, 4)
+    metal.SetNumRadicalElectrons(0)
+    record = normalize_topology(
+        molecule,
+        add_hydrogens=False,
+        reconstruction_method="molgr/cpp",
+        reconstruction_version="test",
+    ).topology
+    assert record.radical_electron_count == 5
+
+
 def test_metal_spin_is_part_of_topology_identity_and_survives_atom_reordering() -> None:
     molecule = Chem.AddHs(Chem.MolFromSmiles("[Fe]<-N/C=C/F"))
 

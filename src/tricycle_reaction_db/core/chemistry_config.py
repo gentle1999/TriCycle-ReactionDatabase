@@ -52,7 +52,7 @@ class InversionLabileRule:
     atom_smarts: str
 
 
-INVERSION_STEREO_PROJECTION_POLICY_VERSION: Final[str] = "reaction-inversion-stereo-projection-v2"
+INVERSION_STEREO_PROJECTION_POLICY_VERSION: Final[str] = "reaction-inversion-stereo-projection-v5"
 
 # Keep this registry intentionally explicit.  Adding a new chemically
 # reversible centre must be a reviewed rule, rather than an accidental global

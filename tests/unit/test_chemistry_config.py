@@ -44,7 +44,7 @@ def test_chemistry_policy_values_have_one_source_of_truth() -> None:
 
 def test_inversion_rule_registry_is_immutable_and_explicit() -> None:
     assert isinstance(INVERSION_LABILE_RULES, tuple)
-    assert INVERSION_STEREO_PROJECTION_POLICY_VERSION == "reaction-inversion-stereo-projection-v2"
+    assert INVERSION_STEREO_PROJECTION_POLICY_VERSION == "reaction-inversion-stereo-projection-v5"
     assert tuple(rule.rule_id for rule in INVERSION_LABILE_RULES) == (
         "trivalent-chalcogen-cation",
         "neutral-trivalent-nitrogen-phosphorus-arsenic",

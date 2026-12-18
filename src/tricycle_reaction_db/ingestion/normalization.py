@@ -36,6 +36,7 @@ from tricycle_reaction_db.core.chemistry_config import (
     TOPOLOGY_SOURCE_ORDER_STEREO_IDENTITY_VERSION,
     TOPOLOGY_STEREO_AGNOSTIC_GRAPH_HASH_VERSION,
 )
+from tricycle_reaction_db.domain.bridgeheads import bridgehead_indices
 from tricycle_reaction_db.domain.enums import StereoStatus, TopologySanitizationStatus
 from tricycle_reaction_db.domain.explicit_hydrogens import require_explicit_hydrogens
 from tricycle_reaction_db.domain.formulas import element_count_vector_from_composition
@@ -46,6 +47,7 @@ from tricycle_reaction_db.domain.internal_coordinates import (
     internal_coordinates_from_cartesian,
     proper_rigid_alignment,
 )
+from tricycle_reaction_db.domain.inversion import is_sulfinyl_sulfur, protected_stereo_indices
 from tricycle_reaction_db.domain.mol_properties import (
     RADICAL_ELECTRONS_PROP,
     annotate_electronic_state,
@@ -212,6 +214,75 @@ def _inversion_labile_rule_query(atom_smarts: str) -> Chem.Mol:
     return query
 
 
+def _bridgehead_nitrogens(mol: Chem.Mol) -> list[Chem.Atom]:
+    """Find neutral, three-coordinate N atoms at the ends of ring bridges."""
+    candidates = [
+        atom
+        for atom in mol.GetAtoms()  # type: ignore[no-untyped-call]
+        if atom.GetAtomicNum() == 7
+        and atom.GetDegree() == 3
+        and atom.GetFormalCharge() == 0
+        and not atom.GetIsAromatic()
+        and all(bond.GetBondType() == Chem.BondType.SINGLE for bond in atom.GetBonds())
+    ]
+    indices = bridgehead_indices(mol, (atom.GetIdx() for atom in candidates))
+    return [atom for atom in candidates if atom.GetIdx() in indices]
+
+
+def assign_rigid_center_stereo(mol: Chem.Mol, coordinates: object) -> None:
+    """Recover pyramidal bridgehead N and unmarked sulfinyl S on the same endpoint."""
+    # The nitrogen configurations can distinguish otherwise equivalent
+    # ligands of a neighboring sulfinyl sulfur. Resolve them first.
+    _assign_pyramidal_stereo(mol, coordinates, _bridgehead_nitrogens(mol))
+    _assign_pyramidal_stereo(
+        mol,
+        coordinates,
+        [
+            atom
+            for atom in mol.GetAtoms()  # type: ignore[no-untyped-call]
+            if is_sulfinyl_sulfur(atom) and not atom.GetChiralTag()
+        ],
+    )
+
+
+def _assign_pyramidal_stereo(mol: Chem.Mol, coordinates: object, centers: list[Chem.Atom]) -> None:
+    if not centers:
+        return
+    xyz = np.asarray(coordinates, dtype=np.float64)
+    if xyz.shape != (mol.GetNumAtoms(), 3) or not np.isfinite(xyz).all():
+        raise ValueError("invalid coordinates for rigid center stereo")
+    # Map labels must not turn equivalent paths into distinct substituents.
+    probe = Chem.Mol(mol)
+    for center in centers:
+        probe.GetAtomWithIdx(center.GetIdx()).SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+    probe.UpdatePropertyCache(strict=False)
+    Chem.GetSymmSSSR(probe)
+    ranks = list(Chem.CanonicalRankAtoms(probe, breakTies=False, includeAtomMaps=False))
+    for atom in centers:
+        atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
+        neighbors = [neighbor.GetIdx() for neighbor in atom.GetNeighbors()]
+        if len({ranks[index] for index in neighbors}) != 3:
+            continue
+        # The lone pair is the fourth ligand. Use RDKit bond order so an odd
+        # permutation of the neighbors also inverts the tetrahedral tag.
+        vectors = xyz[neighbors] - xyz[atom.GetIdx()]
+        scale = float(np.prod(np.linalg.norm(vectors, axis=1)))
+        volume = float(np.linalg.det(vectors))
+        if abs(volume) <= 0.1 * scale:
+            continue  # A nearly planar center has no reliable handedness.
+        # A planar conjugation flag makes RDKit skip the parity adjustment
+        # during SMILES traversal, even with cleanStereo disabled.
+        if atom.GetAtomicNum() == 7:
+            atom.SetHybridization(Chem.HybridizationType.SP3)
+            for bond in atom.GetBonds():
+                bond.SetIsConjugated(False)
+        atom.SetChiralTag(
+            Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+            if volume > 0
+            else Chem.ChiralType.CHI_TETRAHEDRAL_CW
+        )
+
+
 def clear_inversion_labile_atom_chirality(mol: Chem.Mol) -> Chem.Mol:
     """Clear atom chirality at the configured inversion-labile centres.
 
@@ -243,6 +314,10 @@ def clear_inversion_labile_atom_chirality(mol: Chem.Mol) -> Chem.Mol:
             if query_atom.Match(atom)
         )
 
+    if any(cleaned.GetAtomWithIdx(index).GetChiralTag() for index in labile_atom_indices):
+        labile_atom_indices.difference_update(
+            protected_stereo_indices(cleaned, labile_atom_indices)
+        )
     for atom_index in labile_atom_indices:
         atom = cleaned.GetAtomWithIdx(atom_index)
         atom.SetChiralTag(Chem.ChiralType.CHI_UNSPECIFIED)
@@ -879,6 +954,7 @@ def infer_molgr_stereochemistry_from_3d(mol: Chem.Mol) -> Chem.Mol:
     # clearing it before AssignStereochemistryFrom3D would let the pass add it
     # back immediately.
     inferred = clear_inversion_labile_atom_chirality(inferred)
+    assign_rigid_center_stereo(inferred, inferred.GetConformer().GetPositions())
     _clear_nonstereogenic_double_bond_tags(inferred)
     _normalize_coordination_ring_stereo(inferred)
     inferred.SetBoolProp("_tricycle_molgr_stereo_normalized", True)
@@ -886,12 +962,17 @@ def infer_molgr_stereochemistry_from_3d(mol: Chem.Mol) -> Chem.Mol:
 
 
 def normalize_molgr_stereochemistry(
-    mol: Chem.Mol, *, trust_source_stereochemistry: bool = False
+    mol: Chem.Mol,
+    *,
+    trust_source_stereochemistry: bool = False,
+    source_coordinates: object | None = None,
 ) -> Chem.Mol:
     """Normalize a MolGR graph without letting projection become authority.
 
     MolOP frame graphs use ``trust_source_stereochemistry=True`` because MolGR
-    has already assigned their stereo. Other 3D inputs delegate to
+    has already assigned their stereo. Recover rigid center stereo
+    from the frame coordinates, using the same rule as displaced endpoints.
+    Other 3D inputs delegate to
     :func:`infer_molgr_stereochemistry_from_3d`, including displaced endpoints.
     Without a conformer, this function preserves existing MolGR stereo and
     accepts direction-only graph input for non-TS representations. Configured
@@ -905,6 +986,10 @@ def normalize_molgr_stereochemistry(
         # MolOP's frame.rdmol is already perceived by MolGR. Preserve its
         # source atom and bond stereo rather than running another 3D pass.
         mol = clear_inversion_labile_atom_chirality(mol)
+        if source_coordinates is None and _has_single_3d_conformer(mol):
+            source_coordinates = mol.GetConformer().GetPositions()
+        if source_coordinates is not None:
+            assign_rigid_center_stereo(mol, source_coordinates)
         mol.SetBoolProp("_tricycle_molgr_stereo_normalized", True)
         return mol
     if mol.HasProp("_tricycle_molgr_stereo_normalized"):
@@ -960,6 +1045,8 @@ def normalize_molgr_stereochemistry(
             bond.SetStereo(stereo)
     _clear_bond_directions(normalized)
     normalized = clear_inversion_labile_atom_chirality(normalized)
+    if source_coordinates is not None:
+        assign_rigid_center_stereo(normalized, source_coordinates)
     _clear_nonstereogenic_double_bond_tags(normalized)
     _normalize_coordination_ring_stereo(normalized)
     normalized.SetBoolProp("_tricycle_molgr_stereo_normalized", True)
@@ -1823,7 +1910,16 @@ def _canonical_isomeric_smiles_signature(smiles: str | None) -> str | None:
             for atom in molecule.GetAtoms():  # type: ignore[no-untyped-call]
                 # Atom maps identify source atoms, not molecular identity.
                 atom.SetAtomMapNum(0)
-            return serialize_molecule_smiles(molecule, all_hs_explicit=True)
+            # Sanitization can erase pyramidal bridgehead N and aromatic
+            # sulfinyl S tags. Never hash a projection that lost a center.
+            if sanitize and "N@" in smiles and _bridgehead_nitrogens(molecule):
+                continue
+            if not sanitize and any(tag in smiles for tag in ("N@", "S@", "s@")):
+                molecule = recover_smiles_double_bond_stereochemistry(molecule)
+            result = serialize_molecule_smiles(molecule, all_hs_explicit=True)
+            if result.count("s@") + result.count("S@") < smiles.count("s@") + smiles.count("S@"):
+                continue
+            return result
         except Exception:
             continue
     return None
@@ -2109,6 +2205,7 @@ def _normalized_topology_records(
     reconstruction_version: str,
     reconstruction_metadata: dict[str, Any] | None,
     preserve_source_atom_order: bool = False,
+    source_coordinates: object | None = None,
 ) -> tuple[NormalizedTopologyRecord, list[int]]:
     suspicious_fallback = (reconstruction_metadata or {}).get(
         "molgr_status"
@@ -2127,7 +2224,7 @@ def _normalized_topology_records(
     # a public geometry-creation entry point and may receive frame.rdmol
     # directly.
     if preserve_stereochemistry:
-        mol = normalize_molgr_stereochemistry(mol)
+        mol = normalize_molgr_stereochemistry(mol, source_coordinates=source_coordinates)
     map_free_mol = _remove_atom_maps(mol)
     stereo_projection_error: StereoProjectionError | None = None
     source = Chem.Mol(map_free_mol)
@@ -2552,6 +2649,7 @@ def normalize_molecule(
     ]
     normalized_topology, topology_atom_indices = _normalized_topology_records(
         mol,
+        source_coordinates=observed_coordinates,
         reconstruction_method=reconstruction_method,
         reconstruction_version=reconstruction_version,
         reconstruction_metadata=reconstruction_metadata,

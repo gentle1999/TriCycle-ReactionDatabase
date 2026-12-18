@@ -54,6 +54,9 @@ def draw_molecule_svg(molecule: Chem.Mol, *, width: int = 360, height: int = 220
     options.padding = 0.08
     options.bondLineWidth = 1.8
     options.addStereoAnnotation = True
+    # RDKit can omit solid wedges when splitting them across atom colours
+    # (e.g. bridgehead N–C bonds). Keep each wedge as a single filled shape.
+    options.singleColourWedgeBonds = True
     rdMolDraw2D.PrepareAndDrawMolecule(drawer, drawable)
     drawer.FinishDrawing()
     return drawer.GetDrawingText()

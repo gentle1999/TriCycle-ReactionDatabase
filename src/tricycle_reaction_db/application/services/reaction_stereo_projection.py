@@ -8,9 +8,11 @@ from functools import lru_cache
 from rdkit import Chem
 from sqlmodel import Session
 
+from tricycle_reaction_db.application.services.canonical_atom_mapping import ReactionComponents
 from tricycle_reaction_db.application.services.topology_abstraction import (
     StereoFeature,
     assigned_stereo_features,
+    clear_stereo_features,
     persist_stereo_abstraction_projection,
 )
 from tricycle_reaction_db.core.chemistry_config import (
@@ -19,6 +21,7 @@ from tricycle_reaction_db.core.chemistry_config import (
     InversionLabileRule,
 )
 from tricycle_reaction_db.db.models import MolecularTopology
+from tricycle_reaction_db.domain.inversion import protected_stereo_indices
 
 
 @lru_cache(maxsize=32)
@@ -58,7 +61,8 @@ def inversion_labile_atom_indices(
             for atom in target.GetAtoms()  # type: ignore[no-untyped-call]
             if query_atom.Match(atom)
         )
-    return tuple(sorted(set(matches), key=lambda item: (item[0], item[1])))
+    protected = protected_stereo_indices(target, (index for _, index in matches))
+    return tuple(sorted({match for match in matches if match[1] not in protected}))
 
 
 def inversion_labile_atom_map_numbers(
@@ -105,23 +109,30 @@ def stereo_features_to_clear_for_atom_maps(
         raise ValueError("topology atom maps must cover every topology atom")
     if any(number <= 0 for number in atom_maps) or len(set(atom_maps)) != len(atom_maps):
         raise ValueError("topology atom maps must be unique positive integers")
+    return _dependent_stereo_features(topology.mol, atom_maps, labile_maps)
+
+
+def _dependent_stereo_features(
+    molecule: Chem.Mol, atom_maps: tuple[int, ...], labile_maps: frozenset[int]
+) -> tuple[StereoFeature, ...]:
     if not labile_maps:
         return ()
 
-    assigned = assigned_stereo_features(topology.mol)
+    # The same map may be labile on the other side of the reaction.
+    # Never clear a bridgehead or sulfinyl constraint on this concrete endpoint.
+    protected = protected_stereo_indices(
+        molecule, (i for i, number in enumerate(atom_maps) if number in labile_maps)
+    )
+    assigned = assigned_stereo_features(molecule)
     assigned_bond_features = {
         feature.index: feature for feature in assigned if feature.kind == "bond"
     }
     selected_keys: set[tuple[str, int]] = set()
 
     for atom_index, atom_map in enumerate(atom_maps):
-        if atom_map not in labile_maps:
+        if atom_map not in labile_maps or atom_index in protected:
             continue
-        atom = topology.mol.GetAtomWithIdx(atom_index)
-        # RDKit stores the stereochemical marker for a charge-separated
-        # sulfoxide representation ([S+]-[O-]) on the sulfur atom, not on the
-        # S-O single bond.  A matched inversion-labile atom therefore always
-        # clears its own assigned atom chirality directly.
+        atom = molecule.GetAtomWithIdx(atom_index)
         if atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED:
             selected_keys.add(("atom", atom_index))
 
@@ -136,7 +147,7 @@ def stereo_features_to_clear_for_atom_maps(
                 selected_keys.add((direct_feature.kind, direct_feature.index))
 
             endpoint_index = adjacent_bond.GetOtherAtomIdx(atom_index)
-            endpoint_atom = topology.mol.GetAtomWithIdx(endpoint_index)
+            endpoint_atom = molecule.GetAtomWithIdx(endpoint_index)
             for candidate_bond in endpoint_atom.GetBonds():
                 candidate_feature = assigned_bond_features.get(candidate_bond.GetIdx())
                 if candidate_feature is None:
@@ -147,6 +158,32 @@ def stereo_features_to_clear_for_atom_maps(
     # Preserve the graph's deterministic feature order rather than the order
     # in which atoms and their neighbouring bonds were traversed.
     return tuple(feature for feature in assigned if (feature.kind, feature.index) in selected_keys)
+
+
+def ts_matching_components(components: ReactionComponents) -> ReactionComponents:
+    """Project only inversion-dependent stereo, using each reaction's own maps.
+
+    A non-bridgehead on one side can control a C=N assignment on the other.
+    Never mix map numbers from independently numbered reactions. Keep strict
+    component graphs and the measured endpoint molecules untouched.
+    """
+    labile_maps = frozenset(
+        maps[index]
+        for entries in components.values()
+        for mol, maps in entries
+        for _, index in inversion_labile_atom_indices(mol)
+    )
+    if not labile_maps:
+        return components
+
+    def project(mol: Chem.Mol, maps: tuple[int, ...]) -> Chem.Mol:
+        features = _dependent_stereo_features(mol, maps, labile_maps)
+        return clear_stereo_features(mol, features) if features else mol
+
+    return {
+        side: [(project(mol, tuple(maps)), maps) for mol, maps in entries]
+        for side, entries in components.items()
+    }
 
 
 def project_logical_topology(
@@ -190,5 +227,6 @@ __all__ = [
     "inversion_labile_atom_indices",
     "inversion_labile_atom_map_numbers",
     "project_logical_topology",
+    "ts_matching_components",
     "stereo_features_to_clear_for_atom_maps",
 ]

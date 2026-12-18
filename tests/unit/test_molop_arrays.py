@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from molop import AutoParser, molopconfig
 
+from tricycle_reaction_db.application.dtos import ScientificArrayRecord
 from tricycle_reaction_db.db.types import summarize_numpy_array
 from tricycle_reaction_db.domain.enums import ScientificArrayKind
 from tricycle_reaction_db.ingestion import (
@@ -112,6 +113,32 @@ def test_da_bench_exports_every_supported_molop_array(
             assert np.isnan(record.data).all() or np.isfinite(record.data).all()
         else:
             assert np.isfinite(record.data).all()
+
+
+def test_gaussian_ts_modes_stay_in_input_axes_after_revalidation(
+    da_bench_log_paths: dict[str, Path],
+    da_bench_manifest: dict[str, Any],
+) -> None:
+    ts = next(item for item in da_bench_manifest["logs"] if item["role"] == "transition_state")
+    frame = AutoParser(str(da_bench_log_paths["transition_state"]), n_jobs=1)[0][
+        ts["reaction_frame_file_index"]
+    ]
+
+    def normal_modes(source: Any) -> ScientificArrayRecord:
+        return next(
+            record
+            for record in scientific_array_records_from_molop_frame(source)
+            if record.kind is ScientificArrayKind.NORMAL_MODES
+        )
+
+    original = normal_modes(frame)
+    assert original.array_metadata is not None
+    assert original.array_metadata["orientation"] == "input"
+    assert original.array_metadata["coordinate_reference"] == "molop.frame.coords"
+    # Revalidating a Gaussian frame used to rotate its displacements a second time.
+    revalidated = normal_modes(type(frame).model_validate(frame))
+    np.testing.assert_array_equal(revalidated.data, original.data)
+    assert revalidated.array_metadata == original.array_metadata
 
 
 def test_ts_vibrational_temperatures_map_only_positive_frequency_modes(

@@ -7,11 +7,13 @@ one reconstructed MolOP frame to signed pre/post endpoints and evidence.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 from molop.io.base_models.ChemFileFrame import BaseCalcFrame
+from molop.structure.ts_analysis import infer_possible_ts_endpoints
 from rdkit import Chem
 
 from tricycle_reaction_db.core.units import ANGSTROM, CM_INVERSE, magnitude_in
@@ -19,9 +21,16 @@ from tricycle_reaction_db.ingestion import (
     infer_molgr_stereochemistry_from_3d,
     serialize_molecule_smiles,
 )
+from tricycle_reaction_db.ingestion.molop import reconstruct_in_source_axes
 
 from .artifact_upload_types import _FailedInference, _Inference, _SuccessfulInference
-from .ts_endpoint_fallback import openbabel_endpoint, strict_side_endpoint
+from .da_reaction_center import _CHARGED_ALKYNE, _sulfur_alkynes, has_da_center
+from .ts_endpoint_fallback import (
+    ENDPOINT_PROVENANCE_PROP,
+    endpoint_provenance,
+    openbabel_endpoint,
+    strict_side_endpoint,
+)
 
 EndpointStereoInference = Callable[[Chem.Mol], Chem.Mol]
 SignedEndpointInference = Callable[
@@ -176,7 +185,19 @@ def signed_ts_endpoints(
             ratios.append(abs(ratio))
         return endpoints[0], endpoints[1], ratios[0], ratios[1]
 
-    reactant, product = frame.possible_pre_post_ts(show_3D=True)
+    if isinstance(frame, BaseCalcFrame):
+
+        def oriented_vibration(*, ratio: float, steps: int) -> list[Any]:
+            candidates: list[Any] = frame.ts_vibration(ratio=ratio, steps=steps)
+            for candidate in candidates:
+                reconstruct_in_source_axes(candidate)
+            return candidates
+
+        reactant, product = infer_possible_ts_endpoints(
+            frame, show_3D=True, vibration_runner=oriented_vibration
+        )
+    else:
+        reactant, product = frame.possible_pre_post_ts(show_3D=True)
 
     negative_ratio = _signed_ratio(reactant)
     positive_ratio = _signed_ratio(product)
@@ -190,6 +211,58 @@ def signed_ts_endpoints(
     reactant = infer_endpoint_stereochemistry(reactant)
     product = infer_endpoint_stereochemistry(product)
     return reactant, product, abs(negative_ratio), positive_ratio
+
+
+def _neutral_sulfur_alkyne(reactant: Chem.Mol, product: Chem.Mol, original: str) -> Chem.Mol:
+    """Use the neutral alkyne only for the reacting, source-indexed DA center."""
+    if "[S+:" not in original or "[C-:" not in original or not has_da_center(original):
+        return reactant
+    # Both endpoint arrays have already passed the source atom order check.
+    pairs = _sulfur_alkynes(reactant, product, list(range(product.GetNumAtoms())))
+    if not pairs:
+        return reactant
+    new_atoms = {
+        i
+        for bond in product.GetBonds()  # type: ignore[no-untyped-call]
+        if reactant.GetBondBetweenAtoms(bond.GetBeginAtomIdx(), bond.GetEndAtomIdx()) is None
+        for i in (bond.GetBeginAtomIdx(), bond.GetEndAtomIdx())
+    }
+    matches = [
+        match
+        for match in reactant.GetSubstructMatches(_CHARGED_ALKYNE)
+        if match[1:3] in pairs and set(match[1:3]) <= new_atoms
+    ]
+    if len(matches) != 1:
+        return reactant
+    indices = matches[0]
+    normalized = Chem.RWMol(reactant)
+    for i in indices:
+        atom = normalized.GetAtomWithIdx(i)
+        if atom.GetNumRadicalElectrons() or atom.GetNumExplicitHs() or atom.GetIsAromatic():
+            return reactant
+        atom.SetFormalCharge(0)
+    for i, j, order in zip(
+        indices[:-1],
+        indices[1:],
+        (Chem.BondType.SINGLE, Chem.BondType.TRIPLE, Chem.BondType.SINGLE),
+        strict=True,
+    ):
+        normalized.RemoveBond(i, j)
+        normalized.AddBond(i, j, order)
+    for i in (indices[0], indices[-1]):
+        for bond in normalized.GetAtomWithIdx(i).GetBonds():
+            if bond.GetBondDir() in (Chem.BondDir.ENDUPRIGHT, Chem.BondDir.ENDDOWNRIGHT):
+                bond.SetBondDir(Chem.BondDir.NONE)
+    normalized.UpdatePropertyCache(strict=False)
+    Chem.GetSymmSSSR(normalized)
+    provenance = endpoint_provenance(reactant)
+    provenance["da_sulfur_alkyne"] = {
+        "source_indices": list(indices),
+        "original_mapped_reaction": original,
+        "projection": "S-C#C-S",
+    }
+    normalized.SetProp(ENDPOINT_PROVENANCE_PROP, json.dumps(provenance))
+    return normalized.GetMol()
 
 
 def infer_ts_frame(
@@ -250,11 +323,19 @@ def infer_ts_frame(
             ]
             if endpoint_atoms != frame.atoms:
                 raise ValueError("MolOP TS endpoint atom order differs from the TS source frame")
+        smiles = mapped_smiles(reactant, product)
+        neutral = _neutral_sulfur_alkyne(reactant, product, smiles)
+        if neutral is not reactant:
+            smiles = mapped_smiles(neutral, product)
+            if reactant is negative_endpoint:
+                negative_endpoint = neutral
+            else:
+                positive_endpoint = neutral
         return _SuccessfulInference(
             file_frame_index=file_frame_index,
             imaginary_mode_index=imaginary_mode_index,
             imaginary_frequency_cm1=frequency_cm1,
-            reaction_smiles=mapped_smiles(reactant, product),
+            reaction_smiles=smiles,
             negative_endpoint=negative_endpoint,
             positive_endpoint=positive_endpoint,
             negative_displacement_ratio=negative_displacement_ratio,

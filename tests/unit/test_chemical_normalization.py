@@ -17,7 +17,9 @@ from tricycle_reaction_db.application.dtos import (
 )
 from tricycle_reaction_db.application.services.artifact_uploads import _mapped_reaction_smiles
 from tricycle_reaction_db.application.services.reactions import mapped_smiles_for_topology
+from tricycle_reaction_db.core.units import ANGSTROM
 from tricycle_reaction_db.domain.enums import StereoStatus, TopologySanitizationStatus
+from tricycle_reaction_db.ingestion.molop import normalize_molop_frame
 from tricycle_reaction_db.ingestion.normalization import (
     StereoProjectionError,
     _canonical_isomeric_smiles_signature,
@@ -238,7 +240,7 @@ def test_normalization_preserves_molgr_metal_unpaired_electrons() -> None:
     assert oxygen.GetNumRadicalElectrons() == 0
 
 
-def test_molgr_geometry_creation_clears_inversion_labile_atom_chirality() -> None:
+def test_molgr_geometry_creation_preserves_charge_separated_sulfinyl_chirality() -> None:
     molecule = Chem.MolFromSmiles("[C@H](F)(Cl)[S@+]([O-])[CH2]Br")
     assert molecule is not None
     source_sulfur = next(atom for atom in molecule.GetAtoms() if atom.GetSymbol() == "S")
@@ -248,8 +250,7 @@ def test_molgr_geometry_creation_clears_inversion_labile_atom_chirality() -> Non
 
     cleaned = clear_inversion_labile_atom_chirality(molecule)
     cleaned_sulfur = next(atom for atom in cleaned.GetAtoms() if atom.GetSymbol() == "S")
-    assert cleaned_sulfur.GetChiralTag() is Chem.ChiralType.CHI_UNSPECIFIED
-    assert not cleaned_sulfur.HasProp("_CIPCode")
+    assert cleaned_sulfur.GetChiralTag() == source_sulfur.GetChiralTag()
     assert molecule.GetAtomWithIdx(source_sulfur.GetIdx()).GetChiralTag() != (
         Chem.ChiralType.CHI_UNSPECIFIED
     )
@@ -273,12 +274,11 @@ def test_molgr_geometry_creation_clears_inversion_labile_atom_chirality() -> Non
             for atom in graph.GetAtoms()
             if atom.GetAtomicNum() == 6 and atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
         )
-        assert sulfur.GetChiralTag() is Chem.ChiralType.CHI_UNSPECIFIED
-        assert not sulfur.HasProp("_CIPCode")
+        assert sulfur.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
         assert carbon.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
 
 
-def test_molgr_3d_stereo_inference_clears_labile_atom_after_assignment() -> None:
+def test_molgr_3d_stereo_inference_preserves_sulfinyl_after_assignment() -> None:
     molecule = Chem.MolFromSmiles("[C@H](F)(Cl)[S@+]([O-])[CH2]Br")
     assert molecule is not None
     assert AllChem.EmbedMolecule(molecule, randomSeed=17) == 0
@@ -291,7 +291,7 @@ def test_molgr_3d_stereo_inference_clears_labile_atom_after_assignment() -> None
         for atom in normalized.GetAtoms()
         if atom.GetAtomicNum() == 6 and atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
     )
-    assert sulfur.GetChiralTag() is Chem.ChiralType.CHI_UNSPECIFIED
+    assert sulfur.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
     assert carbon.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
 
 
@@ -1507,3 +1507,161 @@ def test_failed_smiles_proof_retains_original_source_diagnostic(monkeypatch):
         assert error.value.evidence() == {"source_conformers": 1}
     assert seen == [0, 1, 0, 1]
     assert normalization_module._validated_smiles_from_graph.cache_info().currsize == 0
+
+
+def test_bridged_nitrogen_endpoint_preserves_both_centers_under_reflection_and_reordering():
+    # Two pyramidal bridgeheads next to pi bonds and one non-bridgehead NH.
+    product = Chem.AddHs(Chem.MolFromSmiles("O=CC1=CN2N=CN1N2"))
+    xyz = np.array(
+        [
+            [1.7, 1.7, -1.9],
+            [0.8, 1.6, -1.1],
+            [0.4, 0.3, -0.1],
+            [-0.4, -0.9, -0.6],
+            [-0.6, -1.5, -0.2],
+            [-1.7, -0.8, 1.0],
+            [-1.0, 0.1, 1.4],
+            [0.5, 0.2, 0.6],
+            [0.6, -1.4, 1.1],
+            [0.4, 2.5, -0.6],
+            [-0.6, -0.6, -2.0],
+            [-1.4, 0.8, 2.3],
+            [1.4, -1.5, 0.4],
+        ]
+    )
+
+    def frame(coordinates):
+        mol = Chem.Mol(product)
+        conformer = Chem.Conformer(len(coordinates))
+        for index, point in enumerate(coordinates):
+            conformer.SetAtomPosition(index, point)
+        mol.AddConformer(conformer)
+        return mol
+
+    def endpoint(coordinates):
+        return infer_molgr_stereochemistry_from_3d(frame(coordinates))
+
+    def topology(mol):
+        return normalize_topology(
+            mol,
+            add_hydrogens=False,
+            reconstruction_method="molgr/possible_pre_post_ts",
+            reconstruction_version="test",
+        ).topology
+
+    planar = endpoint(xyz * [1, 1, 0])
+    assert not any(atom.GetChiralTag() for atom in planar.GetAtoms())
+    original = endpoint(xyz)
+    mirror = endpoint(xyz * [-1, 1, 1])
+    for mol in (original, mirror):
+        assert {a.GetIdx() for a in mol.GetAtoms() if a.GetChiralTag()} == {4, 7}
+    for index in (4, 7):
+        assert (
+            original.GetAtomWithIdx(index).GetChiralTag()
+            != mirror.GetAtomWithIdx(index).GetChiralTag()
+        )
+    left, right = topology(original), topology(mirror)
+    assert left.canonical_isomeric_smiles.count("N@") == 2
+    assert right.canonical_isomeric_smiles.count("N@") == 2
+    assert left.graph_hash != right.graph_hash
+    reordered = Chem.RenumberAtoms(original, list(reversed(range(len(xyz)))))
+    assert topology(infer_molgr_stereochemistry_from_3d(reordered)).graph_hash == left.graph_hash
+    assert _mapped_reaction_smiles(original, original) != _mapped_reaction_smiles(original, mirror)
+
+    for coordinates, expected in ((xyz, left), (xyz * [-1, 1, 1], right)):
+        trusted = normalization_module.normalize_molgr_stereochemistry(
+            frame(coordinates), trust_source_stereochemistry=True
+        )
+        assert topology(trusted).graph_hash == expected.graph_hash
+        # A graph provided separately from the measured frame may lack a conformer.
+        source_frame = SimpleNamespace(
+            atoms=[a.GetAtomicNum() for a in product.GetAtoms()],
+            charge=0,
+            multiplicity=1,
+            coords=coordinates * ANGSTROM,
+            rdmol=product,
+            topology_reconstruction_status="provided",
+            topology_reconstruction_backend="cpp",
+            topology_reconstruction_config_sha256=None,
+            topology_make_dative_bonds=True,
+            qm_software="test",
+            qm_software_version="test",
+        )
+        assert normalize_molop_frame(source_frame).topology.graph_hash == expected.graph_hash
+        ordinary = normalize_molecule(
+            product,
+            coordinates,
+            charge=0,
+            multiplicity=1,
+            reconstruction_method="molgr/test",
+            reconstruction_version="test",
+        )
+        assert ordinary.topology.graph_hash == expected.graph_hash
+    assert not any(atom.GetChiralTag() for atom in product.GetAtoms())
+
+
+@pytest.mark.parametrize("smiles", ["C1=CN2S(=O)N1CC2", "C1=CN2[S+]([O-])N1CC2"])
+def test_sulfinyl_handedness_depends_on_resolved_bridgehead_ligands(smiles):
+    # The two N paths at S are equivalent until the bridgeheads are assigned.
+    xyz = np.array(
+        [
+            [-1, 1, 0],
+            [1, 1, 0],
+            [1.5, 0, 0],
+            [0, 0, 1],
+            [0, 1, 2],
+            [-1.5, 0, 0],
+            [-1, -1, 0],
+            [1, -1, 0],
+        ]
+    )
+    mol = Chem.MolFromSmiles(smiles)
+
+    def tags(y):
+        coords = xyz.copy()
+        coords[4, 1] = y
+        normalized = normalize_molgr_stereochemistry(
+            mol, source_coordinates=coords, trust_source_stereochemistry=True
+        )
+        return tuple(normalized.GetAtomWithIdx(i).GetChiralTag() for i in (2, 5, 3))
+
+    first, second = tags(1), tags(-1)
+    assert all(first) and all(second)
+    assert first[:2] == second[:2]
+    assert first[2] != second[2]
+    assert not any(atom.GetChiralTag() for atom in mol.GetAtoms())
+
+
+def test_oxygen_does_not_make_two_equivalent_sulfinyl_ligands_distinct():
+    mol = Chem.MolFromSmiles("[CH3:1][S+:2]([O-:3])[CH3:4]")
+    normalized = normalize_molgr_stereochemistry(
+        mol,
+        source_coordinates=np.array([[1, 0, 0], [0, 0, 0], [0, 1, 0], [0, 0, 1]]),
+        trust_source_stereochemistry=True,
+    )
+    assert not normalized.GetAtomWithIdx(1).GetChiralTag()
+
+
+def test_aromatic_sulfinyl_identity_preserves_both_hands_and_double_bond():
+    parser = Chem.SmilesParserParams()
+    parser.sanitize = False
+    graphs = []
+    for tag in ("@", "@@", ""):
+        mol = Chem.MolFromSmiles(f"C[n]1/[c](=[O+]\\C)[c](OC)[n][s{tag}+]1[O-]", parser)
+        mol.UpdatePropertyCache(strict=False)
+        mol = Chem.AddHs(normalization_module.recover_smiles_double_bond_stereochemistry(mol))
+        hashes = set()
+        for graph in (mol, Chem.RenumberAtoms(mol, list(reversed(range(mol.GetNumAtoms()))))):
+            record = normalize_topology(
+                graph,
+                add_hydrogens=False,
+                reconstruction_method="molgr/test",
+                reconstruction_version="test",
+            )
+            smiles = record.topology.canonical_isomeric_smiles
+            assert ("s@" in smiles) == bool(tag)
+            assert "/" in smiles or "\\" in smiles
+            hashes.add(record.topology.graph_hash)
+        assert len(hashes) == 1
+        graphs.extend(hashes)
+    assert len(set(graphs)) == 3

@@ -667,7 +667,7 @@ The Makefile equivalents are `IMPORT_INCLUDE_SUFFIXES`,
 
 ## Dependency Upgrades
 
-MolOP `>=0.2.22,<0.3` and MolGR `>=0.1.12` are installed from PyPI. MolOP's unified
+MolOP `>=0.2.23,<0.3` and MolGR `>=0.1.12` are installed from PyPI. MolOP's unified
 file- and frame-level `comments` containers are persisted in
 `ParseRevision.comments` and `CalculationFrame.comments`; artifact and frame
 detail pages expose them as read-only parsed provenance, separate from editable
@@ -686,12 +686,16 @@ make check
 make test-db
 ```
 
-### MolOP 0.2.22 adaptation contract
+### MolOP 0.2.23 adaptation contract
 
-The lockfile selects `0.2.22`. Upstream still exports
+The lockfile selects `0.2.23`. Upstream still exports
 `molop-calculation-export-v1`; our mapping is `molop-calculation-mapping-v4`
 and array metadata uses `molop-array-source-v2`. Revision identity includes
 both the upstream version and mapping version.
+MolOP 0.2.23 labels Gaussian modes transformed to the input axes as `input` and
+preserves the displacement vectors when revalidating the frame. The shared parse
+key includes the MolOP version. New parses use a separate cache after an upgrade.
+Existing frames are not automatically reprocessed.
 Mapping v4 preserves trusted MolGR stereo markers. Shared parse keys include the mapping version, so the first import under v4 recomputes the snapshot and existing revisions retain their original provenance.
 The mapping version is also stored in
 `parser_provenance.tricycle_ingestion_mapping_version` and exposed as
