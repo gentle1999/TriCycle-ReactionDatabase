@@ -319,7 +319,10 @@ async def test_profile_refresh_replaces_stale_rows_and_coalesces_generations() -
             frame.optimization_status = OptimizationStatus.CONVERGED
             frame.negative_frequency_count = 0
             frame.lowest_frequency_cm1 = 100.0
-            session.add_all([frame, thermochemistry])
+            revision = sample[11]
+            revision.cpu_time_seconds = 125.0
+            revision.cpu_time_source = "observed"
+            session.add_all([frame, thermochemistry, revision])
 
             logical_participants = session.exec(
                 select(LogicalReactionParticipant).where(
@@ -395,16 +398,8 @@ async def test_profile_refresh_replaces_stale_rows_and_coalesces_generations() -
                         component_key="reactant",
                         component_index=0,
                     ),
-                    MappedReactionNodeGeometry(
-                        mapped_reaction_node_id=product_node.id,
-                        geometry_id=geometry_id,
-                        mapped_reaction_participant_id=_uuid(
-                            product_participant.id,
-                            label="product mapped participant",
-                        ),
-                        component_key="product",
-                        component_index=0,
-                    ),
+                    # Leave the product unbound until refresh reconciles its
+                    # qualifying geometry. Its cost must appear immediately.
                     MappedReactionEdge(
                         id=uuid4(),
                         mapped_reaction_id=mapped_reaction.id,
@@ -476,6 +471,8 @@ async def test_profile_refresh_replaces_stale_rows_and_coalesces_generations() -
             assert profile.reactants is not None
             assert profile.transition_state is not None
             assert profile.products is not None
+            assert profile.products_running_time_seconds == 125.0
+            assert profile.total_running_time_seconds == 125.0
             assert profile.reactants_gibbs_free_energy_hartree == pytest.approx(-0.9)
             assert profile.transition_state_gibbs_free_energy_hartree == pytest.approx(-0.9)
             assert profile.products_gibbs_free_energy_hartree == pytest.approx(-0.9)

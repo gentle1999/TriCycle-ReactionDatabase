@@ -1,4 +1,4 @@
-"""All logged candidates contribute cost, independently of energy screening."""
+"""Only files of geometries bound to this mapping contribute to its stage costs."""
 
 import os
 from hashlib import sha256
@@ -23,7 +23,11 @@ from tricycle_reaction_db.db.models import (
     MappedReactionNodeGeometry,
     MappedReactionParticipant,
 )
-from tricycle_reaction_db.domain.enums import OptimizationStatus, StorageStatus
+from tricycle_reaction_db.domain.enums import (
+    MappedReactionNodeRole,
+    OptimizationStatus,
+    StorageStatus,
+)
 
 pytestmark = [
     pytest.mark.integration,
@@ -34,7 +38,7 @@ pytestmark = [
 ]
 
 
-def test_runtime_includes_unselected_unconverged_endpoints_and_all_bound_ts() -> None:
+def test_runtime_uses_all_bound_conformers_and_ignores_unbound_topology_matches() -> None:
     engine = create_engine(get_settings().runtime.database_url)
     samples = []
     cleanup_samples = []
@@ -72,8 +76,8 @@ def test_runtime_includes_unselected_unconverged_endpoints_and_all_bound_ts() ->
                         mapped_smiles="[H:1][H:2]",
                     )
                 )
-            # Another observed geometry of the exact precursor/product graph
-            # comes from a different file and did not converge.
+            # The TS has the same topology as both endpoints. Another file also
+            # has a frame with that topology, but neither endpoint is bound.
             geometry_values = first[4].model_dump(exclude={"id", "created_at"})
             geometry_values.update(geometry_hash=sha256(uuid4().bytes).hexdigest())
             candidate_geometry = Geometry(id=uuid4(), **geometry_values)
@@ -106,38 +110,70 @@ def test_runtime_includes_unselected_unconverged_endpoints_and_all_bound_ts() ->
                 )
             )
             session.flush()
-            times = (
-                load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
-                .for_levels(levels)
-                .seconds()
-            )
-            assert times == {
-                "reactants_running_time_seconds": 300.0,
+
+            def seconds():
+                return (
+                    load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
+                    .for_levels(levels)
+                    .seconds()
+                )
+
+            assert seconds() == {
+                "reactants_running_time_seconds": None,
                 "transition_state_running_time_seconds": 400.0,
-                "products_running_time_seconds": 300.0,
-                "total_running_time_seconds": 600.0,
+                "products_running_time_seconds": None,
+                "total_running_time_seconds": 400.0,
+            }
+            # Dropping a TS binding must remove the file even though its
+            # successful inference record still refers to this reaction.
+            primary = session.exec(
+                select(MappedReactionNodeGeometry).where(
+                    MappedReactionNodeGeometry.mapped_reaction_node_id == node.id,
+                    MappedReactionNodeGeometry.geometry_id == first[4].id,
+                )
+            ).one()
+            session.delete(primary)
+            session.flush()
+            assert seconds()["transition_state_running_time_seconds"] == 300.0
+
+            # The same file now counts for its explicitly bound stage only.
+            endpoint = MappedReactionNode(
+                id=uuid4(),
+                mapped_reaction_id=mapping.id,
+                node_key="reactants",
+                node_index=1,
+                role=MappedReactionNodeRole.REACTANT,
+            )
+            session.add(endpoint)
+            session.flush()
+            session.add(
+                MappedReactionNodeGeometry(
+                    mapped_reaction_node_id=endpoint.id,
+                    geometry_id=candidate_geometry.id,
+                    component_key="reactant:0",
+                    component_index=0,
+                )
+            )
+            session.flush()
+            assert seconds() == {
+                "reactants_running_time_seconds": 200.0,
+                "transition_state_running_time_seconds": 300.0,
+                "products_running_time_seconds": None,
+                "total_running_time_seconds": 500.0,
             }
             second[11].cpu_time_seconds = None
             second[11].cpu_time_source = None
             session.add(second[11])
             session.flush()
-            times = (
-                load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
-                .for_levels(levels)
-                .seconds()
-            )
+            times = seconds()
             assert times["total_running_time_seconds"] is None
-            assert times["transition_state_running_time_seconds"] == 400.0
+            assert times["transition_state_running_time_seconds"] == 300.0
             second[10].storage_status = StorageStatus.RETIRED
             session.add(second[10])
             session.flush()
-            times = (
-                load_mapped_reaction_runtimes(session, [mapping.id])[mapping.id]
-                .for_levels(levels)
-                .seconds()
-            )
-            assert times["reactants_running_time_seconds"] == 100.0
-            assert times["total_running_time_seconds"] == 400.0
+            times = seconds()
+            assert times["reactants_running_time_seconds"] is None
+            assert times["total_running_time_seconds"] == 300.0
             session.rollback()
     finally:
         with Session(engine) as session:

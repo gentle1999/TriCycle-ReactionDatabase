@@ -112,7 +112,6 @@ class _MappedReactionThermodynamicsInput:
     endpoint_geometries_by_participant: dict[UUID, tuple[Geometry, ...]]
     transition_state_node_ids: frozenset[UUID]
     composites: dict[UUID, list[GeometryEnergyComposite]]
-    running_times: MappingCpuTimes
     eligible_source_frame_ids: frozenset[UUID]
 
 
@@ -345,9 +344,6 @@ def _load_mapped_reaction_thermodynamics_input(
             source_frame_ids_by_geometry=source_frame_ids_by_geometry,
             thermodynamic_only_geometry_ids=transition_state_geometry_ids,
         ),
-        running_times=load_mapped_reaction_runtimes(session, [mapped_reaction_id])[
-            mapped_reaction_id
-        ],
         eligible_source_frame_ids=eligible_source_frame_ids,
     )
 
@@ -712,6 +708,9 @@ def refresh_mapped_reaction_thermodynamics(
         binding_rows,
         refresh_input.endpoint_geometries_by_participant,
     )
+    # Include bindings added by this refresh even in non-autoflush sessions.
+    session.flush()
+    running_times = load_mapped_reaction_runtimes(session, [mapped_reaction_id])
     result = _build_mapped_reaction_thermodynamics(
         mapped_reaction_id=mapped_reaction_id,
         participant_rows=participant_rows,
@@ -727,7 +726,7 @@ def refresh_mapped_reaction_thermodynamics(
     )
     result, profile_rows, source_references_by_profile = _materialize_profile_rows(
         result,
-        refresh_input.running_times,
+        running_times[mapped_reaction_id],
         refresh_input.eligible_source_frame_ids,
     )
     session.add_all(profile_rows)
@@ -1067,7 +1066,6 @@ def refresh_mapped_reactions_thermodynamics(
     results: list[MappedReactionThermodynamics] = []
     profile_rows: list[MappedReactionThermodynamicProfile] = []
     source_references_by_profile: list[tuple[_ProfileSourceReference, ...]] = []
-    running_times = load_mapped_reaction_runtimes(session, mapped_reaction_ids)
     for mapped_reaction_id, _mapped_reaction in mapped_reactions_by_id.items():
         _bind_profile_endpoint_geometries(
             session,
@@ -1076,6 +1074,10 @@ def refresh_mapped_reactions_thermodynamics(
             bindings_by_reaction[mapped_reaction_id],
             endpoint_geometries_by_reaction[mapped_reaction_id],
         )
+    # Resolve file costs once for the batch, after every new binding is visible.
+    session.flush()
+    running_times = load_mapped_reaction_runtimes(session, mapped_reaction_ids)
+    for mapped_reaction_id in mapped_reactions_by_id:
         result = _build_mapped_reaction_thermodynamics(
             mapped_reaction_id=mapped_reaction_id,
             participant_rows=participants_by_reaction[mapped_reaction_id],

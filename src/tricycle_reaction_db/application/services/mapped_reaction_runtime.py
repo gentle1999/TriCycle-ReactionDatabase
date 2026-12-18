@@ -7,6 +7,7 @@ from typing import Any, cast
 from uuid import UUID
 
 from sqlalchemy import case, literal
+from sqlalchemy import select as sa_select
 from sqlalchemy.orm import defer
 from sqlmodel import Session, col, select
 
@@ -20,12 +21,9 @@ from tricycle_reaction_db.db.models import (
     MappedReaction,
     MappedReactionNode,
     MappedReactionNodeGeometry,
-    MappedReactionParticipant,
     ParseRevision,
-    TransitionStateInference,
 )
 from tricycle_reaction_db.domain.enums import (
-    LogicalReactionParticipantSide,
     MappedReactionNodeRole,
     StorageStatus,
 )
@@ -84,7 +82,7 @@ class FileCpuTimes:
 
 
 class MappingCpuTimes:
-    """Index all attributable attempts, including non-minimum and failed candidates."""
+    """Index files from all bound conformers, including non-primary ones."""
 
     def __init__(self) -> None:
         self.by_level: dict[ProtocolLevel, list[tuple[str, UUID, int, float | None]]] = defaultdict(
@@ -127,53 +125,11 @@ def load_mapped_reaction_runtimes(
 
 
 def mapped_reaction_file_time_statement(mapped_reaction_ids: Sequence[UUID]) -> Any:
-    """Distinct file/revision/protocol witnesses for profile refresh and live exports."""
+    """Charge files only to the nodes that actually bind their geometry.
 
-    def sources(mapped_id: Any, role: Any) -> tuple[Any, ...]:
-        return (
-            mapped_id,
-            role,
-            col(ArtifactFile.id),
-            col(ParseRevision.revision_number),
-            col(ParseRevision.cpu_time_seconds),
-            col(CalculationSegment.protocol_id),
-        )
-
-    def file_sources(statement: Any) -> Any:
-        return (
-            statement.join(
-                CalculationSegment, col(CalculationFrame.segment_id) == col(CalculationSegment.id)
-            )
-            .join(ParseRevision, col(CalculationFrame.parse_revision_id) == col(ParseRevision.id))
-            .join(ArtifactFile, col(ParseRevision.artifact_file_id) == col(ArtifactFile.id))
-            .where(
-                col(MappedReaction.id).in_(mapped_reaction_ids),
-                col(ArtifactFile.project_id) == col(MappedReaction.project_id),
-                col(ArtifactFile.storage_status) != StorageStatus.RETIRED,
-            )
-        )
-
-    endpoint_role = case(
-        (
-            col(MappedReactionParticipant.side) == LogicalReactionParticipantSide.REACTANT,
-            literal("reactants"),
-        ),
-        else_=literal("products"),
-    )
-    endpoints = file_sources(
-        select(*sources(col(MappedReaction.id), endpoint_role))
-        .select_from(MappedReactionParticipant)
-        .join(
-            MappedReaction,
-            col(MappedReactionParticipant.mapped_reaction_id) == col(MappedReaction.id),
-        )
-        .join(
-            Geometry,
-            col(Geometry.topology_id) == col(MappedReactionParticipant.concrete_topology_id),
-        )
-        .join(CalculationFrame, col(CalculationFrame.geometry_id) == col(Geometry.id))
-        .where(col(Geometry.project_id) == col(MappedReaction.project_id))
-    )
+    An intermediate TS frame can have the same topology as an endpoint. A
+    topology match or an inference alone is not a binding to this reaction.
+    """
     binding_role = case(
         (
             col(MappedReactionNode.role).in_(
@@ -195,19 +151,31 @@ def mapped_reaction_file_time_statement(mapped_reaction_ids: Sequence[UUID]) -> 
         ),
         else_=literal("transition_state"),
     )
-    bindings = file_sources(
-        select(*sources(col(MappedReaction.id), binding_role))
+    return (
+        sa_select(
+            col(MappedReaction.id),
+            binding_role,
+            col(ArtifactFile.id),
+            col(ParseRevision.revision_number),
+            col(ParseRevision.cpu_time_seconds),
+            col(CalculationSegment.protocol_id),
+        )
         .select_from(MappedReactionNode)
         .join(MappedReaction, col(MappedReactionNode.mapped_reaction_id) == col(MappedReaction.id))
         .join(
             MappedReactionNodeGeometry,
             col(MappedReactionNodeGeometry.mapped_reaction_node_id) == col(MappedReactionNode.id),
         )
-        .join(
-            CalculationFrame,
-            col(CalculationFrame.geometry_id) == col(MappedReactionNodeGeometry.geometry_id),
-        )
+        .join(Geometry, col(Geometry.id) == col(MappedReactionNodeGeometry.geometry_id))
+        .join(CalculationFrame, col(CalculationFrame.geometry_id) == col(Geometry.id))
+        .join(CalculationSegment, col(CalculationFrame.segment_id) == col(CalculationSegment.id))
+        .join(ParseRevision, col(CalculationFrame.parse_revision_id) == col(ParseRevision.id))
+        .join(ArtifactFile, col(ParseRevision.artifact_file_id) == col(ArtifactFile.id))
         .where(
+            col(MappedReaction.id).in_(mapped_reaction_ids),
+            col(Geometry.project_id) == col(MappedReaction.project_id),
+            col(ArtifactFile.project_id) == col(MappedReaction.project_id),
+            col(ArtifactFile.storage_status) != StorageStatus.RETIRED,
             col(MappedReactionNode.role).in_(
                 [
                     MappedReactionNodeRole.REACTANT,
@@ -216,20 +184,7 @@ def mapped_reaction_file_time_statement(mapped_reaction_ids: Sequence[UUID]) -> 
                     MappedReactionNodeRole.PRODUCT,
                     MappedReactionNodeRole.PRODUCT_COMPLEX,
                 ]
-            )
+            ),
         )
+        .distinct()
     )
-    inferences = file_sources(
-        select(*sources(col(MappedReaction.id), literal("transition_state")))
-        .select_from(TransitionStateInference)
-        .join(
-            MappedReaction,
-            col(TransitionStateInference.mapped_reaction_id) == col(MappedReaction.id),
-        )
-        .join(
-            CalculationFrame,
-            col(TransitionStateInference.calculation_frame_id) == col(CalculationFrame.id),
-        )
-    )
-    # UNION eliminates repeated frame/Geometry witnesses of the same file.
-    return endpoints.union(bindings, inferences)

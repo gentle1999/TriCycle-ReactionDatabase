@@ -102,11 +102,14 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                 session.flush()
                 costs = ReactionCpuTimeExport(session, SYSTEM_PROJECT_ID, visible)
                 first = costs.load(session, [keys[0]])[keys[0]]
-                assert first["reactants_cpu_time_hours"] == 1
+                assert first["reactants_cpu_time_hours"] is None
+                assert first["products_cpu_time_hours"] is None
                 assert first["transition_state_cpu_time_hours"] == 3
                 assert first["total_cpu_time_hours"] == 3
                 assert first["substrate_pair_reaction_count"] == 3
-                for stage in ("reactants", "transition_state", "products", "total"):
+                for stage in ("reactants", "products"):
+                    assert first[f"substrate_pair_{stage}_cpu_time_hours"] is None
+                for stage in ("transition_state", "total"):
                     assert first[f"substrate_pair_{stage}_cpu_time_hours"] == 6
                 other = costs.load(session, [keys[2]])[keys[2]]
                 assert other["substrate_pair_key"] == first["substrate_pair_key"]
@@ -161,6 +164,8 @@ async def test_cpu_export_unions_all_group_members_and_ignores_pagination(monkey
                     )
                     rows = list(csv.DictReader(io.StringIO(payload)))
                     assert len(rows) == 1
+                    assert rows[0]["products_cpu_time_hours"] == ""
+                    assert rows[0]["substrate_pair_products_cpu_time_hours"] == ""
                     assert rows[0]["substrate_pair_total_cpu_time_hours"] == "6.0"
                     assert rows[0]["substrate_pair_reaction_count"] == "3"
 
