@@ -1,7 +1,7 @@
 """Read-only queries for normalized geometry and ingestion provenance."""
 
 import json
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from typing import Any, cast
 from uuid import UUID
 
@@ -12,7 +12,7 @@ from nexusx import UseCaseService, query  # type: ignore[import-untyped]
 from rdkit import Chem
 from sqlalchemy import Text, and_, desc, func, literal, not_, or_, select, true
 from sqlalchemy import cast as sql_cast
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import defer, selectinload
 from sqlmodel import col
 
 from tricycle_reaction_db.application.dtos import (
@@ -47,42 +47,49 @@ from tricycle_reaction_db.application.dtos import (
     TransitionStateInferenceSummary,
     parsed_comments_view,
 )
+from tricycle_reaction_db.application.dtos.query_views import SegmentProtocolView
 from tricycle_reaction_db.application.query_cost import enforce_structure_input_budget
 from tricycle_reaction_db.application.services.geometry_energy import (
     geometry_energy_composites,
+    protocol_level_view,
 )
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
     format_composite_level_of_theory,
 )
 from tricycle_reaction_db.application.services.queries import (
     MappedReactionQueryService,
-    MolecularTopologyQueryService,
     PageLimit,
     PageOffset,
     _array_assignment_owner,
     _array_population_name,
     _enum_value,
-    _frame_select,
     _frame_summary,
+    _geometry_calculations,
     _logical_reaction_ids_for_topology,
     _reaction_topology_changed_expression,
     _required_uuid,
+    _topology_conformer_count,
+    _topology_descriptors,
+    _topology_projection,
+    _topology_result,
     _validate_range,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
     QueryVisibilityScope,
     calculation_protocol_id_is_visible,
     calculation_segment_id_is_visible,
+    catalog_topology_is_visible,
     derived_artifact_id_is_visible,
     formula_id_is_visible,
     frame_id_is_visible,
     geometry_id_is_visible,
+    has_unknown_profile_sources,
     logical_reaction_id_is_visible,
     mapped_reaction_id_is_visible,
     parse_revision_id_is_visible,
     query_visibility_scope,
     thermodynamic_profile_is_visible,
-    topology_id_is_visible,
+    visible_frame_ids,
     visible_parse_revision_ids,
 )
 from tricycle_reaction_db.application.services.reaction_geometry_policy import (
@@ -109,7 +116,7 @@ from tricycle_reaction_db.db.models import (
     ProjectGeometryCatalog,
     ScientificArray,
     ScientificArrayAssignment,
-    ThermochemistryResult,
+    TopologyGeometryCount,
     TransitionStateInference,
 )
 from tricycle_reaction_db.db.session import session_factory
@@ -220,7 +227,7 @@ def _geometry_has_frequency_data_predicate(scope: Any, geometry_id: Any) -> Any:
         .where(
             col(CalculationFrame.geometry_id) == geometry_id,
             frame_id_is_visible(scope, col(CalculationFrame.id)),
-            col(CalculationFrame.frequency_count).is_not(None),
+            col(CalculationFrame.frequency_count) > 0,
         )
         .exists()
     )
@@ -238,22 +245,38 @@ def _geometry_has_imaginary_frequency_predicate(scope: Any, geometry_id: Any) ->
     )
 
 
-def _geometry_is_transition_state_predicate(scope: Any, geometry_id: Any) -> Any:
-    """Identify mapped transition-state geometries independently of frequency data."""
-
-    return (
-        select(col(MappedReactionNodeGeometry.id))
-        .join(
-            MappedReactionNode,
-            col(MappedReactionNodeGeometry.mapped_reaction_node_id) == col(MappedReactionNode.id),
+async def _geometry_bindings(
+    session: Any,
+    scope: QueryVisibilityScope,
+    geometry_ids: list[UUID],
+) -> dict[UUID, tuple[int, bool]]:
+    """TS membership is independent of the thermal evidence required for a binding count."""
+    if not geometry_ids:
+        return {}
+    key = col(MappedReactionNodeGeometry.geometry_id)
+    rows = (
+        await session.execute(
+            select(
+                key,
+                func.count().filter(geometry_has_thermodynamic_property_predicate(key)),
+                func.bool_or(
+                    col(MappedReactionNode.role) == MappedReactionNodeRole.TRANSITION_STATE
+                ),
+            )
+            .select_from(MappedReactionNodeGeometry)
+            .join(
+                MappedReactionNode,
+                col(MappedReactionNodeGeometry.mapped_reaction_node_id)
+                == col(MappedReactionNode.id),
+            )
+            .where(
+                key.in_(geometry_ids),
+                mapped_reaction_id_is_visible(scope, col(MappedReactionNode.mapped_reaction_id)),
+            )
+            .group_by(key)
         )
-        .where(
-            col(MappedReactionNodeGeometry.geometry_id) == geometry_id,
-            col(MappedReactionNode.role) == MappedReactionNodeRole.TRANSITION_STATE,
-            mapped_reaction_id_is_visible(scope, col(MappedReactionNode.mapped_reaction_id)),
-        )
-        .exists()
-    )
+    ).all()
+    return {gid: (int(count), bool(is_ts)) for gid, count, is_ts in rows}
 
 
 def _transition_state_geometry_ids(scope: Any) -> Any:
@@ -521,8 +544,37 @@ def _ingestion_summary(ingestion: ArtifactIngestion) -> ArtifactIngestionSummary
     )
 
 
-def _parse_revision_summary(revision: ParseRevision) -> ParseRevisionSummary:
+def _revision_protocols(project_id: UUID) -> Any:
+    # Batch the segments for the requested page only. No frame payloads are needed.
+    return (
+        selectinload(cast(Any, ParseRevision.segments))
+        .load_only(
+            cast(Any, CalculationSegment.segment_index), cast(Any, CalculationSegment.protocol_id)
+        )
+        .joinedload(
+            cast(Any, CalculationSegment.protocol).and_(
+                col(CalculationProtocol.project_id) == project_id
+            )
+        )
+        .defer(cast(Any, CalculationProtocol.normalized_spec))
+    )
+
+
+def _parse_revision_summary(
+    revision: ParseRevision, *, include_protocols: bool = False
+) -> ParseRevisionSummary:
     return ParseRevisionSummary(
+        segment_protocols=[
+            SegmentProtocolView(
+                segment_index=segment.segment_index,
+                protocol_level=protocol_level_view(segment.protocol),
+                **_protocol_view(segment.protocol).model_dump(),
+            )
+            for segment in sorted(revision.segments, key=lambda item: item.segment_index)
+            if segment.protocol is not None
+        ]
+        if include_protocols
+        else [],
         shared_result_id=revision.shared_result_id,
         id=_required_uuid(revision.id, "ParseRevision"),
         artifact_file_id=revision.artifact_file_id,
@@ -659,7 +711,7 @@ class MolecularFormulaDetailQueryService(UseCaseService):  # type: ignore[misc]
                         .select_from(MolecularTopology)
                         .where(
                             col(MolecularTopology.formula_id) == formula_id,
-                            topology_id_is_visible(scope, col(MolecularTopology.id)),
+                            catalog_topology_is_visible(scope),
                         )
                     )
                 ).scalar_one()
@@ -687,27 +739,38 @@ class MolecularTopologyDetailQueryService(UseCaseService):  # type: ignore[misc]
     ) -> MolecularTopologyDetail | None:
         scope = await query_visibility_scope(project_id=project_id)
         async with session_factory() as session:
-            topology = (
+            row = (
                 await session.execute(
-                    select(MolecularTopology)
+                    _topology_projection(_topology_descriptors(), literal(None), literal(None))
+                    .add_columns(_topology_conformer_count(scope))
                     .where(col(MolecularTopology.id) == topology_id)
-                    .where(topology_id_is_visible(scope, col(MolecularTopology.id)))
+                    .where(catalog_topology_is_visible(scope))
                 )
-            ).scalar_one_or_none()
-            if topology is None:
+            ).one_or_none()
+            if row is None:
                 return None
-            geometry_count = int(
-                (
+            result = _topology_result(row[:-1])
+            if scope.uses_project_geometry_catalog:
+                # Ownership was checked when selecting this topology above.
+                counts = await session.get(TopologyGeometryCount, topology_id)
+                geometry_count = counts.geometry_count if counts else 0
+                thermodynamic_geometry_count = counts.thermodynamic_geometry_count if counts else 0
+            else:
+                geometry_count, thermodynamic_geometry_count = (
                     await session.execute(
-                        select(func.count())
+                        select(
+                            func.count(),
+                            func.count().filter(
+                                geometry_has_thermodynamic_property_predicate(col(Geometry.id))
+                            ),
+                        )
                         .select_from(Geometry)
                         .where(
                             col(Geometry.topology_id) == topology_id,
                             geometry_id_is_visible(scope, col(Geometry.id)),
                         )
                     )
-                ).scalar_one()
-            )
+                ).one()
             topology_reaction_ids = _logical_reaction_ids_for_topology(
                 topology_id,
                 project_id=project_id,
@@ -726,43 +789,31 @@ class MolecularTopologyDetailQueryService(UseCaseService):  # type: ignore[misc]
                     )
                 ).scalar_one()
             )
+            # Restrict the derivation join inside the visible-frame query.
+            # A second frame EXISTS can scan the entire project before filtering.
+            visible = visible_frame_ids(scope)
+            if scope.unrestricted:
+                visible = visible.join(
+                    MolecularTopologyDerivation,
+                    col(CalculationFrame.topology_derivation_id)
+                    == col(MolecularTopologyDerivation.id),
+                )
             derivation_count = int(
                 (
                     await session.execute(
-                        select(func.count())
-                        .select_from(MolecularTopologyDerivation)
-                        .where(
-                            col(MolecularTopologyDerivation.topology_id) == topology_id,
-                            select(col(CalculationFrame.id))
-                            .where(
-                                col(CalculationFrame.topology_derivation_id)
-                                == col(MolecularTopologyDerivation.id),
-                                frame_id_is_visible(scope, col(CalculationFrame.id)),
-                            )
-                            .exists(),
+                        visible.where(
+                            col(MolecularTopologyDerivation.topology_id) == topology_id
+                        ).with_only_columns(
+                            func.count(func.distinct(col(CalculationFrame.topology_derivation_id)))
                         )
                     )
                 ).scalar_one()
             )
-        search_page = cast(
-            Any,
-            await MolecularTopologyQueryService.search_topologies(
-                project_id=project_id,
-                topology_id=_required_uuid(topology.id, "MolecularTopology"),
-                limit=1,
-                offset=0,
-            ),
-        )
-        topology_uuid = _required_uuid(topology.id, "MolecularTopology")
-        result = next(
-            (item for item in search_page.items if item.id == topology_uuid),
-            None,
-        )
-        if result is None:
-            raise RuntimeError("persisted topology was not returned by its identity query")
         return MolecularTopologyDetail(
             **result.model_dump(),
             geometry_count=geometry_count,
+            thermodynamic_geometry_count=thermodynamic_geometry_count,
+            conformer_count=row[-1],
             logical_reaction_count=logical_reaction_count,
             derivation_count=derivation_count,
         )
@@ -1436,68 +1487,14 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
             page_geometry_ids = [
                 _required_uuid(geometry.id, "Geometry") for geometry, _, _, _, _, _ in rows
             ]
-            reaction_binding_counts: dict[UUID, int] = {}
-            transition_state_geometry_ids: set[UUID] = set()
-            if page_geometry_ids:
-                binding_rows = (
-                    await session.execute(
-                        select(
-                            col(MappedReactionNodeGeometry.geometry_id),
-                            func.count().label("reaction_binding_count"),
-                        )
-                        .join(
-                            MappedReactionNode,
-                            col(MappedReactionNodeGeometry.mapped_reaction_node_id)
-                            == col(MappedReactionNode.id),
-                        )
-                        .where(
-                            col(MappedReactionNodeGeometry.geometry_id).in_(page_geometry_ids),
-                            mapped_reaction_id_is_visible(
-                                scope,
-                                col(MappedReactionNode.mapped_reaction_id),
-                            ),
-                            geometry_has_thermodynamic_property_predicate(
-                                col(MappedReactionNodeGeometry.geometry_id)
-                            ),
-                        )
-                        .group_by(col(MappedReactionNodeGeometry.geometry_id))
-                    )
-                ).all()
-                reaction_binding_counts = {
-                    geometry_id: int(binding_count) for geometry_id, binding_count in binding_rows
-                }
-                transition_state_geometry_ids = set(
-                    (
-                        await session.execute(
-                            select(col(MappedReactionNodeGeometry.geometry_id))
-                            .distinct()
-                            .join(
-                                MappedReactionNode,
-                                col(MappedReactionNodeGeometry.mapped_reaction_node_id)
-                                == col(MappedReactionNode.id),
-                            )
-                            .where(
-                                col(MappedReactionNodeGeometry.geometry_id).in_(page_geometry_ids),
-                                col(MappedReactionNode.role)
-                                == MappedReactionNodeRole.TRANSITION_STATE,
-                                mapped_reaction_id_is_visible(
-                                    scope,
-                                    col(MappedReactionNode.mapped_reaction_id),
-                                ),
-                            )
-                        )
-                    )
-                    .scalars()
-                    .all()
-                )
+            bindings = await _geometry_bindings(session, scope, page_geometry_ids)
         return GeometryPage(
             items=[
                 _geometry_summary(
                     geometry,
                     topology,
                     int(calculations),
-                    reaction_binding_counts.get(_required_uuid(geometry.id, "Geometry"), 0),
-                    _required_uuid(geometry.id, "Geometry") in transition_state_geometry_ids,
+                    *bindings.get(_required_uuid(geometry.id, "Geometry"), (0, False)),
                     bool(has_frequency_data),
                     bool(has_imaginary_frequency),
                     float(similarity_score) if similarity_score is not None else None,
@@ -1535,107 +1532,26 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
             if row is None:
                 return None
             geometry, topology = row
-            has_frequency_data, has_imaginary_frequency, is_transition_state = (
-                await session.execute(
-                    select(
-                        _geometry_has_frequency_data_predicate(scope, geometry_id),
-                        _geometry_has_imaginary_frequency_predicate(scope, geometry_id),
-                        _geometry_is_transition_state_predicate(scope, geometry_id),
-                    )
-                )
-            ).one()
+            bindings = await _geometry_bindings(session, scope, [geometry_id])
+            rows = (await session.execute(_geometry_calculations(scope, [geometry_id]))).all()
             summary = _geometry_summary(
                 geometry,
                 topology,
-                int(
-                    (
-                        await session.execute(
-                            select(func.count())
-                            .select_from(CalculationFrame)
-                            .where(
-                                col(CalculationFrame.geometry_id) == geometry_id,
-                                frame_id_is_visible(scope, col(CalculationFrame.id)),
-                            )
-                        )
-                    ).scalar_one()
-                ),
-                int(
-                    (
-                        await session.execute(
-                            select(func.count())
-                            .select_from(MappedReactionNodeGeometry)
-                            .join(
-                                MappedReactionNode,
-                                col(MappedReactionNodeGeometry.mapped_reaction_node_id)
-                                == col(MappedReactionNode.id),
-                            )
-                            .where(
-                                col(MappedReactionNodeGeometry.geometry_id) == geometry_id,
-                                mapped_reaction_id_is_visible(
-                                    scope,
-                                    col(MappedReactionNode.mapped_reaction_id),
-                                ),
-                                geometry_has_thermodynamic_property_predicate(
-                                    col(MappedReactionNodeGeometry.geometry_id)
-                                ),
-                            )
-                        )
-                    ).scalar_one()
-                ),
-                bool(is_transition_state),
-                bool(has_frequency_data),
-                bool(has_imaginary_frequency),
+                len(rows),
+                *bindings.get(geometry_id, (0, False)),
+                any((row[0].frequency_count or 0) > 0 for row in rows),
+                any((row[0].negative_frequency_count or 0) > 0 for row in rows),
             )
-            frame_rows = (
-                await session.execute(
-                    _frame_select()
-                    .where(
-                        col(CalculationFrame.geometry_id) == geometry_id,
-                        frame_id_is_visible(scope, col(CalculationFrame.id)),
-                    )
-                    .order_by(col(CalculationFrame.file_frame_index))
-                )
-            ).all()
-            energy_rows = (
-                await session.execute(
-                    select(CalculationFrame, CalculationProtocol, ThermochemistryResult)
-                    .join(
-                        CalculationSegment,
-                        col(CalculationFrame.segment_id) == col(CalculationSegment.id),
-                    )
-                    .outerjoin(
-                        ThermochemistryResult,
-                        col(ThermochemistryResult.frame_id) == col(CalculationFrame.id),
-                    )
-                    .outerjoin(
-                        CalculationProtocol,
-                        col(CalculationSegment.protocol_id) == col(CalculationProtocol.id),
-                    )
-                    .where(
-                        col(CalculationFrame.geometry_id) == geometry_id,
-                        frame_id_is_visible(scope, col(CalculationFrame.id)),
-                    )
-                )
-            ).all()
             energy_view = geometry_energy_composites(
                 [geometry_id],
-                cast(
-                    Iterable[
-                        tuple[
-                            CalculationFrame,
-                            CalculationProtocol | None,
-                            ThermochemistryResult | None,
-                        ]
-                    ],
-                    energy_rows,
-                ),
+                ((row[0], row[6], row[7]) for row in rows),
             )[geometry_id].view
             energy_view = energy_view.model_copy(
                 update={"charge": geometry.charge, "multiplicity": geometry.multiplicity}
             )
         return GeometryDetail(
             **summary.model_dump(),
-            frames=[_frame_summary(*frame_row) for frame_row in frame_rows],
+            frames=[_frame_summary(*row[:-1]) for row in rows],
             energy_view=energy_view,
             coordinates=_geometry_coordinates(geometry),
         )
@@ -1804,6 +1720,8 @@ class ParseRevisionQueryService(UseCaseService):  # type: ignore[misc]
         artifact_file_id: UUID | None = None,
         status: str | None = None,
         source_format: str | None = None,
+        newest_first: bool = False,
+        include_protocols: bool = False,
         limit: QueryLimit = 50,
         offset: QueryOffset = 0,
     ) -> ParseRevisionPage:
@@ -1819,15 +1737,25 @@ class ParseRevisionQueryService(UseCaseService):  # type: ignore[misc]
         statement = (
             select(ParseRevision)
             .where(*predicates)
-            .order_by(col(ParseRevision.artifact_file_id), col(ParseRevision.revision_number))
+            .order_by(
+                col(ParseRevision.artifact_file_id),
+                col(ParseRevision.revision_number).desc()
+                if newest_first
+                else col(ParseRevision.revision_number),
+            )
             .offset(offset)
             .limit(limit)
         )
+        if include_protocols:
+            statement = statement.options(_revision_protocols(project_id))
         async with session_factory() as session:
             total = int((await session.execute(count_statement)).scalar_one())
             rows = (await session.execute(statement)).scalars().all()
         return ParseRevisionPage(
-            items=[_parse_revision_summary(row) for row in rows], page=_page(total, limit, offset)
+            items=[
+                _parse_revision_summary(row, include_protocols=include_protocols) for row in rows
+            ],
+            page=_page(total, limit, offset),
         )
 
     @query  # type: ignore[untyped-decorator]
@@ -2245,15 +2173,17 @@ class ReactionEnergyQueryService(UseCaseService):  # type: ignore[misc]
 
         scope = await query_visibility_scope(project_id=project_id)
         async with session_factory() as session:
-            mapped_reaction = (
+            has_unknown = (
                 await session.execute(
-                    select(MappedReaction).where(
+                    select(has_unknown_profile_sources(col(MappedReaction.id)))
+                    .select_from(MappedReaction)
+                    .where(
                         col(MappedReaction.id) == mapped_reaction_id,
                         mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
                     )
                 )
             ).scalar_one_or_none()
-            if mapped_reaction is None:
+            if has_unknown is None:
                 return None
             rows = (
                 (
@@ -2265,6 +2195,7 @@ class ReactionEnergyQueryService(UseCaseService):  # type: ignore[misc]
                             thermodynamic_profile_is_visible(
                                 scope,
                                 MappedReactionThermodynamicProfile,
+                                include_unknown=has_unknown,
                             ),
                         )
                         .order_by(

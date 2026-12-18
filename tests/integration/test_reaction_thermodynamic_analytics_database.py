@@ -11,6 +11,8 @@ from sqlmodel import Session, col, select
 from test_domain_query_filters import _create_domain_sample, _delete_domain_sample
 
 from tricycle_reaction_db.application.services import ReactionThermodynamicAnalyticsService
+from tricycle_reaction_db.application.services.queries import LogicalReactionQueryService
+from tricycle_reaction_db.application.services.query_visibility import query_visibility_scope
 from tricycle_reaction_db.core.chemistry_config import MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.db.models import (
@@ -251,7 +253,9 @@ async def test_export_filters_each_mapping_and_profile_within_one_logical_reacti
                             source_key_hash=hashlib.sha256(
                                 f"profile:{suffix}:{index}:{ordinal}".encode()
                             ).hexdigest(),
-                            electronic_level=["test"],
+                            electronic_level=(
+                                [None, "DFT", None, "B3LYP", "6-31+G(d)"] if ordinal else ["test"]
+                            ),
                             thermochemistry_level=["test"],
                             temperature_kelvin=298.15 + ordinal,
                             pressure_atm=1.0,
@@ -301,6 +305,66 @@ async def test_export_filters_each_mapping_and_profile_within_one_logical_reacti
             assert len(rows) == stats.profile_count == expected_rows
             assert {UUID(row["mapped_reaction_id"]) for row in rows} == expected
             assert stats.mapped_reaction_count == len(expected)
+
+        level = "B3LYP/6-31+G(d)//test"
+        scope = await query_visibility_scope(project_id=SYSTEM_PROJECT_ID)
+        assert level in await ReactionThermodynamicAnalyticsService.available_levels(scope)
+        selected = {"profile_level": level, "filter_expression": json.dumps(identity)}
+        stats = await ReactionThermodynamicAnalyticsService.statistics(
+            SYSTEM_PROJECT_ID, **selected
+        )
+        assert [(item.label, item.count) for item in stats.level_of_theory] == [(level, 1)]
+        stream = await ReactionThermodynamicAnalyticsService.export_csv(
+            SYSTEM_PROJECT_ID, **selected
+        )
+        rows = list(csv.DictReader(io.StringIO("".join([chunk async for chunk in stream]))))
+        assert [row["level_of_theory"] for row in rows] == [level]
+        paths = await LogicalReactionQueryService.list_for_scope(
+            scope, **selected, sort_by="minimum_reaction_gibbs_free_energy"
+        )
+        assert paths.page.total == paths.mapped_reaction_total == 1
+        assert paths.items[0].mapped_reaction_count == 1
+        assert paths.items[0].minimum_reaction_gibbs_free_energy_kcal_mol == pytest.approx(
+            float(rows[0]["reaction_gibbs_free_energy_kcal_mol"])
+        )
+        other = await LogicalReactionQueryService.list_for_scope(
+            scope, reaction_hash=identity["value"], profile_level="test", include_totals=False
+        )
+        assert other.page.total == 1
+        assert other.items[0].mapped_reaction_count == 3
+        assert other.items[0].minimum_reaction_gibbs_free_energy_kcal_mol < 0
+        absent = await LogicalReactionQueryService.list_for_scope(
+            scope,
+            profile_level="test//B3LYP/6-31+G(d)",
+            reaction_hash=identity["value"],
+            include_totals=False,
+        )
+        assert absent.page.total == 0 and not absent.items
+        # A different profile on the same mapping has a negative reaction energy.
+        wrong_level = await LogicalReactionQueryService.list_for_scope(
+            scope,
+            profile_level=level,
+            reaction_hash=identity["value"],
+            maximum_reaction_gibbs_free_energy_kcal_mol=0,
+        )
+        assert wrong_level.page.total == 0
+        advanced = json.dumps(
+            {
+                "operator": "and",
+                "conditions": [
+                    identity,
+                    {"field": "maximum_reaction_gibbs_free_energy_kcal_mol", "value": 0},
+                ],
+            }
+        )
+        rejected = await LogicalReactionQueryService.list_for_scope(
+            scope, filter_expression=advanced, profile_level=level
+        )
+        assert rejected.page.total == 0
+        rejected_stats = await ReactionThermodynamicAnalyticsService.statistics(
+            SYSTEM_PROJECT_ID, filter_expression=advanced, profile_level=level
+        )
+        assert rejected_stats.profile_count == 0
 
         await check(carbon, {mapped_ids[0], mapped_ids[2]}, 3)
         await check({"operator": "and", "conditions": [carbon, nitrogen]}, set(), 0)

@@ -1223,11 +1223,50 @@ def _profile_state_is_visible(
     return and_(visible_selection_exists, ~hidden_selection_exists)
 
 
+def has_unknown_profile_sources(mapped_reaction_id: Any) -> Any:
+    """Probe alongside the parent lookup to avoid planning unused JSON source checks."""
+
+    profile = MappedReactionThermodynamicProfile
+    return (
+        select(1)
+        .select_from(profile)
+        .where(
+            col(profile.mapped_reaction_id) == mapped_reaction_id,
+            col(profile.policy_version) == MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION,
+            col(profile.source_visibility_status) == ThermodynamicProfileSourceVisibility.UNKNOWN,
+        )
+        .exists()
+    )
+
+
+async def needs_profile_source_checks(
+    session: Any,
+    owner: Any,
+    *filters: Any,
+) -> bool:
+    """Probe once per page or analysis, without expanding legacy JSON sources."""
+    profile = MappedReactionThermodynamicProfile
+    legacy = (
+        select(1)
+        .select_from(profile)
+        .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
+        .where(
+            owner,
+            *filters,
+            col(profile.policy_version) == MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION,
+            col(profile.source_visibility_status) == ThermodynamicProfileSourceVisibility.UNKNOWN,
+        )
+        .exists()
+    )
+    return bool((await session.execute(select(legacy))).scalar_one())
+
+
 def thermodynamic_profile_is_visible(
     scope: QueryVisibilityScope,
     profile: Any = MappedReactionThermodynamicProfile,
     *,
     mapped_reaction_id: Any | None = None,
+    include_unknown: bool = True,
 ) -> Any:
     """Return a fail-closed source authorization predicate for one profile."""
 
@@ -1260,6 +1299,14 @@ def thermodynamic_profile_is_visible(
                 )
                 .correlate(profile)
                 .exists()
+            )
+        if not include_unknown:
+            # A newly inserted unknown row must still fail closed on this read.
+            return and_(
+                current_policy,
+                parent_is_owned,
+                col(profile.source_visibility_status)
+                == ThermodynamicProfileSourceVisibility.VISIBLE,
             )
     else:
         parent_is_owned = col(profile.mapped_reaction_id).in_(
@@ -2279,9 +2326,11 @@ __all__ = [
     "frame_id_is_visible",
     "formula_id_is_visible",
     "geometry_id_is_visible",
+    "has_unknown_profile_sources",
     "logical_reaction_id_is_visible",
     "manifest_binding_id_is_visible",
     "mapped_reaction_id_is_visible",
+    "needs_profile_source_checks",
     "parse_revision_id_is_visible",
     "query_visibility_scope",
     "thermodynamic_profile_is_visible",

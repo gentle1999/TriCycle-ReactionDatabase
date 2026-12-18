@@ -2,11 +2,12 @@
 
 import json
 from datetime import datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 from nexusx import UseCaseService, query  # type: ignore[import-untyped]
 from sqlalchemy import func, literal, or_, select
+from sqlalchemy.orm import defer
 from sqlmodel import col
 
 from tricycle_reaction_db.application.dtos import (
@@ -33,11 +34,12 @@ from tricycle_reaction_db.application.services.queries import (
     _required_uuid,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
+    QueryVisibilityScope,
     derived_artifact_id_is_visible,
-    frame_id_is_visible,
     manifest_binding_id_is_visible,
     query_visibility_scope,
     topology_derivation_id_is_visible,
+    visible_frame_ids,
     workflow_manifest_id_is_visible,
 )
 from tricycle_reaction_db.db.models import (
@@ -692,11 +694,12 @@ class MolecularTopologyDerivationQueryService(UseCaseService):  # type: ignore[m
             select(func.count()).select_from(MolecularTopologyDerivation).where(*predicates)
         )
         statement = (
-            select(MolecularTopologyDerivation, MolecularTopology)
+            select(MolecularTopologyDerivation, col(MolecularTopology.canonical_isomeric_smiles))
             .join(
                 MolecularTopology,
                 col(MolecularTopologyDerivation.topology_id) == col(MolecularTopology.id),
             )
+            .options(defer(cast(Any, MolecularTopologyDerivation.reconstruction_metadata)))
             .where(*predicates)
             .order_by(
                 col(MolecularTopologyDerivation.topology_id),
@@ -708,9 +711,13 @@ class MolecularTopologyDerivationQueryService(UseCaseService):  # type: ignore[m
         async with session_factory() as session:
             total = int((await session.execute(count_statement)).scalar_one())
             rows = (await session.execute(statement)).all()
+            counts = await _derivation_counts(
+                session,
+                scope,
+                [_required_uuid(row[0].id, "MolecularTopologyDerivation") for row in rows],
+            )
             summaries = [
-                await _derivation_summary(session, derivation, topology, scope)
-                for derivation, topology in rows
+                _derivation_summary(derivation, smiles, counts) for derivation, smiles in rows
             ]
         return MolecularTopologyDerivationPage(
             items=summaries,
@@ -727,7 +734,10 @@ class MolecularTopologyDerivationQueryService(UseCaseService):  # type: ignore[m
         async with session_factory() as session:
             row = (
                 await session.execute(
-                    select(MolecularTopologyDerivation, MolecularTopology)
+                    select(
+                        MolecularTopologyDerivation,
+                        col(MolecularTopology.canonical_isomeric_smiles),
+                    )
                     .join(
                         MolecularTopology,
                         col(MolecularTopologyDerivation.topology_id) == col(MolecularTopology.id),
@@ -743,8 +753,9 @@ class MolecularTopologyDerivationQueryService(UseCaseService):  # type: ignore[m
             ).first()
             if row is None:
                 return None
-            derivation, topology = row
-            summary = await _derivation_summary(session, derivation, topology, scope)
+            derivation, smiles = row
+            counts = await _derivation_counts(session, scope, [derivation_id])
+            summary = _derivation_summary(derivation, smiles, counts)
         return MolecularTopologyDerivationDetail(
             **summary.model_dump(),
             reconstruction_metadata_json=json.dumps(
@@ -755,28 +766,38 @@ class MolecularTopologyDerivationQueryService(UseCaseService):  # type: ignore[m
         )
 
 
-async def _derivation_summary(
-    session: Any,
+async def _derivation_counts(
+    session: Any, scope: QueryVisibilityScope, derivation_ids: list[UUID]
+) -> dict[UUID, tuple[int, int]]:
+    """Count only frames for this page, using the source joins once."""
+    if not derivation_ids:
+        return {}
+    key = col(CalculationFrame.topology_derivation_id)
+    statement = (
+        visible_frame_ids(scope)
+        .where(key.in_(derivation_ids))
+        .with_only_columns(
+            key, func.count(), func.count(func.distinct(col(CalculationFrame.geometry_id)))
+        )
+        .group_by(key)
+    )
+    return {
+        key_id: (count, geometries)
+        for key_id, count, geometries in (await session.execute(statement)).all()
+    }
+
+
+def _derivation_summary(
     derivation: MolecularTopologyDerivation,
-    topology: MolecularTopology,
-    scope: Any,
+    smiles: str | None,
+    counts: dict[UUID, tuple[int, int]],
 ) -> MolecularTopologyDerivationSummary:
     derivation_id = _required_uuid(derivation.id, "MolecularTopologyDerivation")
-    frame_count, geometry_count = (
-        await session.execute(
-            select(
-                func.count(col(CalculationFrame.id)),
-                func.count(func.distinct(col(CalculationFrame.geometry_id))),
-            ).where(
-                col(CalculationFrame.topology_derivation_id) == derivation_id,
-                frame_id_is_visible(scope, col(CalculationFrame.id)),
-            )
-        )
-    ).one()
+    frame_count, geometry_count = counts.get(derivation_id, (0, 0))
     return MolecularTopologyDerivationSummary(
         id=derivation_id,
         topology_id=derivation.topology_id,
-        canonical_isomeric_smiles=topology.canonical_isomeric_smiles,
+        canonical_isomeric_smiles=smiles,
         reconstruction_method=derivation.reconstruction_method,
         reconstruction_version=derivation.reconstruction_version,
         provenance_schema_version=derivation.provenance_schema_version,

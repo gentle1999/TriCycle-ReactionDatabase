@@ -37,7 +37,7 @@ _PUBLIC_PATHS = {
 # a GET may stream a download, and several read-only filters use a POST body.
 _CATALOG_GET_PATH = re.compile(
     r"/api/(?:"
-    r"workspace/(?:projects|totals|(?:catalog|sources)/(?:artifacts|frames|geometries|topologies|reactions|mapped-reactions)(?:/[^/]+)?)"
+    r"workspace/(?:projects|totals|reaction-profile-levels|(?:catalog|sources)/(?:artifacts|frames|geometries|topologies|reactions|mapped-reactions)(?:/[^/]+)?)"
     r"|artifacts(?:/[^/]+(?:/preview)?)?"
     r"|(?:logical-reactions|calculation-frames)(?:/[^/]+)?"
     r"|mapped-reactions(?:/thermodynamics/statistics|/[^/]+(?:/(?:thermodynamics|energy-profile))?)?"
@@ -49,6 +49,7 @@ _CATALOG_GET_PATH = re.compile(
 _CATALOG_POST_PATHS = {
     "/api/workspace/reactions",
     "/api/workspace/geometries",
+    "/api/workspace/topologies",
     "/api/workspace/artifacts",
     "/api/workspace/statistics",
     "/api/mapped-reactions/thermodynamics/statistics",

@@ -73,13 +73,13 @@ def format_composite_level_of_theory(
     electronic_level: Sequence[object | None],
     thermochemistry_level: Sequence[object | None],
 ) -> str:
-    """Format thermochemistry//single-point levels in the requested display order."""
+    """Show single-point//geometry optimization, using the thermal protocol for geometry."""
 
     electronic = format_protocol_level(electronic_level)
     thermochemistry = format_protocol_level(thermochemistry_level)
     if electronic == thermochemistry:
         return electronic
-    return f"{thermochemistry}//{electronic}"
+    return f"{electronic}//{thermochemistry}"
 
 
 def _required_float(value: float | None, *, label: str) -> float:

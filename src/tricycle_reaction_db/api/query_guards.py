@@ -54,6 +54,7 @@ _MOLECULE_QUERY_PATHS = {
     "/api/topologies/search",
     "/api/chemistry/representations",
     "/api/workspace/geometries",
+    "/api/workspace/topologies",
     "/api/chemistry/reactions",
     "/api/chemistry/reactions/validate",
 }
@@ -94,6 +95,7 @@ def _is_read_request(method: str, path: str) -> bool:
             "/api/workspace/reactions",
             "/api/workspace/artifacts",
             "/api/workspace/geometries",
+            "/api/workspace/topologies",
             "/api/workspace/export.csv",
         }
         or (path.startswith("/api/") and "_query_service/" in path)

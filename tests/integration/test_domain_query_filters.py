@@ -8,10 +8,12 @@ from uuid import UUID, uuid4
 
 import numpy as np
 import pytest
+from httpx import ASGITransport, AsyncClient
 from rdkit import Chem
-from sqlalchemy import create_engine, func, select, text
+from sqlalchemy import create_engine, delete, func, select, text
 from sqlmodel import Session, col
 
+from tricycle_reaction_db.api.app import create_app
 from tricycle_reaction_db.application.services import (
     CalculationProtocolQueryService,
     CalculationQueryService,
@@ -19,6 +21,7 @@ from tricycle_reaction_db.application.services import (
     LogicalReactionQueryService,
     MappedReactionQueryService,
     MolecularTopologyDetailQueryService,
+    ParseRevisionQueryService,
     ScientificArrayQueryService,
     TransitionStateInferenceQueryService,
 )
@@ -40,6 +43,7 @@ from tricycle_reaction_db.db.models import (
     MappedReaction,
     MappedReactionNode,
     MappedReactionNodeGeometry,
+    MappedReactionParticipant,
     MappedReactionThermodynamicProfile,
     MolecularFormula,
     MolecularTopology,
@@ -291,6 +295,7 @@ def _create_domain_sample(session: Session) -> tuple[Any, ...]:
         minimum_reaction_gibbs_free_energy_kcal_mol=1.0,
         maximum_reaction_gibbs_free_energy_kcal_mol=1.0,
     )
+    assert mapped_reaction.id is not None
     profile_state = {"topologies": [{"geometry_id": str(geometry.id)}]}
     profile = MappedReactionThermodynamicProfile(
         id=uuid4(),
@@ -1166,7 +1171,7 @@ def test_endpoint_topology_resolves_logical_reactions(
 def test_transition_state_node_topology_resolves_reactions(
     development_query_principal: object,
 ) -> None:
-    """A topology used only by a TS node must resolve both reaction views."""
+    """Only the topology bound at the TS can match a TS-scoped reverse lookup."""
 
     engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
     sample: tuple[Any, ...] | None = None
@@ -1289,7 +1294,9 @@ def test_transition_state_node_topology_resolves_reactions(
             session.add(transition_state_frame)
             session.flush()
 
-            node = (
+            # Keep the original topology on the reaction sides, with a distinct TS.
+            assert mapped_reaction.id is not None
+            reactant_node = (
                 session.execute(
                     select(MappedReactionNode)
                     .where(col(MappedReactionNode.mapped_reaction_id) == mapped_reaction.id)
@@ -1298,6 +1305,30 @@ def test_transition_state_node_topology_resolves_reactions(
                 .scalars()
                 .one()
             )
+            reactant_node.role = MappedReactionNodeRole.REACTANT
+            reactant_node.node_key = "reactant"
+            for participant in sample[7].participants:
+                session.add(
+                    MappedReactionParticipant(
+                        mapped_reaction_id=mapped_reaction.id,
+                        logical_reaction_participant_id=participant.id,
+                        concrete_topology_id=participant.topology_id,
+                        side=participant.side,
+                        template_index=0,
+                        atom_map_numbers=[1, 2],
+                        mapped_smiles="[H:1][H:2]",
+                    )
+                )
+            session.flush()
+            node = MappedReactionNode(
+                id=uuid4(),
+                mapped_reaction_id=mapped_reaction.id,
+                node_key="transition-state",
+                node_index=1,
+                role=MappedReactionNodeRole.TRANSITION_STATE,
+            )
+            session.add(node)
+            session.flush()
             assert node.id is not None and transition_state_geometry.id is not None
             transition_state_binding = MappedReactionNodeGeometry(
                 mapped_reaction_node_id=node.id,
@@ -1340,6 +1371,35 @@ def test_transition_state_node_topology_resolves_reactions(
         )
         assert mapped_page.page.total == 1
         assert [item.id for item in mapped_page.items] == [sample[6].id]
+
+        participant_page = asyncio.run(
+            MappedReactionQueryService.list_mapped_reactions(
+                project_id=SYSTEM_PROJECT_ID,
+                topology_id=sample[5].id,
+            )
+        )
+        assert [item.id for item in participant_page.items] == [sample[6].id]
+        participant_as_ts = asyncio.run(
+            MappedReactionQueryService.list_mapped_reactions(
+                project_id=SYSTEM_PROJECT_ID,
+                topology_id=sample[5].id,
+                node_role=MappedReactionNodeRole.TRANSITION_STATE.value,
+            )
+        )
+        assert participant_as_ts.page.total == 0
+        assert participant_as_ts.items == []
+        for role, expected in (
+            (MappedReactionNodeRole.REACTANT, [mapped_reaction.id]),
+            (MappedReactionNodeRole.TRANSITION_STATE, []),
+        ):
+            by_geometry = asyncio.run(
+                MappedReactionQueryService.list_mapped_reactions(
+                    project_id=SYSTEM_PROJECT_ID,
+                    geometry_id=sample[4].id,
+                    node_role=role.value,
+                )
+            )
+            assert [item.id for item in by_geometry.items] == expected
     finally:
         with Session(engine) as session:
             if transition_state_binding is not None and transition_state_binding.id is not None:
@@ -1382,7 +1442,7 @@ def test_transition_state_node_topology_resolves_reactions(
         asyncio.run(dispose_engine())
 
 
-def test_logical_reactions_are_grouped_by_reactant_set_across_pages(
+def test_logical_reaction_creation_time_and_reactant_order_across_pages(
     development_query_principal: object,
 ) -> None:
     engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
@@ -1430,6 +1490,7 @@ def test_logical_reactions_are_grouped_by_reactant_set_across_pages(
                 logical = LogicalReaction(
                     id=uuid4(),
                     project_id=SYSTEM_PROJECT_ID,
+                    created_at=datetime(2025, 1, 1 + index // 2, tzinfo=UTC),
                     reaction_key=f"grouped:{suffix}:{index}",
                     label=f"Grouped reaction {index}",
                     reaction_hash=_fixture_hash(f"grouped-logical:{suffix}:{index}"),
@@ -1482,25 +1543,31 @@ def test_logical_reactions_are_grouped_by_reactant_set_across_pages(
         for row in reaction_rows:
             reaction_created_at[cast(UUID, row[0])] = cast(datetime, row[1])
         page_size = 2
-        first_page = asyncio.run(
-            LogicalReactionQueryService.list_logical_reactions(
-                project_id=SYSTEM_PROJECT_ID,
-                limit=page_size,
-                offset=0,
-            )
-        )
-        actual_ids = [item.id for item in first_page.items]
-        for page_offset in range(page_size, first_page.page.total, page_size):
-            page = asyncio.run(
-                LogicalReactionQueryService.list_logical_reactions(
-                    project_id=SYSTEM_PROJECT_ID,
-                    limit=page_size,
-                    offset=page_offset,
-                )
-            )
-            actual_ids.extend(item.id for item in page.items)
 
-        assert first_page.page.total == len(reaction_rows)
+        def page_ids(**sorting: str) -> list[UUID]:
+            ids: list[UUID] = []
+            for page_offset in range(0, len(reaction_rows), page_size):
+                page = asyncio.run(
+                    LogicalReactionQueryService.list_logical_reactions(
+                        project_id=SYSTEM_PROJECT_ID,
+                        limit=page_size,
+                        offset=page_offset,
+                        **sorting,
+                    )
+                )
+                assert page.page.total == len(reaction_rows)
+                ids.extend(item.id for item in page.items)
+            return ids
+
+        newest_first = sorted(
+            reaction_created_at,
+            key=lambda uid: (reaction_created_at[uid], uid),
+            reverse=True,
+        )
+        assert page_ids() == newest_first
+        assert page_ids(sort_by="created_at", sort_direction="desc") == newest_first
+        assert page_ids(sort_by="created_at", sort_direction="asc") == newest_first[::-1]
+        actual_ids = page_ids(sort_by="reactants")
         assert set(actual_ids) == set(reaction_created_at)
 
         seen_reactant_sets: set[tuple[tuple[str, int], ...]] = set()
@@ -1540,14 +1607,14 @@ def test_logical_reactions_are_grouped_by_reactant_set_across_pages(
                         session.delete(row)
                     session.flush()
                 if grouped_topology_id is not None:
-                    topology = session.get(MolecularTopology, grouped_topology_id)
-                    if topology is not None:
-                        session.delete(topology)
+                    saved_topology = session.get(MolecularTopology, grouped_topology_id)
+                    if saved_topology is not None:
+                        session.delete(saved_topology)
                         session.flush()
                 if grouped_formula_id is not None:
-                    formula = session.get(MolecularFormula, grouped_formula_id)
-                    if formula is not None:
-                        session.delete(formula)
+                    saved_formula = session.get(MolecularFormula, grouped_formula_id)
+                    if saved_formula is not None:
+                        session.delete(saved_formula)
                 session.commit()
         engine.dispose()
         asyncio.run(dispose_engine())
@@ -1605,6 +1672,21 @@ def test_protocol_version_family_and_solvation_filters_compose(
             protocol_id = protocol.id
             assert segment.id is not None
             segment_id = segment.id
+
+        revisions = asyncio.run(
+            ParseRevisionQueryService.list_parse_revisions(
+                project_id=SYSTEM_PROJECT_ID,
+                artifact_file_id=revision.artifact_file_id,
+                newest_first=True,
+                include_protocols=True,
+                limit=1,
+            )
+        )
+        protocols = revisions.items[0].segment_protocols
+        assert [item.segment_index for item in protocols] == [0, next_segment_index]
+        assert protocols[0].task_requests == ["frequency"]
+        assert protocols[1].id == protocol_id
+        assert protocols[1].solvation_model == protocol.solvation_model
 
         page = asyncio.run(
             CalculationProtocolQueryService.list_calculation_protocols(
@@ -1835,6 +1917,7 @@ async def test_logical_reaction_totals_include_all_child_paths_before_pagination
             )
             session.add(alternate)
             session.flush()
+            assert alternate.id is not None
             for index, role in enumerate(
                 (MappedReactionNodeRole.TRANSITION_STATE, MappedReactionNodeRole.REACTANT)
             ):
@@ -1847,6 +1930,7 @@ async def test_logical_reaction_totals_include_all_child_paths_before_pagination
                 )
                 session.add(node)
                 session.flush()
+                assert node.id is not None
                 session.add(
                     MappedReactionNodeGeometry(
                         mapped_reaction_node_id=node.id,
@@ -1961,5 +2045,290 @@ async def test_logical_reaction_totals_include_all_child_paths_before_pagination
     finally:
         with Session(engine) as session:
             for sample in samples:
+                _delete_domain_sample(session, sample)
+        engine.dispose()
+
+
+def test_empty_spectrum_is_not_a_zero_negative_frequency_result(
+    development_query_principal: object,
+) -> None:
+    engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
+    sample: tuple[Any, ...] | None = None
+    try:
+        with Session(engine, expire_on_commit=False) as session:
+            sample = _create_domain_sample(session)
+            frame = cast(CalculationFrame, sample[1])
+            for count, status in ((0, "unavailable"), (1, "absent")):
+                frame.frequency_count = count
+                frame.lowest_frequency_cm1 = 42.0 if count else None
+                frame.negative_frequency_count = 0
+                session.commit()
+                frames = asyncio.run(
+                    CalculationQueryService.list_calculation_frames(
+                        project_id=SYSTEM_PROJECT_ID,
+                        geometry_id=frame.geometry_id,
+                        has_frequencies=bool(count),
+                    )
+                )
+                assert frames.page.total == 1
+                assert frames.items[0].negative_frequency_count == (0 if count else None)
+                matches = asyncio.run(
+                    CalculationQueryService.list_calculation_frames(
+                        project_id=SYSTEM_PROJECT_ID,
+                        geometry_id=frame.geometry_id,
+                        maximum_negative_frequency_count=0,
+                    )
+                )
+                assert matches.page.total == count
+                detail = asyncio.run(
+                    GeometryQueryService.get_geometry(
+                        project_id=SYSTEM_PROJECT_ID,
+                        geometry_id=frame.geometry_id,
+                    )
+                )
+                assert detail is not None
+                assert detail.imaginary_frequency_status == status
+                geometries = asyncio.run(
+                    GeometryQueryService.list_geometries(
+                        project_id=SYSTEM_PROJECT_ID,
+                        topology_id=sample[5].id,
+                        imaginary_frequency_status=status,
+                    )
+                )
+                assert [item.id for item in geometries.items] == [frame.geometry_id]
+    finally:
+        if sample is not None:
+            with Session(engine) as session:
+                _delete_domain_sample(session, sample)
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
+async def test_topology_card_counts_visible_geometries_with_thermochemistry() -> None:
+    engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
+    sample = None
+    try:
+        with Session(engine, expire_on_commit=False) as session:
+            sample = _create_domain_sample(session)
+            topology_id = str(sample[5].id)
+        async with AsyncClient(
+            transport=ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            response = await client.post(
+                "/api/workspace/topologies",
+                json={
+                    "project_id": str(SYSTEM_PROJECT_ID),
+                    "topology_id": topology_id,
+                },
+            )
+            assert response.status_code == 200, response.text
+            (item,) = response.json()["items"]
+            assert item["id"] == topology_id
+            assert item["geometry_count"] == item["thermodynamic_geometry_count"] == 1
+            detail = await client.post(
+                "/api/molecular_topology_detail_query_service/get_topology",
+                json={
+                    "project_id": str(SYSTEM_PROJECT_ID),
+                    "topology_id": topology_id,
+                },
+            )
+            assert detail.status_code == 200, detail.text
+            assert (
+                detail.json()["thermodynamic_geometry_count"]
+                == item["thermodynamic_geometry_count"]
+            )
+            assert detail.json()["geometry_count"] == item["geometry_count"]
+            assert detail.json()["conformer_count"] == item["conformer_count"] == 1
+
+            # Multiple calculations on one geometry count once. A second
+            # nonempty spectrum that contradicts the first disqualifies it.
+            extra_id = uuid4()
+            for negative in (1, 0, None):
+                with Session(engine) as session:
+                    if negative == 1:
+                        extra = CalculationFrame(
+                            **sample[1].model_dump(
+                                exclude={"id", "frame_index", "file_frame_index", "created_at"}
+                            ),
+                            id=extra_id,
+                            frame_index=1,
+                            file_frame_index=1,
+                        )
+                        session.add(extra)
+                    else:
+                        extra = session.get(CalculationFrame, extra_id)
+                        assert extra is not None
+                        if negative == 0:
+                            extra.negative_frequency_count = 0
+                            extra.lowest_frequency_cm1 = 100.0
+                        else:
+                            session.delete(extra)
+                    session.commit()
+                page = await client.post(
+                    "/api/workspace/topologies",
+                    json={"project_id": str(SYSTEM_PROJECT_ID), "topology_id": topology_id},
+                )
+                assert page.status_code == 200, page.text
+                (card,) = page.json()["items"]
+                assert card["conformer_count"] == int(negative != 0)
+
+            for is_ts, modes, negative, expected in (
+                (True, 2, 2, 0),
+                (True, 1, 0, 0),
+                (False, 1, 1, 0),
+                (False, 1, 0, 1),
+                (False, 0, 0, 0),
+                (False, None, None, 0),
+            ):
+                with Session(engine) as session:
+                    frame = session.get(CalculationFrame, sample[1].id)
+                    assert frame is not None
+                    frame.frequency_count = modes
+                    frame.negative_frequency_count = negative
+                    frame.lowest_frequency_cm1 = (-100.0 if negative else 100.0) if modes else None
+                    node = session.execute(
+                        select(MappedReactionNode).where(
+                            col(MappedReactionNode.mapped_reaction_id) == sample[6].id
+                        )
+                    ).scalar_one()
+                    node.role = (
+                        MappedReactionNodeRole.TRANSITION_STATE
+                        if is_ts
+                        else MappedReactionNodeRole.INTERMEDIATE
+                    )
+                    session.commit()
+                page = await client.post(
+                    "/api/workspace/topologies",
+                    json={
+                        "project_id": str(SYSTEM_PROJECT_ID),
+                        "topology_id": topology_id,
+                        "thermodynamic_only": True,
+                        "sort_by": "conformer_count",
+                    },
+                )
+                assert page.status_code == 200, page.text
+                (card,) = page.json()["items"]
+                assert card["geometry_count"] == card["thermodynamic_geometry_count"] == 1
+                assert card["conformer_count"] == expected
+    finally:
+        await dispose_engine()
+        if sample:
+            with Session(engine) as session:
+                _delete_domain_sample(session, sample)
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
+async def test_topology_count_order_ranges_and_thermal_membership() -> None:
+    engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
+    samples: list[tuple[Any, ...]] = []
+    try:
+        with Session(engine, expire_on_commit=False) as session:
+            for _ in range(6):
+                samples.append(_create_domain_sample(session))
+            ids = [str(s[5].id) for s in samples]
+            # Six equivalent fixture graphs. Group their geometries to give
+            # the first two topologies opposite total and thermal rankings.
+            for index, owner in [(2, 0), (3, 0), (4, 1)]:
+                samples[index][4].topology = samples[owner][5]
+            session.flush()
+            session.execute(
+                delete(ThermochemistryResult).where(
+                    col(ThermochemistryResult.frame_id).in_([samples[i][1].id for i in (2, 3, 5)])
+                )
+            )
+            session.commit()
+
+        path = "/api/workspace/topologies"
+        expression = json.dumps(
+            {
+                "operator": "or",
+                "conditions": [{"field": "topology_id", "value": key} for key in ids],
+            }
+        )
+        async with AsyncClient(
+            transport=ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+
+            async def query(**kwargs: Any) -> dict[str, Any]:
+                response = await client.post(
+                    path,
+                    json={
+                        "project_id": str(SYSTEM_PROJECT_ID),
+                        "filter_expression": expression,
+                        **kwargs,
+                    },
+                )
+                assert response.status_code == 200, response.text
+                return response.json()
+
+            for field, expected in (
+                ("geometry_count", [0, 1]),
+                ("thermodynamic_geometry_count", [1, 0]),
+                ("conformer_count", [1, 0]),
+            ):
+                for direction, order in (("desc", expected), ("asc", expected[::-1])):
+                    for offset, index in enumerate(order):
+                        result = await query(
+                            sort_by=field,
+                            sort_direction=direction,
+                            thermodynamic_only=True,
+                            limit=1,
+                            offset=offset,
+                        )
+                        assert result["page"]["total"] == 2
+                        (item,) = result["items"]
+                        assert item["id"] == ids[index]
+                        assert (item["geometry_count"], item["thermodynamic_geometry_count"]) == [
+                            (3, 1),
+                            (2, 2),
+                        ][index]
+            all_items = await query(
+                sort_by="geometry_count", sort_direction="asc", thermodynamic_only=False
+            )
+            assert [i["geometry_count"] for i in all_items["items"]] == [0, 0, 0, 1, 2, 3]
+            assert [i["id"] for i in all_items["items"][:3]] == sorted(ids[2:5])
+            assert all_items["items"][3]["thermodynamic_geometry_count"] == 0
+            assert [i["conformer_count"] for i in all_items["items"]] == [0, 0, 0, 0, 2, 1]
+            bounded = await query(
+                filter_expression=json.dumps(
+                    {
+                        "operator": "and",
+                        "conditions": [
+                            {"field": "topology_id", "value": ids[0]},
+                            {"field": "minimum_geometry_count", "value": 3},
+                            {"field": "maximum_thermodynamic_geometry_count", "value": 1},
+                            {"field": "minimum_conformer_count", "value": 1},
+                        ],
+                    }
+                )
+            )
+            assert bounded["page"]["total"] == 1
+            # Retiring the only thermal source removes topology 0 from the
+            # filtered page, while both nonthermal geometries remain visible.
+            with Session(engine) as session:
+                artifact = session.get(ArtifactFile, samples[0][10].id)
+                assert artifact
+                artifact.storage_status = StorageStatus.RETIRED
+                session.commit()
+            assert (await query(thermodynamic_only=True))["page"]["total"] == 1
+            remaining = await query(thermodynamic_only=False)
+            item = next(i for i in remaining["items"] if i["id"] == ids[0])
+            assert (item["geometry_count"], item["thermodynamic_geometry_count"]) == (2, 0)
+            assert item["conformer_count"] == 0
+            with Session(engine) as session:
+                artifact = session.get(ArtifactFile, samples[0][10].id)
+                assert artifact
+                artifact.storage_status = StorageStatus.AVAILABLE
+                session.commit()
+            restored = await query(thermodynamic_only=True)
+            assert restored["page"]["total"] == 2
+            assert next(i for i in restored["items"] if i["id"] == ids[0])["conformer_count"] == 1
+    finally:
+        await dispose_engine()
+        with Session(engine) as session:
+            for sample in reversed(samples):
                 _delete_domain_sample(session, sample)
         engine.dispose()

@@ -5,7 +5,7 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from math import isfinite
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 from molalchemy.helpers import rdkit_col
@@ -31,7 +31,7 @@ from molalchemy.rdkit.functions import (
 )
 from molalchemy.types import CString
 from nexusx import UseCaseService, query  # type: ignore[import-untyped]
-from pydantic import Field
+from pydantic import BaseModel, ConfigDict, Field
 from rdkit import Chem
 from rdkit.Chem import rdChemReactions
 from sqlalchemy import Boolean, Text, and_, case, false, func, literal, not_, or_, select
@@ -67,6 +67,7 @@ from tricycle_reaction_db.application.dtos import (
     MolecularFormulaRangeQuery,
     MolecularFormulaSummary,
     MolecularTopologyDerivationView,
+    MolecularTopologyFilters,
     MolecularTopologySearchPage,
     MolecularTopologySearchQuery,
     MolecularTopologySearchResult,
@@ -80,6 +81,10 @@ from tricycle_reaction_db.application.dtos import (
     VibrationView,
     parsed_comments_view,
 )
+from tricycle_reaction_db.application.dtos.query_views import (
+    TopologyCatalogItem,
+    TopologyCatalogPage,
+)
 from tricycle_reaction_db.application.query_cost import (
     QueryBudgetExceeded,
     enforce_structure_input_budget,
@@ -88,7 +93,6 @@ from tricycle_reaction_db.application.services.artifact_content import (
     artifact_preview_available,
 )
 from tricycle_reaction_db.application.services.authorization import ProjectPermission
-from tricycle_reaction_db.application.services.da_reaction_center import da_center_predicate
 from tricycle_reaction_db.application.services.geometry_energy import (
     GeometryEnergyComposite,
     geometry_energy_composites,
@@ -96,11 +100,15 @@ from tricycle_reaction_db.application.services.geometry_energy import (
 )
 from tricycle_reaction_db.application.services.query_visibility import (
     QueryVisibilityScope,
+    calculation_frame_is_visible,
+    catalog_topology_is_visible,
     formula_id_is_visible,
     frame_id_is_visible,
     geometry_id_is_visible,
+    has_unknown_profile_sources,
     logical_reaction_id_is_visible,
     mapped_reaction_id_is_visible,
+    needs_profile_source_checks,
     query_visibility_scope,
     thermodynamic_profile_is_visible,
     topology_derivation_id_is_visible,
@@ -110,6 +118,7 @@ from tricycle_reaction_db.application.services.query_visibility import (
 )
 from tricycle_reaction_db.application.services.reaction_geometry_policy import (
     geometry_has_thermodynamic_property_predicate,
+    geometry_ids_with_thermodynamic_property,
 )
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.db.models import (
@@ -142,6 +151,7 @@ from tricycle_reaction_db.db.models import (
     ScientificArray,
     ScientificArrayAssignment,
     ThermochemistryResult,
+    TopologyGeometryCount,
     TransitionStateEndpoint,
     TransitionStateInference,
     VibrationResult,
@@ -153,6 +163,7 @@ from tricycle_reaction_db.domain.enums import (
     FrameRole,
     LogicalReactionParticipantSide,
     MappedReactionKind,
+    MappedReactionNodeRole,
     OptimizationStatus,
     ParseStatus,
     ReactionClass,
@@ -284,6 +295,42 @@ def _logical_reaction_ids_for_topology(topology_id: UUID, *, project_id: UUID) -
         endpoint_reaction_ids,
         transition_state_node_reaction_ids,
     )
+
+
+def _mapped_reaction_ids_for_node(
+    scope: QueryVisibilityScope,
+    *,
+    node_role: str | None,
+    topology_id: UUID | None = None,
+    geometry_id: UUID | None = None,
+) -> Any:
+    """Match role and geometry constraints on the same node binding."""
+
+    ids = select(col(MappedReactionNode.mapped_reaction_id))
+    if node_role is not None:
+        ids = ids.where(col(MappedReactionNode.role) == node_role)
+    if topology_id is None and geometry_id is None:
+        return ids
+
+    ids = ids.join(
+        MappedReactionNodeGeometry,
+        col(MappedReactionNodeGeometry.mapped_reaction_node_id) == col(MappedReactionNode.id),
+    )
+    if topology_id is not None:
+        ids = ids.join(
+            Geometry, col(MappedReactionNodeGeometry.geometry_id) == col(Geometry.id)
+        ).where(col(Geometry.topology_id) == topology_id)
+    if geometry_id is not None:
+        ids = ids.where(
+            col(MappedReactionNodeGeometry.geometry_id) == geometry_id,
+            geometry_has_thermodynamic_property_predicate(
+                col(MappedReactionNodeGeometry.geometry_id)
+            ),
+            geometry_id_is_visible(scope, literal(geometry_id)),
+        )
+    else:
+        ids = ids.where(geometry_id_is_visible(scope, col(Geometry.id)))
+    return ids
 
 
 def reaction_smarts_from_mol_blocks(
@@ -529,24 +576,40 @@ def _mapped_reaction_count_expression(scope: Any) -> Any:
     )
 
 
-def _logical_reaction_totals_statement(scope: Any, predicates: Sequence[Any]) -> Any:
-    """Aggregate all children of matched paths without per-geometry visibility probes."""
+def _logical_reaction_totals_statement(
+    scope: Any, predicates: Sequence[Any], *, matching_profiles: Any = None
+) -> Any:
+    """Aggregate visible mappings of matched paths, optionally limited to selected profiles."""
 
-    matched_logical_ids = (
-        select(col(LogicalReaction.id)).where(*predicates).cte("matched_logical_ids")
-    )
-    matched_mapped_ids = (
-        select(col(MappedReaction.id))
-        .where(
-            col(MappedReaction.logical_reaction_id).in_(select(matched_logical_ids.c.id)),
-            (
-                scope.owns(col(MappedReaction.project_id))
-                if scope.uses_project_owned_fast_path
-                else mapped_reaction_id_is_visible(scope, col(MappedReaction.id))
-            ),
+    if matching_profiles is not None:
+        # A mapping can have several temperatures at the selected level. Deduplicate
+        # once and derive both counts from the same rows without rejoining mappings.
+        matches = matching_profiles.c
+        matched_mapped_ids = (
+            select(matches.mapped_reaction_id.label("id"), matches.logical_reaction_id)
+            .join(LogicalReaction, col(LogicalReaction.id) == matches.logical_reaction_id)
+            .where(*predicates)
+            .distinct()
+            .cte("matched_mapped_ids")
         )
-        .cte("matched_mapped_ids")
-    )
+        logical_count = select(func.count(func.distinct(matched_mapped_ids.c.logical_reaction_id)))
+    else:
+        matched_logical_ids = (
+            select(col(LogicalReaction.id)).where(*predicates).cte("matched_logical_ids")
+        )
+        matched_mapped_ids = (
+            select(col(MappedReaction.id))
+            .where(
+                col(MappedReaction.logical_reaction_id).in_(select(matched_logical_ids.c.id)),
+                (
+                    scope.owns(col(MappedReaction.project_id))
+                    if scope.uses_project_owned_fast_path
+                    else mapped_reaction_id_is_visible(scope, col(MappedReaction.id))
+                ),
+            )
+            .cte("matched_mapped_ids")
+        )
+        logical_count = select(func.count()).select_from(matched_logical_ids)
     transition_state_count = (
         select(func.count())
         .select_from(MappedReactionNodeGeometry)
@@ -577,10 +640,108 @@ def _logical_reaction_totals_statement(scope: Any, predicates: Sequence[Any]) ->
             geometry_id_is_visible(scope, col(MappedReactionNodeGeometry.geometry_id))
         )
     return select(
-        select(func.count()).select_from(matched_logical_ids).scalar_subquery(),
+        logical_count.scalar_subquery(),
         select(func.count()).select_from(matched_mapped_ids).scalar_subquery(),
         transition_state_count.scalar_subquery(),
     )
+
+
+def profile_level_expression() -> Any:
+    """SQL equivalent of format_composite_level_of_theory, independent of temperature."""
+
+    def protocol(level: Any) -> Any:
+        method = func.coalesce(*(func.nullif(level[index].astext, "") for index in (3, 1, 2, 0)))
+        basis = func.nullif(level[4].astext, "")
+        return func.coalesce(func.nullif(func.concat_ws("/", method, basis), ""), "未标注计算级别")
+
+    profile = MappedReactionThermodynamicProfile
+    thermal = protocol(col(profile.thermochemistry_level))
+    electronic = protocol(col(profile.electronic_level))
+    return func.concat_ws("//", electronic, func.nullif(thermal, electronic))
+
+
+async def _matching_level_profiles(
+    session: Any, scope: QueryVisibilityScope, profile_level: str, profile_conditions: list[Any]
+) -> Any:
+    """Restrict the profile rows once, before grouping them into paths or ranking energies."""
+    include_unknown = not scope.uses_project_owned_fast_path or await needs_profile_source_checks(
+        session, scope.owns(col(MappedReaction.project_id))
+    )
+    profile = MappedReactionThermodynamicProfile
+    return (
+        select(
+            col(MappedReaction.logical_reaction_id),
+            col(profile.mapped_reaction_id),
+            col(profile.activation_gibbs_free_energy_kcal_mol).label("activation"),
+            col(profile.reaction_gibbs_free_energy_kcal_mol).label("reaction"),
+        )
+        .select_from(profile)
+        .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
+        .where(
+            mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
+            thermodynamic_profile_is_visible(
+                scope,
+                profile,
+                mapped_reaction_id=col(MappedReaction.id),
+                include_unknown=include_unknown,
+            ),
+            profile_level_expression() == profile_level,
+            *profile_conditions,
+        )
+        .cte("matching_profiles")
+    )
+
+
+def _profile_mapping_filters(matching_profiles: Any) -> list[Any]:
+    if matching_profiles is None:
+        return []
+    return [col(MappedReaction.id).in_(select(matching_profiles.c.mapped_reaction_id))]
+
+
+async def _page_profile_bounds(
+    session: Any, scope: QueryVisibilityScope, ids: Sequence[UUID], *, logical: bool = False
+) -> dict[UUID, tuple[float | None, float | None, float | None, float | None]]:
+    """Aggregate the current page by logical reaction or individual mapping."""
+    if not ids:
+        return {}
+    profile = MappedReactionThermodynamicProfile
+    key = col(MappedReaction.logical_reaction_id) if logical else col(profile.mapped_reaction_id)
+    on_page = key.in_(ids)
+    include_unknown = not scope.uses_project_owned_fast_path or await needs_profile_source_checks(
+        session,
+        scope.owns(col(MappedReaction.project_id)),
+        on_page,
+    )
+    activation = col(profile.activation_gibbs_free_energy_kcal_mol)
+    reaction = col(profile.reaction_gibbs_free_energy_kcal_mol)
+    rows = (
+        await session.execute(
+            select(
+                key,
+                func.min(activation),
+                func.max(activation),
+                func.min(reaction),
+                func.max(reaction),
+            )
+            .select_from(profile)
+            .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
+            .where(
+                on_page,
+                mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
+                thermodynamic_profile_is_visible(
+                    scope,
+                    profile,
+                    mapped_reaction_id=col(MappedReaction.id),
+                    include_unknown=include_unknown,
+                ),
+            )
+            .group_by(key)
+        )
+    ).all()
+    return {
+        key_id: (low, high, reaction_low, reaction_high)
+        for key_id, low, high, reaction_low, reaction_high in rows
+    }
 
 
 def mapped_reaction_has_thermodynamic_profile(
@@ -941,13 +1102,15 @@ async def _enforce_candidate_limit(
     *,
     label: str,
     session: Any,
-) -> None:
+) -> int:
     maximum = get_settings().runtime.structure_candidate_limit
-    candidate_ids = (await session.exec(statement.limit(maximum + 1))).all()
-    if len(candidate_ids) > maximum:
+    bounded = sqlmodel_select(func.count()).select_from(statement.limit(maximum + 1).subquery())
+    count = int((await session.exec(bounded)).one())
+    if count > maximum:
         raise QueryBudgetExceeded(
             f"{label} candidate set exceeds the {maximum}-row limit; add a selective prefilter"
         )
+    return count
 
 
 def _enum_value(value: Any) -> str:
@@ -1165,7 +1328,9 @@ def _frame_summary(
             else None
         ),
         frequency_count=frame.frequency_count,
-        negative_frequency_count=frame.negative_frequency_count,
+        negative_frequency_count=(
+            frame.negative_frequency_count if frame.frequency_count else None
+        ),
         running_time_seconds=frame.running_time_seconds,
         wall_time_seconds=frame.wall_time_seconds,
         cpu_time_seconds=frame.cpu_time_seconds,
@@ -1309,6 +1474,36 @@ def _frame_select(*, lightweight: bool = False) -> Any:
             ),
         )
     return statement
+
+
+def _geometry_calculations(scope: QueryVisibilityScope, geometry_ids: Sequence[UUID]) -> Any:
+    """Load frame summaries and the extra inputs needed for energy selection."""
+
+    # Bound both sides of the semi-join. Otherwise PostgreSQL can materialize
+    # every visible frame in the project to check just a few geometries.
+    on_path = col(CalculationFrame.geometry_id).in_(geometry_ids)
+    visible_on_path = visible_frame_ids(scope).where(on_path)
+    frame = cast(Any, CalculationFrame)
+    protocol = cast(Any, CalculationProtocol)
+    return (
+        _frame_select(lightweight=True)
+        .add_columns(ThermochemistryResult)
+        .outerjoin(
+            ThermochemistryResult,
+            col(ThermochemistryResult.frame_id) == col(CalculationFrame.id),
+        )
+        .options(
+            load_only(frame.created_at, frame.electronic_state_kind, frame.electronic_state_index),
+            load_only(
+                protocol.qm_software,
+                protocol.spec_schema_version,
+                protocol.task_requests,
+                protocol.normalized_spec,
+            ),
+        )
+        .where(on_path, col(CalculationFrame.id).in_(visible_on_path))
+        .order_by(col(CalculationFrame.geometry_id), col(CalculationFrame.file_frame_index))
+    )
 
 
 def _visible_revision_counts(scope: QueryVisibilityScope) -> Any:
@@ -1516,6 +1711,24 @@ def _ordered_sort_expression(expression: Any, direction: str) -> Any:
     raise ValueError("sort_direction must be asc or desc")
 
 
+# For small filtered lists, probing the per-file revision index is cheaper
+# than sorting the full revision table to find each file's latest runtime.
+_ARTIFACT_RUNTIME_PROBE_LIMIT = 10_000
+
+
+def _deduplicate_artifacts(scope: QueryVisibilityScope) -> bool:
+    # The project/digest unique constraint already covers single-project views.
+    return scope.workspace and len(scope.project_ids) > 1
+
+
+def artifact_count_expression(scope: QueryVisibilityScope) -> Any:
+    # SHA-256 is lowercase ASCII. Locale-aware comparisons add cost without
+    # changing either digest equality or the user-selected file order.
+    if _deduplicate_artifacts(scope):
+        return func.count(func.distinct(col(ArtifactFile.content_sha256).collate("C")))
+    return func.count()
+
+
 class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
     """Browse immutable calculation and manifest artifacts."""
 
@@ -1605,108 +1818,140 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
         if cursor is not None and (sort_by != "created_at" or sort_direction != "desc"):
             raise ValueError("cursor pagination only supports created_at descending order")
 
-        count_expression = (
-            func.count(func.distinct(col(ArtifactFile.content_sha256)))
-            if scope.workspace
-            else func.count()
-        )
-        count_statement = sqlmodel_select(count_expression).select_from(ArtifactFile)
-        statement = sqlmodel_select(ArtifactFile, latest_running_time)
-        if sort_by == "latest_parse_at" and include_derived_metadata:
-            statement = statement.outerjoin(
-                ArtifactIngestion,
-                col(ArtifactIngestion.artifact_file_id) == col(ArtifactFile.id),
-            )
-        if include_derived_metadata:
-            statement = statement.options(joinedload(cast(Any, ArtifactFile.ingestion)))
-        active_criterion = col(ArtifactFile.storage_status) != StorageStatus.RETIRED
-        count_statement = count_statement.where(active_criterion)
-        statement = statement.where(active_criterion)
-        visibility_criterion = scope.artifact_predicate()
-        count_statement = count_statement.where(visibility_criterion)
-        statement = statement.where(visibility_criterion)
-        if artifact_kind is not None:
-            criterion = col(ArtifactFile.artifact_kind) == artifact_kind
-            count_statement = count_statement.where(criterion)
-            statement = statement.where(criterion)
-        for exact_field, exact_value in (
+        file_id = col(ArtifactFile.id)
+        filters = [scope.artifact_predicate()]
+        if scope.unrestricted:
+            filters.append(col(ArtifactFile.storage_status) != StorageStatus.RETIRED)
+        for field, value in (
+            (ArtifactFile.artifact_kind, artifact_kind),
             (ArtifactFile.id, artifact_id),
-            (ArtifactFile.project_id, scope.requested_project_id),
             (ArtifactFile.content_sha256, content_sha256),
             (ArtifactFile.storage_status, storage_status),
         ):
-            if exact_value is not None:
-                criterion = col(exact_field) == exact_value
-                count_statement = count_statement.where(criterion)
-                statement = statement.where(criterion)
-        if ingestion_status is not None:
-            if not include_derived_metadata:
-                criterion = false()
-            else:
-                criterion = (
-                    select(literal(1))
-                    .select_from(ArtifactIngestion)
-                    .where(
-                        col(ArtifactIngestion.artifact_file_id) == col(ArtifactFile.id),
-                        col(ArtifactIngestion.status) == ingestion_status,
-                    )
-                    # Sorting can also join ingestion in the outer query; keep
-                    # this EXISTS local to ingestion and correlate only the file.
-                    .correlate(ArtifactFile)
-                    .exists()
-                )
-            count_statement = count_statement.where(criterion)
-            statement = statement.where(criterion)
+            if value is not None:
+                filters.append(col(field) == value)
+        if scope.requested_project_id is not None and (scope.unrestricted or scope.workspace):
+            filters.append(col(ArtifactFile.project_id) == scope.requested_project_id)
         if original_filename_contains is not None:
-            criterion = col(ArtifactFile.original_filename).ilike(f"%{original_filename_contains}%")
-            count_statement = count_statement.where(criterion)
-            statement = statement.where(criterion)
-        if scope.workspace:
-            # Choose the first matching source under the selected order, then
-            # paginate unique files. Load metadata only for this page.
-            digest = col(ArtifactFile.content_sha256)
-            first_sources = (
-                statement.with_only_columns(
-                    col(ArtifactFile.id), digest, sort_expression.label("rank")
-                )
-                .distinct(digest)
-                .order_by(
-                    digest,
-                    _ordered_sort_expression(sort_expression, sort_direction),
-                    col(ArtifactFile.id),
-                )
-                .subquery()
+            filters.append(
+                col(ArtifactFile.original_filename).ilike(f"%{original_filename_contains}%")
             )
-            statement = (
-                sqlmodel_select(ArtifactFile, latest_running_time)
-                .join(first_sources, first_sources.c.id == col(ArtifactFile.id))
-                .options(joinedload(cast(Any, ArtifactFile.ingestion)))
-            )
-            sort_expression = first_sources.c.rank
-        # Presence of the cursor parameter selects keyset mode.  An empty value
-        # represents its first page and therefore avoids an exact COUNT query.
+
+        deduplicate = _deduplicate_artifacts(scope)
+        count_statement = sqlmodel_select(artifact_count_expression(scope)).select_from(
+            ArtifactFile
+        )
+        candidates = select(file_id).select_from(ArtifactFile)
+        ingestion_join = col(ArtifactIngestion.artifact_file_id) == file_id
+        if ingestion_status is not None:
+            if include_derived_metadata:
+                # One ingestion per file. Use the same join for filtering and sorting.
+                count_statement = count_statement.join(ArtifactIngestion, ingestion_join)
+                candidates = candidates.join(ArtifactIngestion, ingestion_join)
+                filters.append(col(ArtifactIngestion.status) == ingestion_status)
+            else:
+                filters.append(false())
+        elif sort_by == "latest_parse_at" and include_derived_metadata:
+            candidates = candidates.outerjoin(ArtifactIngestion, ingestion_join)
+
         cursor_mode = cursor is not None
         decoded_cursor = _decode_artifact_cursor(cursor) if cursor else None
-        if decoded_cursor is not None:
-            cursor_created_at, cursor_id = decoded_cursor
-            statement = statement.where(
-                or_(
-                    col(ArtifactFile.created_at) < cursor_created_at,
-                    and_(
-                        col(ArtifactFile.created_at) == cursor_created_at,
-                        col(ArtifactFile.id) > cursor_id,
-                    ),
-                )
-            )
-        statement = statement.order_by(
-            _ordered_sort_expression(sort_expression, sort_direction),
-            col(ArtifactFile.id),
-        )
-        if not cursor_mode:
-            statement = statement.offset(offset)
-        statement = statement.limit(limit + 1)
         async with session_factory() as session:
-            total = -1 if cursor_mode else int((await session.exec(count_statement)).one())
+            total = (
+                -1
+                if cursor_mode
+                else int((await session.exec(count_statement.where(*filters))).one())
+            )
+            if not cursor_mode and offset >= total:
+                return ArtifactPage(
+                    items=[], page=PageInfo(total=total, limit=limit, offset=offset)
+                )
+
+            if (
+                sort_by == "running_time_seconds"
+                and deduplicate
+                and include_derived_metadata
+                and total > _ARTIFACT_RUNTIME_PROBE_LIMIT
+            ):
+                # A cross-project runtime sort otherwise probes parse_revision once
+                # per file. Select the latest revision, including a NULL runtime.
+                owner = col(ParseRevision.artifact_file_id)
+                revisions = (
+                    select(owner, col(ParseRevision.running_time_seconds))
+                    .distinct(owner)
+                    .order_by(
+                        owner,
+                        col(ParseRevision.revision_number).desc(),
+                        col(ParseRevision.id).desc(),
+                    )
+                    .subquery()
+                )
+                candidates = candidates.outerjoin(
+                    revisions, revisions.c.artifact_file_id == file_id
+                )
+                sort_expression = revisions.c.running_time_seconds
+
+            candidates = candidates.where(*filters).add_columns(sort_expression.label("rank"))
+            if deduplicate:
+                digest = col(ArtifactFile.content_sha256).collate("C")
+                candidates = candidates.add_columns(digest.label("digest"))
+                # At most one copy of each digest per project. The first K * P
+                # ordered rows must therefore contain the first K distinct files.
+                # Apply the cursor after choosing the representative of each digest.
+                candidate_limit = (offset + limit + 1) * len(scope.project_ids)
+                if not decoded_cursor and (cursor_mode or candidate_limit < total):
+                    candidates = candidates.order_by(
+                        _ordered_sort_expression(sort_expression, sort_direction), file_id
+                    ).limit(candidate_limit)
+                ranked = candidates.subquery()
+                candidates = (
+                    select(ranked.c.id, ranked.c.rank)
+                    .distinct(ranked.c.digest)
+                    .order_by(
+                        ranked.c.digest,
+                        _ordered_sort_expression(ranked.c.rank, sort_direction),
+                        ranked.c.id,
+                    )
+                )
+            matches = candidates.subquery()
+            page_ids = select(matches.c.id, matches.c.rank)
+            if decoded_cursor is not None:
+                cursor_created_at, cursor_id = decoded_cursor
+                page_ids = page_ids.where(
+                    or_(
+                        matches.c.rank < cursor_created_at,
+                        and_(matches.c.rank == cursor_created_at, matches.c.id > cursor_id),
+                    )
+                )
+            if not cursor_mode:
+                page_ids = page_ids.offset(offset)
+            page = (
+                page_ids.order_by(
+                    _ordered_sort_expression(matches.c.rank, sort_direction), matches.c.id
+                )
+                .limit(limit + 1)
+                .subquery()
+            )
+            # Keep the sort narrow. Only this page needs file details, ingestion
+            # diagnostics and (unless already ranked by runtime) a revision lookup.
+            runtime = page.c.rank if sort_by == "running_time_seconds" else latest_running_time
+            statement = (
+                sqlmodel_select(ArtifactFile, runtime)
+                .join(page, page.c.id == file_id)
+                .order_by(_ordered_sort_expression(page.c.rank, sort_direction), file_id)
+            )
+            if include_derived_metadata:
+                ingestion = cast(Any, ArtifactIngestion)
+                statement = statement.options(
+                    joinedload(cast(Any, ArtifactFile.ingestion)).load_only(
+                        ingestion.completed_at,
+                        ingestion.status,
+                        ingestion.source_frame_count,
+                        ingestion.transition_state_frame_count,
+                        ingestion.error_code,
+                        ingestion.error_message,
+                    )
+                )
             rows = (await session.exec(statement)).all()
         has_more = len(rows) > limit
         artifact_rows = rows[:limit]
@@ -1848,6 +2093,320 @@ class MolecularFormulaQueryService(UseCaseService):  # type: ignore[misc]
         )
 
 
+def _topology_descriptors() -> tuple[Any, ...]:
+    sanitizable = col(MolecularTopology.sanitization_status) == TopologySanitizationStatus.SANITIZED
+    molecular_weight = case(
+        (sanitizable, cast(Any, mol_amw(MolecularTopology.mol))),
+        else_=None,
+    )
+    logp = case((sanitizable, cast(Any, mol_logp(MolecularTopology.mol))), else_=None)
+    tpsa = case((sanitizable, cast(Any, mol_tpsa(MolecularTopology.mol))), else_=None)
+    hba_count = case((sanitizable, cast(Any, mol_hba(MolecularTopology.mol))), else_=None)
+    hbd_count = case((sanitizable, cast(Any, mol_hbd(MolecularTopology.mol))), else_=None)
+    ring_count = case(
+        (sanitizable, cast(Any, mol_numrings(MolecularTopology.mol))),
+        else_=None,
+    )
+    scaffold = case(
+        (
+            sanitizable,
+            sql_cast(
+                mol_to_smiles(cast(Any, mol_murckoscaffold(MolecularTopology.mol))),
+                Text,
+            ),
+        ),
+        else_=None,
+    )
+    return molecular_weight, logp, tpsa, hba_count, hbd_count, ring_count, scaffold
+
+
+def _topology_projection(
+    descriptors: tuple[Any, ...], match_count: Any, similarity_score: Any
+) -> Any:
+    molecular_weight, logp, tpsa, hba_count, hbd_count, ring_count, scaffold = descriptors
+    return (
+        cast(Any, sqlmodel_select)(
+            MolecularTopology,
+            MolecularFormula,
+            match_count.label("substructure_match_count"),
+            similarity_score.label("similarity_score"),
+            molecular_weight.label("molecular_weight"),
+            logp.label("logp"),
+            tpsa.label("tpsa"),
+            hba_count.label("hba_count"),
+            hbd_count.label("hbd_count"),
+            ring_count.label("ring_count"),
+            scaffold.label("scaffold_smiles"),
+            col(MolecularTopology.morgan_bfp).is_not(None).label("morgan_bfp_available"),
+        )
+        .options(
+            defer(cast(Any, MolecularTopology.mol)),
+            defer(cast(Any, MolecularTopology.morgan_bfp)),
+        )
+        .join(
+            MolecularFormula,
+            col(MolecularTopology.formula_id) == col(MolecularFormula.id),
+        )
+    )
+
+
+def _topology_result(row: Any) -> MolecularTopologySearchResult:
+    (
+        topology,
+        formula,
+        match_count_value,
+        similarity_score_value,
+        molecular_weight_value,
+        logp_value,
+        tpsa_value,
+        hba_count_value,
+        hbd_count_value,
+        ring_count_value,
+        scaffold_value,
+        morgan_bfp_available,
+    ) = row
+    return MolecularTopologySearchResult(
+        project_id=topology.project_id,
+        id=_required_uuid(topology.id, "MolecularTopology"),
+        formula_id=topology.formula_id,
+        hill_formula=formula.hill_formula,
+        formula_composition_hash=formula.composition_hash,
+        canonical_isomeric_smiles=topology.canonical_isomeric_smiles,
+        graph_hash=topology.graph_hash,
+        atom_count=topology.atom_count,
+        heavy_atom_count=topology.heavy_atom_count,
+        formal_charge=topology.formal_charge,
+        radical_electron_count=topology.radical_electron_count,
+        fragment_count=topology.fragment_count,
+        stereo_status=_enum_value(topology.stereo_status),
+        is_stereo_abstraction_upstream=topology.is_stereo_abstraction_upstream,
+        sanitization_status=_enum_value(topology.sanitization_status),
+        sanitization_error=topology.sanitization_error,
+        substructure_match_count=(
+            int(match_count_value) if match_count_value is not None else None
+        ),
+        morgan_bfp_schema_version=topology.morgan_bfp_schema_version,
+        morgan_bfp_available=bool(morgan_bfp_available),
+        similarity_score=(
+            float(similarity_score_value) if similarity_score_value is not None else None
+        ),
+        molecular_weight=(
+            float(molecular_weight_value) if molecular_weight_value is not None else None
+        ),
+        logp=float(logp_value) if logp_value is not None else None,
+        tpsa=float(tpsa_value) if tpsa_value is not None else None,
+        hba_count=int(hba_count_value) if hba_count_value is not None else None,
+        hbd_count=int(hbd_count_value) if hbd_count_value is not None else None,
+        ring_count=int(ring_count_value) if ring_count_value is not None else None,
+        scaffold_smiles=str(scaffold_value) if scaffold_value else None,
+    )
+
+
+def _topology_conformer_count(scope: QueryVisibilityScope) -> Any:
+    """Count a geometry once, with a nonempty spectrum consistent with its node role."""
+    catalog = ProjectGeometryCatalog
+    gid = col(catalog.geometry_id) if scope.uses_project_geometry_catalog else col(Geometry.id)
+    is_ts = (
+        select(col(MappedReactionNodeGeometry.id))
+        .join(
+            MappedReactionNode,
+            col(MappedReactionNode.id) == col(MappedReactionNodeGeometry.mapped_reaction_node_id),
+        )
+        .where(
+            col(MappedReactionNodeGeometry.geometry_id) == gid,
+            col(MappedReactionNode.role) == MappedReactionNodeRole.TRANSITION_STATE,
+        )
+    )
+    topology_id = col(MolecularTopology.id)
+    if scope.uses_project_geometry_catalog:
+        # Ownership is checked on the outer topology. The sparse index only
+        # contains confirmed zero- or one-mode geometries. Check TS membership
+        # live, since binding changes do not modify the frequency evidence.
+        count = (
+            select(func.count())
+            .select_from(catalog)
+            .where(
+                col(catalog.conformer_candidate_topology_id) == topology_id,
+                col(catalog.has_imaginary_frequency) == is_ts.exists(),
+            )
+        )
+    else:
+        is_ts = is_ts.where(
+            mapped_reaction_id_is_visible(scope, col(MappedReactionNode.mapped_reaction_id))
+        )
+        visible = calculation_frame_is_visible(scope, col(CalculationFrame.parse_revision_id))
+        negative = col(CalculationFrame.negative_frequency_count)
+        spectrum = (
+            select(func.min(negative))
+            .where(
+                visible,
+                col(CalculationFrame.geometry_id) == gid,
+                col(CalculationFrame.frequency_count) > 0,
+            )
+            .having(func.min(negative) == func.max(negative))
+        )
+        count = (
+            select(func.count())
+            .select_from(Geometry)
+            .where(
+                col(Geometry.topology_id) == topology_id,
+                gid.in_(geometry_ids_with_thermodynamic_property(visible)),
+                spectrum.scalar_subquery() == case((is_ts.exists(), 1), else_=0),
+            )
+        )
+    return count.correlate(MolecularTopology).scalar_subquery()
+
+
+def _topology_count_columns(scope: QueryVisibilityScope) -> dict[str, Any]:
+    # A topology may exist without any geometry ever having been visible.
+    return {
+        "conformer_count": _topology_conformer_count(scope),
+        "geometry_count": func.coalesce(col(TopologyGeometryCount.geometry_count), 0),
+        "thermodynamic_geometry_count": func.coalesce(
+            col(TopologyGeometryCount.thermodynamic_geometry_count), 0
+        ),
+    }
+
+
+def _topology_predicates(
+    search: MolecularTopologyFilters, term: str, descriptors: tuple[Any, ...]
+) -> tuple[list[Any], list[Any]]:
+    """Separate searchable columns and indexed SMARTS from computed descriptors."""
+    predicates: list[Any] = []
+    if term:
+        predicates.append(
+            or_(
+                sql_cast(col(MolecularTopology.id), Text).icontains(term, autoescape=True),
+                col(MolecularTopology.canonical_isomeric_smiles).icontains(term, autoescape=True),
+                col(MolecularTopology.graph_hash).icontains(term, autoescape=True),
+                col(MolecularFormula.hill_formula).icontains(term, autoescape=True),
+            )
+        )
+    if search.topology_id is not None:
+        predicates.append(col(MolecularTopology.id) == search.topology_id)
+    if search.formula_id is not None:
+        predicates.append(col(MolecularTopology.formula_id) == search.formula_id)
+    if search.formula_composition_hash is not None:
+        predicates.append(col(MolecularFormula.composition_hash) == search.formula_composition_hash)
+    if search.formula_hill_formula is not None:
+        predicates.append(col(MolecularFormula.hill_formula) == search.formula_hill_formula)
+    exact_topology_smiles = search.exact_smiles
+    if search.mol_block is not None:
+        mol_block_molecule = Chem.MolFromMolBlock(
+            search.mol_block,
+            sanitize=True,
+            removeHs=True,
+            strictParsing=False,
+        )
+        if mol_block_molecule is None:
+            raise ValueError("validated mol_block could not be parsed")
+        exact_topology_smiles = Chem.MolToSmiles(
+            Chem.AddHs(mol_block_molecule),
+            canonical=True,
+            allHsExplicit=True,
+            isomericSmiles=True,
+        )
+    if exact_topology_smiles is not None:
+        predicates.append(col(MolecularTopology.canonical_isomeric_smiles) == exact_topology_smiles)
+    if search.formal_charge is not None:
+        predicates.append(col(MolecularTopology.formal_charge) == search.formal_charge)
+    if search.atom_count is not None:
+        predicates.append(col(MolecularTopology.atom_count) == search.atom_count)
+    if search.heavy_atom_count is not None:
+        predicates.append(col(MolecularTopology.heavy_atom_count) == search.heavy_atom_count)
+    if search.stereo_status is not None:
+        predicates.append(col(MolecularTopology.stereo_status) == search.stereo_status)
+    if search.sanitization_status is not None:
+        predicates.append(col(MolecularTopology.sanitization_status) == search.sanitization_status)
+
+    if search.smarts is not None:
+        predicates.append(rdkit_col(MolecularTopology.mol).has_smarts(search.smarts))
+
+    computed: list[Any] = []
+    molecular_weight, logp, tpsa, hba_count, hbd_count, ring_count, scaffold = descriptors
+    for expression, minimum, maximum in (
+        (molecular_weight, search.minimum_molecular_weight, search.maximum_molecular_weight),
+        (logp, search.minimum_logp, search.maximum_logp),
+        (tpsa, search.minimum_tpsa, search.maximum_tpsa),
+        (hba_count, search.minimum_hba_count, search.maximum_hba_count),
+        (hbd_count, search.minimum_hbd_count, search.maximum_hbd_count),
+        (ring_count, search.minimum_ring_count, search.maximum_ring_count),
+    ):
+        if minimum is not None:
+            computed.append(expression >= minimum)
+        if maximum is not None:
+            computed.append(expression <= maximum)
+    if search.scaffold_smiles is not None:
+        computed.append(scaffold == search.scaffold_smiles)
+
+    return predicates, computed
+
+
+class _TopologyCondition(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    field: str
+    value: str | int | float
+    negated: bool = False
+
+
+class _TopologyExpression(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    operator: Literal["and", "or"]
+    conditions: list[_TopologyCondition] = Field(min_length=1, max_length=32)
+
+
+def _topology_expression(
+    raw: str, descriptors: tuple[Any, ...], counts: dict[str, Any]
+) -> tuple[list[Any], list[Any], bool]:
+    if len(raw) > get_settings().runtime.structure_query_max_characters:
+        raise ValueError("filter_expression exceeds the configured character budget")
+    expression = _TopologyExpression.model_validate_json(raw)
+    indexed: list[Any] = []
+    computed: list[Any] = []
+    has_smarts = False
+    for condition in expression.conditions:
+        field = condition.field
+        value = condition.value
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("empty topology condition")
+        bound, _, name = field.partition("_")
+        if bound in {"minimum", "maximum"} and name in counts:
+            if not isinstance(value, int) or not 0 <= value <= 2**63 - 1:
+                raise ValueError("geometry count must be a nonnegative integer")
+            count = counts[name]
+            predicate = count >= value if bound == "minimum" else count <= value
+            indexed.append(not_(predicate) if condition.negated else predicate)
+            continue
+        if field == "term":
+            if not isinstance(value, str) or len(value) > 256:
+                raise ValueError("invalid topology search term")
+            search, term = MolecularTopologyFilters(), value.strip()
+        else:
+            if field not in MolecularTopologyFilters.model_fields or field in {
+                "similarity_smiles",
+                "similarity_metric",
+                "minimum_similarity",
+                "match_chirality",
+                "minimum_substructure_matches",
+                "unique_substructure_matches",
+            }:
+                raise ValueError("unsupported topology condition")
+            search, term = MolecularTopologyFilters.model_validate({field: value}), ""
+            if isinstance(getattr(search, field), float) and not isfinite(getattr(search, field)):
+                raise ValueError("invalid numeric condition")
+        simple, calculated = _topology_predicates(search, term, descriptors)
+        (predicate,) = simple + calculated
+        target = computed if calculated else indexed
+        target.append(predicate.is_not(True) if condition.negated else predicate)
+        has_smarts |= field == "smarts"
+    if expression.operator == "or":
+        # A descriptor branch may match even when none of the indexed branches
+        # do. Apply the candidate budget before evaluating the entire disjunction.
+        combined = or_(*indexed, *computed)
+        return ([], [combined], has_smarts) if computed else ([combined], [], has_smarts)
+    return indexed, computed, has_smarts
+
+
 class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
     """Search reusable molecular graphs before expanding geometry or reaction data."""
 
@@ -1862,9 +2421,7 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
         """Page through visible topologies without opening unfiltered structure search."""
 
         scope = await query_visibility_scope(project_id=project_id)
-        predicates = (
-            [] if scope.unrestricted else [topology_id_is_visible(scope, col(MolecularTopology.id))]
-        )
+        predicates = [catalog_topology_is_visible(scope)]
         count_statement = (
             sqlmodel_select(func.count()).select_from(MolecularTopology).where(*predicates)
         )
@@ -1896,6 +2453,7 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
         return MolecularTopologySearchPage(
             items=[
                 MolecularTopologySearchResult(
+                    project_id=topology.project_id,
                     id=_required_uuid(topology.id, "MolecularTopology"),
                     formula_id=topology.formula_id,
                     hill_formula=formula.hill_formula,
@@ -1975,18 +2533,6 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
         versioned Morgan bfp GiST projection and never computes fingerprints per row.
         """
 
-        settings = get_settings()
-        enforce_structure_input_budget(
-            {
-                "exact_smiles": exact_smiles,
-                "mol_block": mol_block,
-                "similarity_smiles": similarity_smiles,
-                "smarts": smarts,
-                "scaffold_smiles": scaffold_smiles,
-            },
-            maximum_characters=settings.runtime.structure_query_max_characters,
-        )
-
         scope = await query_visibility_scope(project_id=project_id)
 
         search = MolecularTopologySearchQuery(
@@ -2022,120 +2568,117 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
             maximum_ring_count=maximum_ring_count,
             scaffold_smiles=scaffold_smiles,
         )
+        rows, page = await MolecularTopologyQueryService._topology_rows(
+            scope, search, limit=limit, offset=offset
+        )
+        return MolecularTopologySearchPage(items=[_topology_result(row) for row in rows], page=page)
+
+    @staticmethod
+    async def list_for_scope(
+        scope: QueryVisibilityScope,
+        search: MolecularTopologyFilters,
+        *,
+        term: str = "",
+        filter_expression: str | None = None,
+        sort_by: str = "default",
+        sort_direction: str = "asc",
+        limit: PageLimit = 50,
+        offset: PageOffset = 0,
+        thermodynamic_only: bool = False,
+    ) -> TopologyCatalogPage:
+        """Fetch counts with the page, using the same values for ordering and filtering."""
+        rows, page = await MolecularTopologyQueryService._topology_rows(
+            scope,
+            search,
+            term=term,
+            filter_expression=filter_expression,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            limit=limit,
+            offset=offset,
+            thermodynamic_only=thermodynamic_only,
+        )
+        items = [
+            TopologyCatalogItem(
+                **_topology_result(row[:-3]).model_dump(),
+                geometry_count=row[-3],
+                thermodynamic_geometry_count=row[-2],
+                conformer_count=row[-1],
+            )
+            for row in rows
+        ]
+        return TopologyCatalogPage(items=items, page=page)
+
+    @staticmethod
+    async def _topology_rows(
+        scope: QueryVisibilityScope,
+        search: MolecularTopologyFilters,
+        *,
+        term: str = "",
+        filter_expression: str | None = None,
+        sort_by: str = "default",
+        sort_direction: str = "asc",
+        limit: PageLimit = 50,
+        offset: PageOffset = 0,
+        thermodynamic_only: bool | None = None,
+    ) -> tuple[Sequence[Any], PageInfo]:
+        """Only the workspace catalog needs the two extra geometry columns."""
+        enforce_structure_input_budget(
+            {
+                field: getattr(search, field)
+                for field in (
+                    "exact_smiles",
+                    "mol_block",
+                    "similarity_smiles",
+                    "smarts",
+                    "scaffold_smiles",
+                )
+            },
+            maximum_characters=get_settings().runtime.structure_query_max_characters,
+        )
         predicates: list[Any] = []
-        if not scope.unrestricted:
-            predicates.append(topology_id_is_visible(scope, col(MolecularTopology.id)))
-        if search.topology_id is not None:
-            predicates.append(col(MolecularTopology.id) == search.topology_id)
-        if search.formula_id is not None:
-            predicates.append(col(MolecularTopology.formula_id) == search.formula_id)
-        if search.formula_composition_hash is not None:
-            predicates.append(
-                col(MolecularFormula.composition_hash) == search.formula_composition_hash
+        if scope.uses_project_owned_fast_path:
+            # All statements join the formula, so check its owner without another lookup.
+            predicates.extend(
+                (
+                    col(MolecularTopology.retired_at).is_(None),
+                    scope.owns(col(MolecularTopology.project_id)),
+                    col(MolecularFormula.project_id) == col(MolecularTopology.project_id),
+                )
             )
-        if search.formula_hill_formula is not None:
-            predicates.append(col(MolecularFormula.hill_formula) == search.formula_hill_formula)
-        exact_topology_smiles = search.exact_smiles
-        if search.mol_block is not None:
-            mol_block_molecule = Chem.MolFromMolBlock(
-                search.mol_block,
-                sanitize=True,
-                removeHs=True,
-                strictParsing=False,
-            )
-            if mol_block_molecule is None:
-                raise ValueError("validated mol_block could not be parsed")
-            exact_topology_smiles = Chem.MolToSmiles(
-                mol_block_molecule,
-                canonical=True,
-                isomericSmiles=True,
-            )
-        if exact_topology_smiles is not None:
-            predicates.append(
-                col(MolecularTopology.canonical_isomeric_smiles) == exact_topology_smiles
-            )
-        if search.formal_charge is not None:
-            predicates.append(col(MolecularTopology.formal_charge) == search.formal_charge)
-        if search.atom_count is not None:
-            predicates.append(col(MolecularTopology.atom_count) == search.atom_count)
-        if search.heavy_atom_count is not None:
-            predicates.append(col(MolecularTopology.heavy_atom_count) == search.heavy_atom_count)
-        if search.stereo_status is not None:
-            predicates.append(col(MolecularTopology.stereo_status) == search.stereo_status)
-        if search.sanitization_status is not None:
-            predicates.append(
-                col(MolecularTopology.sanitization_status) == search.sanitization_status
+        else:
+            predicates.append(catalog_topology_is_visible(scope))
+        if thermodynamic_only:
+            predicates.append(col(TopologyGeometryCount.thermodynamic_geometry_count) > 0)
+
+        def with_counts(statement: Any) -> Any:
+            if thermodynamic_only is None:
+                return statement
+            return statement.join(
+                TopologyGeometryCount,
+                col(TopologyGeometryCount.topology_id) == col(MolecularTopology.id),
+                isouter=not thermodynamic_only,
             )
 
+        descriptors = _topology_descriptors()
+        counts = _topology_count_columns(scope) if thermodynamic_only is not None else {}
+        if filter_expression is not None:
+            if term or search.model_fields_set.intersection(MolecularTopologyFilters.model_fields):
+                raise ValueError("filter_expression conflicts with flat topology filters")
+            indexed, computed, has_smarts = _topology_expression(
+                filter_expression, descriptors, counts
+            )
+        else:
+            indexed, computed = _topology_predicates(search, term, descriptors)
+            has_smarts = search.smarts is not None
+        predicates.extend(indexed)
         candidate_predicates = list(predicates)
-        requires_candidate_limit = any(
-            value is not None
-            for value in (
-                search.minimum_molecular_weight,
-                search.maximum_molecular_weight,
-                search.minimum_logp,
-                search.maximum_logp,
-                search.minimum_tpsa,
-                search.maximum_tpsa,
-                search.minimum_hba_count,
-                search.maximum_hba_count,
-                search.minimum_hbd_count,
-                search.maximum_hbd_count,
-                search.minimum_ring_count,
-                search.maximum_ring_count,
-                search.scaffold_smiles,
-            )
-        )
-
-        sanitizable = (
-            col(MolecularTopology.sanitization_status) == TopologySanitizationStatus.SANITIZED
-        )
-        molecular_weight = case(
-            (sanitizable, cast(Any, mol_amw(MolecularTopology.mol))),
-            else_=None,
-        )
-        logp = case((sanitizable, cast(Any, mol_logp(MolecularTopology.mol))), else_=None)
-        tpsa = case((sanitizable, cast(Any, mol_tpsa(MolecularTopology.mol))), else_=None)
-        hba_count = case((sanitizable, cast(Any, mol_hba(MolecularTopology.mol))), else_=None)
-        hbd_count = case((sanitizable, cast(Any, mol_hbd(MolecularTopology.mol))), else_=None)
-        ring_count = case(
-            (sanitizable, cast(Any, mol_numrings(MolecularTopology.mol))),
-            else_=None,
-        )
-        scaffold = case(
-            (
-                sanitizable,
-                sql_cast(
-                    mol_to_smiles(cast(Any, mol_murckoscaffold(MolecularTopology.mol))),
-                    Text,
-                ),
-            ),
-            else_=None,
-        )
-        for expression, minimum, maximum in (
-            (molecular_weight, search.minimum_molecular_weight, search.maximum_molecular_weight),
-            (logp, search.minimum_logp, search.maximum_logp),
-            (tpsa, search.minimum_tpsa, search.maximum_tpsa),
-            (hba_count, search.minimum_hba_count, search.maximum_hba_count),
-            (hbd_count, search.minimum_hbd_count, search.maximum_hbd_count),
-            (ring_count, search.minimum_ring_count, search.maximum_ring_count),
-        ):
-            if minimum is not None:
-                predicates.append(expression >= minimum)
-            if maximum is not None:
-                predicates.append(expression <= maximum)
-        if search.scaffold_smiles is not None:
-            predicates.append(scaffold == search.scaffold_smiles)
+        predicates.extend(computed)
+        requires_candidate_limit = bool(computed) or has_smarts
 
         match_count: Any = literal(None)
         if search.smarts is not None:
             query_molecule = qmol_from_smarts(cast(CString, sql_cast(search.smarts, CString)))
-            # This condition has a matching ``gist_mol_ops`` strategy and must remain
-            # present even when a count/chirality predicate is also requested.
-            smarts_predicate = rdkit_col(MolecularTopology.mol).has_smarts(search.smarts)
-            predicates.append(smarts_predicate)
-            candidate_predicates.append(smarts_predicate)
-            requires_candidate_limit = True
             if search.match_chirality:
                 match_count = substruct_count_chiral(
                     MolecularTopology.mol,
@@ -2192,54 +2735,48 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
                 requires_candidate_limit = True
                 similarity_threshold_setting = f"rdkit.{search.similarity_metric}_threshold"
 
-        count_statement = (
-            sqlmodel_select(func.count())
+        candidates = with_counts(
+            sqlmodel_select(col(MolecularTopology.id))
             .select_from(MolecularTopology)
             .join(
                 MolecularFormula,
                 col(MolecularTopology.formula_id) == col(MolecularFormula.id),
             )
-            .where(*predicates)
         )
+        count_statement = candidates.with_only_columns(func.count()).where(*predicates)
+        sort_fields = {
+            **counts,
+            "created_at": col(MolecularTopology.created_at),
+            "hill_formula": col(MolecularFormula.hill_formula),
+            "atom_count": col(MolecularTopology.atom_count),
+            "heavy_atom_count": col(MolecularTopology.heavy_atom_count),
+            "formal_charge": col(MolecularTopology.formal_charge),
+        }
         order_by: list[Any] = [
             col(MolecularFormula.hill_formula),
             col(MolecularTopology.canonical_isomeric_smiles),
             col(MolecularTopology.id),
         ]
-        if similarity_fingerprint is not None and fingerprint_column is not None:
-            nearest_operator = "<%>" if search.similarity_metric == "tanimoto" else "<#>"
+        if sort_by in sort_fields:
             order_by = [
-                fingerprint_column.op(nearest_operator)(similarity_fingerprint),
-                *order_by,
+                _ordered_sort_expression(sort_fields[sort_by], sort_direction),
+                _ordered_sort_expression(col(MolecularTopology.id), sort_direction),
             ]
-        statement = (
-            cast(Any, sqlmodel_select)(
-                MolecularTopology,
-                MolecularFormula,
-                match_count.label("substructure_match_count"),
-                similarity_score.label("similarity_score"),
-                molecular_weight.label("molecular_weight"),
-                logp.label("logp"),
-                tpsa.label("tpsa"),
-                hba_count.label("hba_count"),
-                hbd_count.label("hbd_count"),
-                ring_count.label("ring_count"),
-                scaffold.label("scaffold_smiles"),
-                col(MolecularTopology.morgan_bfp).is_not(None).label("morgan_bfp_available"),
+        elif sort_by not in {"default", "similarity"}:
+            raise ValueError("invalid topology sort field")
+        elif similarity_fingerprint is not None and fingerprint_column is not None:
+            nearest_operator = "<%>" if search.similarity_metric == "tanimoto" else "<#>"
+            order_by.insert(0, fingerprint_column.op(nearest_operator)(similarity_fingerprint))
+        elif sort_by == "similarity":
+            raise ValueError("similarity sorting requires similarity_smiles")
+        projection = with_counts(_topology_projection(descriptors, match_count, similarity_score))
+        if counts:
+            projection = projection.add_columns(
+                counts["geometry_count"],
+                counts["thermodynamic_geometry_count"],
+                counts["conformer_count"],
             )
-            .options(
-                defer(cast(Any, MolecularTopology.mol)),
-                defer(cast(Any, MolecularTopology.morgan_bfp)),
-            )
-            .join(
-                MolecularFormula,
-                col(MolecularTopology.formula_id) == col(MolecularFormula.id),
-            )
-            .where(*predicates)
-            .order_by(*order_by)
-            .offset(offset)
-            .limit(limit)
-        )
+        statement = projection.where(*predicates).order_by(*order_by).offset(offset).limit(limit)
         async with session_factory() as session:
             if similarity_threshold_setting is not None and search.minimum_similarity is not None:
                 await session.exec(
@@ -2251,77 +2788,20 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
                         )
                     )
                 )
+            candidate_count = None
             if requires_candidate_limit:
-                await _enforce_candidate_limit(
-                    sqlmodel_select(col(MolecularTopology.id))
-                    .select_from(MolecularTopology)
-                    .join(
-                        MolecularFormula,
-                        col(MolecularTopology.formula_id) == col(MolecularFormula.id),
-                    )
-                    .where(*candidate_predicates),
+                candidate_count = await _enforce_candidate_limit(
+                    candidates.where(*candidate_predicates),
                     label="topology structure query",
                     session=session,
                 )
-            total = int((await session.exec(count_statement)).one())
+            # Only descriptor and match-count filters further narrow the candidate set.
+            if candidate_count is not None and len(predicates) == len(candidate_predicates):
+                total = candidate_count
+            else:
+                total = int((await session.exec(count_statement)).one())
             rows = (await session.exec(statement)).all()
-        return MolecularTopologySearchPage(
-            items=[
-                MolecularTopologySearchResult(
-                    id=_required_uuid(topology.id, "MolecularTopology"),
-                    formula_id=topology.formula_id,
-                    hill_formula=formula.hill_formula,
-                    formula_composition_hash=formula.composition_hash,
-                    canonical_isomeric_smiles=topology.canonical_isomeric_smiles,
-                    graph_hash=topology.graph_hash,
-                    atom_count=topology.atom_count,
-                    heavy_atom_count=topology.heavy_atom_count,
-                    formal_charge=topology.formal_charge,
-                    radical_electron_count=topology.radical_electron_count,
-                    fragment_count=topology.fragment_count,
-                    stereo_status=_enum_value(topology.stereo_status),
-                    is_stereo_abstraction_upstream=topology.is_stereo_abstraction_upstream,
-                    sanitization_status=_enum_value(topology.sanitization_status),
-                    sanitization_error=topology.sanitization_error,
-                    substructure_match_count=(
-                        int(match_count_value) if match_count_value is not None else None
-                    ),
-                    morgan_bfp_schema_version=topology.morgan_bfp_schema_version,
-                    morgan_bfp_available=bool(morgan_bfp_available),
-                    similarity_score=(
-                        float(similarity_score_value)
-                        if similarity_score_value is not None
-                        else None
-                    ),
-                    molecular_weight=(
-                        float(molecular_weight_value)
-                        if molecular_weight_value is not None
-                        else None
-                    ),
-                    logp=float(logp_value) if logp_value is not None else None,
-                    tpsa=float(tpsa_value) if tpsa_value is not None else None,
-                    hba_count=int(hba_count_value) if hba_count_value is not None else None,
-                    hbd_count=int(hbd_count_value) if hbd_count_value is not None else None,
-                    ring_count=int(ring_count_value) if ring_count_value is not None else None,
-                    scaffold_smiles=str(scaffold_value) if scaffold_value else None,
-                )
-                for (
-                    topology,
-                    formula,
-                    match_count_value,
-                    similarity_score_value,
-                    molecular_weight_value,
-                    logp_value,
-                    tpsa_value,
-                    hba_count_value,
-                    hbd_count_value,
-                    ring_count_value,
-                    scaffold_value,
-                    morgan_bfp_available,
-                ) in rows
-            ],
-            page=PageInfo(total=total, limit=limit, offset=offset),
-        )
+        return rows, PageInfo(total=total, limit=limit, offset=offset)
 
 
 class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
@@ -2332,6 +2812,7 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         cls,
         project_id: UUID,
         topology_id: UUID | None = None,
+        profile_level: str | None = None,
         reaction_key: str | None = None,
         label: str | None = None,
         reaction_hash: str | None = None,
@@ -2365,6 +2846,9 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
     ) -> LogicalReactionPage:
         """List logical paths, matching reaction structures on mapped reactions first.
 
+        Default ordering is newest creation first, or highest similarity
+        first for a similarity query. Use "reactants" to group reactant sets.
+
         A structure query is evaluated against visible ``MappedReaction`` rows
         and then projected to ``LogicalReaction`` IDs.  The logical reaction
         is only the grouped result; its abstract participant topologies are
@@ -2375,6 +2859,7 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         return await LogicalReactionQueryService.list_for_scope(
             scope,
             topology_id=topology_id,
+            profile_level=profile_level,
             reaction_key=reaction_key,
             label=label,
             reaction_hash=reaction_hash,
@@ -2412,6 +2897,7 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         scope: QueryVisibilityScope,
         *,
         topology_id: UUID | None = None,
+        profile_level: str | None = None,
         reaction_key: str | None = None,
         label: str | None = None,
         reaction_hash: str | None = None,
@@ -2442,7 +2928,6 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         sort_direction: str = "asc",
         include_totals: bool = True,
         totals_only: bool = False,
-        da_reaction_center: bool = False,
     ) -> LogicalReactionPage:
         if sort_direction not in {"asc", "desc"}:
             raise ValueError("sort_direction must be asc or desc")
@@ -2457,9 +2942,16 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
             ),
             "minimum_reaction_gibbs_free_energy": ("minimum_reaction_gibbs_free_energy_kcal_mol"),
         }
-        if sort_by not in {"default", "similarity", *reaction_sort_fields, *energy_sort_fields}:
+        if sort_by not in {
+            "default",
+            "similarity",
+            "reactants",
+            *reaction_sort_fields,
+            *energy_sort_fields,
+        }:
             raise ValueError(
-                "sort_by must be default, similarity, created_at, reaction_key, reaction_class, "
+                "sort_by must be default, similarity, reactants, created_at, reaction_key, "
+                "reaction_class, "
                 "minimum_activation_gibbs_free_energy, or minimum_reaction_gibbs_free_energy"
             )
         if sort_by == "similarity" and similarity_reaction_smiles is None:
@@ -2550,6 +3042,7 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
             changed_expression = _reaction_topology_changed_expression()
             predicates.append(changed_expression == reactant_product_changed)
         reaction_structure_predicates: list[Any] = []
+        profile_conditions: list[Any] = []
         if reaction_smarts is not None:
             if rdChemReactions.ReactionFromSmarts(reaction_smarts) is None:
                 raise ValueError("reaction_smarts must be a valid reaction SMARTS")
@@ -2558,13 +3051,17 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
             )
             structure_predicate = _mapped_reaction_structure_match(structure_query)
             reaction_structure_predicates.append(structure_predicate)
-            mapped_structure_ids = _logical_reaction_ids_for_mapped_match(
-                scope,
-                structure_predicate,
-            )
-            predicates.append(col(LogicalReaction.id).in_(mapped_structure_ids))
+            if profile_level is not None:
+                profile_conditions.append(structure_predicate)
+            else:
+                mapped_structure_ids = _logical_reaction_ids_for_mapped_match(
+                    scope,
+                    structure_predicate,
+                )
+                predicates.append(col(LogicalReaction.id).in_(mapped_structure_ids))
         similarity_score_expression: Any = literal(None)
         similarity_rank: Any | None = None
+        stored_reaction_fp = cast(Any, col(MappedReaction.reaction_structural_bfp))
         if similarity_reaction_smiles is not None:
             if (
                 rdChemReactions.ReactionFromSmarts(
@@ -2577,7 +3074,6 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
             similarity_query_reaction = reaction_from_smiles(
                 cast(CString, sql_cast(similarity_reaction_smiles, CString))
             )
-            stored_reaction_fp = cast(Any, col(MappedReaction.reaction_structural_bfp))
             similarity_fingerprint = reaction_structural_bfp(
                 similarity_query_reaction,
                 REACTION_STRUCTURAL_BFP_RADIUS,
@@ -2587,31 +3083,14 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                 if similarity_metric == SimilarityMetric.tanimoto
                 else dice_sml(stored_reaction_fp, similarity_fingerprint)
             )
-            # Search and rank individual mapped reactions.  The logical path
-            # catalog consumes the maximum score per logical_reaction_id, but
-            # never calculates similarity from abstract logical participants.
-            similarity_rank = (
-                select(
-                    col(MappedReaction.logical_reaction_id).label("logical_reaction_id"),
-                    func.max(similarity_score_expression).label("similarity_score"),
-                )
-                .where(
-                    mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
-                    stored_reaction_fp.is_not(None),
-                    *reaction_structure_predicates,
-                )
-                .group_by(col(MappedReaction.logical_reaction_id))
-                .subquery()
-            )
-            predicates.append(
-                col(LogicalReaction.id).in_(select(col(similarity_rank.c.logical_reaction_id)))
-            )
         if filter_expression is not None:
-            predicates.append(
+            target = predicates if profile_level is None else profile_conditions
+            target.append(
                 logical_reaction_filter_expression_predicate(
                     filter_expression,
                     scope,
                     reaction_structure_predicates,
+                    mapped_profile=profile_level is not None,
                 )
             )
         _validate_range(
@@ -2661,29 +3140,28 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         ):
             if energy_value is not None:
                 thermodynamic_profile_kwargs[name] = energy_value
-        if has_activation_gibbs_free_energy is True:
-            thermodynamic_profile_kwargs["has_activation_gibbs_free_energy"] = True
-        if has_reaction_gibbs_free_energy is True:
-            thermodynamic_profile_kwargs["has_reaction_gibbs_free_energy"] = True
-
         thermodynamic_presence_predicates: list[Any] = []
-        if has_activation_gibbs_free_energy is False:
-            thermodynamic_presence_predicates.append(
-                ~mapped_reaction_has_thermodynamic_profile(
-                    scope,
-                    col(MappedReaction.id),
-                    has_activation_gibbs_free_energy=True,
+        for field, required in (
+            ("has_activation_gibbs_free_energy", has_activation_gibbs_free_energy),
+            ("has_reaction_gibbs_free_energy", has_reaction_gibbs_free_energy),
+        ):
+            if required is False and profile_level is None:
+                thermodynamic_presence_predicates.append(
+                    ~mapped_reaction_has_thermodynamic_profile(
+                        scope, col(MappedReaction.id), **{field: True}
+                    )
                 )
-            )
-        if has_reaction_gibbs_free_energy is False:
-            thermodynamic_presence_predicates.append(
-                ~mapped_reaction_has_thermodynamic_profile(
-                    scope,
-                    col(MappedReaction.id),
-                    has_reaction_gibbs_free_energy=True,
+            elif required is not None:
+                thermodynamic_profile_kwargs[field] = required
+        if profile_level is not None:
+            # Apply all energy constraints to one profile, including missing values.
+            for field, value in thermodynamic_profile_kwargs.items():
+                profile_conditions.append(
+                    _mapped_profile_query_leaf_predicate(
+                        field, value, scope, reaction_structure_predicates
+                    )
                 )
-            )
-        if thermodynamic_profile_kwargs or thermodynamic_presence_predicates:
+        elif thermodynamic_profile_kwargs or thermodynamic_presence_predicates:
             mapped_screening_ids = select(col(MappedReaction.logical_reaction_id)).where(
                 mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
             )
@@ -2717,15 +3195,6 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
         if created_before is not None:
             predicates.append(col(LogicalReaction.created_at) <= created_before)
         async with session_factory() as session:
-            if da_reaction_center:
-                center = await da_center_predicate(
-                    session, mapped_reaction_id_is_visible(scope, col(MappedReaction.id))
-                )
-                predicates.append(
-                    col(LogicalReaction.id).in_(
-                        select(col(MappedReaction.logical_reaction_id)).where(center)
-                    )
-                )
             for reaction_structure_predicate in reaction_structure_predicates:
                 await _enforce_candidate_limit(
                     sqlmodel_select(col(MappedReaction.id))
@@ -2737,15 +3206,60 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                     label="reaction structure query",
                     session=session,
                 )
+            matching_profiles = None
+            if profile_level is not None:
+                matching_profiles = await _matching_level_profiles(
+                    session, scope, profile_level, profile_conditions
+                )
+            mapping_filters = _profile_mapping_filters(matching_profiles)
+            if similarity_reaction_smiles is not None:
+                # Search and rank individual mapped reactions.  The logical path
+                # catalog consumes the maximum score per logical_reaction_id, but
+                # never calculates similarity from abstract logical participants.
+                similarity_rank = (
+                    select(
+                        col(MappedReaction.logical_reaction_id).label("logical_reaction_id"),
+                        func.max(similarity_score_expression).label("similarity_score"),
+                    )
+                    .where(
+                        mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
+                        stored_reaction_fp.is_not(None),
+                        *reaction_structure_predicates,
+                        *mapping_filters,
+                    )
+                    .group_by(col(MappedReaction.logical_reaction_id))
+                    .subquery()
+                )
+            # The page joins the ranked rows directly. Only the totals need
+            # a separate membership condition for similarity searches.
+            count_predicates = list(predicates)
+            if similarity_rank is not None:
+                count_predicates.append(
+                    col(LogicalReaction.id).in_(select(similarity_rank.c.logical_reaction_id))
+                )
+            # The energy sort and full totals already join the selected profiles.
+            # A second membership test would rescan the same rows per path.
+            if matching_profiles is not None and similarity_rank is None:
+                membership = col(LogicalReaction.id).in_(
+                    select(matching_profiles.c.logical_reaction_id)
+                )
+                if sort_by not in energy_sort_fields:
+                    predicates.append(membership)
+                if not (include_totals or totals_only):
+                    count_predicates.append(membership)
             mapped_reaction_total = transition_state_total = None
             if include_totals or totals_only:
                 total, mapped_reaction_total, transition_state_total = (
-                    await session.execute(_logical_reaction_totals_statement(scope, predicates))
+                    await session.execute(
+                        _logical_reaction_totals_statement(
+                            scope, count_predicates, matching_profiles=matching_profiles
+                        )
+                    )
                 ).one()
             else:
                 total = (
                     await session.execute(
-                        select(func.count()).select_from(LogicalReaction).where(*predicates)
+                        select(func.count()).select_from(LogicalReaction).where(*count_predicates)
                     )
                 ).scalar_one()
             if totals_only:
@@ -2755,53 +3269,77 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                     mapped_reaction_total=mapped_reaction_total,
                     transition_state_total=transition_state_total,
                 )
-            if similarity_rank is not None and sort_by in {"default", "similarity"}:
-                reaction_statement = (
-                    select(LogicalReaction, similarity_rank.c.similarity_score)
-                    .join(
-                        similarity_rank,
-                        col(LogicalReaction.id) == similarity_rank.c.logical_reaction_id,
-                    )
-                    .where(*predicates)
-                    .order_by(
-                        similarity_rank.c.similarity_score.desc().nulls_last(),
-                        col(LogicalReaction.id),
-                    )
+            reaction_statement = select(LogicalReaction).where(*predicates)
+            if similarity_rank is not None:
+                reaction_statement = reaction_statement.add_columns(
+                    similarity_rank.c.similarity_score
+                ).join(
+                    similarity_rank,
+                    col(LogicalReaction.id) == similarity_rank.c.logical_reaction_id,
                 )
-            else:
-                reaction_statement = select(LogicalReaction).where(*predicates)
-            if similarity_rank is None and sort_by == "default":
+            if similarity_rank is not None and sort_by in {"default", "similarity"}:
                 reaction_statement = reaction_statement.order_by(
-                    col(LogicalReaction.reactant_sort_key).nulls_last(),
+                    similarity_rank.c.similarity_score.desc().nulls_last(),
+                    col(LogicalReaction.id),
+                )
+            elif sort_by in {"default", "created_at"}:
+                # Scan the (created_at, id) index in either direction. The ID
+                # keeps rows from the same transaction stable across pages.
+                descending = sort_by == "default" or sort_direction == "desc"
+                created = col(LogicalReaction.created_at)
+                identity = col(LogicalReaction.id)
+                reaction_statement = reaction_statement.order_by(
+                    created.desc() if descending else created,
+                    identity.desc() if descending else identity,
+                )
+            elif sort_by == "reactants":
+                reaction_statement = reaction_statement.order_by(
+                    _ordered_sort_expression(
+                        col(LogicalReaction.reactant_sort_key), sort_direction
+                    ),
                     col(LogicalReaction.created_at),
                     col(LogicalReaction.id),
                 )
-            elif similarity_rank is None and sort_by in energy_sort_fields:
+            elif sort_by in energy_sort_fields:
                 energy_field = energy_sort_fields[sort_by]
-                energy_sort_keys = (
-                    select(
-                        col(MappedReaction.logical_reaction_id).label("logical_reaction_id"),
-                        func.min(col(getattr(MappedReaction, energy_field))).label(
-                            "energy_sort_key"
-                        ),
+                if matching_profiles is not None:
+                    matches = matching_profiles.c
+                    energy = (
+                        matches.activation if "activation" in energy_field else matches.reaction
                     )
-                    .where(mapped_reaction_id_is_visible(scope, col(MappedReaction.id)))
-                    .group_by(col(MappedReaction.logical_reaction_id))
-                    .subquery()
-                )
-                reaction_statement = reaction_statement.outerjoin(
+                    energy_sort_keys = (
+                        select(
+                            matches.logical_reaction_id, func.min(energy).label("energy_sort_key")
+                        )
+                        .group_by(matches.logical_reaction_id)
+                        .subquery()
+                    )
+                else:
+                    energy_sort_keys = (
+                        select(
+                            col(MappedReaction.logical_reaction_id).label("logical_reaction_id"),
+                            func.min(col(getattr(MappedReaction, energy_field))).label(
+                                "energy_sort_key"
+                            ),
+                        )
+                        .where(mapped_reaction_id_is_visible(scope, col(MappedReaction.id)))
+                        .group_by(col(MappedReaction.logical_reaction_id))
+                        .subquery()
+                    )
+                reaction_statement = reaction_statement.join(
                     energy_sort_keys,
                     col(LogicalReaction.id) == energy_sort_keys.c.logical_reaction_id,
+                    isouter=matching_profiles is None,
                 ).order_by(
                     _ordered_sort_expression(energy_sort_keys.c.energy_sort_key, sort_direction),
                     col(LogicalReaction.id),
                 )
-            elif similarity_rank is None:
+            else:
                 reaction_statement = reaction_statement.order_by(
                     _ordered_sort_expression(reaction_sort_fields[sort_by], sort_direction),
                     col(LogicalReaction.id),
                 )
-            if similarity_rank is not None and sort_by in {"default", "similarity"}:
+            if similarity_rank is not None:
                 reaction_rows = (
                     await session.execute(reaction_statement.offset(offset).limit(limit))
                 ).all()
@@ -2858,26 +3396,49 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                 participants_by_reaction.setdefault(participant.logical_reaction_id, []).append(
                     (participant, topology)
                 )
-            mapped_count_rows = (
-                (
-                    await session.execute(
-                        select(
-                            col(MappedReaction.logical_reaction_id),
-                            func.count(col(MappedReaction.id)),
+            if matching_profiles is None or not page_reaction_ids:
+                barriers_by_reaction = await _page_profile_bounds(
+                    session, scope, page_reaction_ids, logical=True
+                )
+                mapped_count_rows = (
+                    (
+                        await session.execute(
+                            select(
+                                col(MappedReaction.logical_reaction_id),
+                                func.count(col(MappedReaction.id)),
+                            )
+                            .where(
+                                col(MappedReaction.logical_reaction_id).in_(page_reaction_ids),
+                                mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
+                            )
+                            .group_by(col(MappedReaction.logical_reaction_id))
                         )
-                        .where(
-                            col(MappedReaction.logical_reaction_id).in_(page_reaction_ids),
-                            mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
-                        )
-                        .group_by(col(MappedReaction.logical_reaction_id))
+                    ).all()
+                    if page_reaction_ids
+                    else []
+                )
+                mapped_counts_by_reaction = {
+                    logical_id: int(count) for logical_id, count in mapped_count_rows
+                }
+            else:
+                mapped_counts_by_reaction = {}
+                barriers_by_reaction = {}
+                matches = matching_profiles.c
+                bounds = await session.execute(
+                    select(
+                        matches.logical_reaction_id,
+                        func.count(func.distinct(matches.mapped_reaction_id)),
+                        func.min(matches.activation),
+                        func.max(matches.activation),
+                        func.min(matches.reaction),
+                        func.max(matches.reaction),
                     )
-                ).all()
-                if page_reaction_ids
-                else []
-            )
-            mapped_counts_by_reaction = {
-                logical_id: int(count) for logical_id, count in mapped_count_rows
-            }
+                    .where(matches.logical_reaction_id.in_(page_reaction_ids))
+                    .group_by(matches.logical_reaction_id)
+                )
+                for key, count, low, high, reaction_low, reaction_high in bounds:
+                    mapped_counts_by_reaction[key] = int(count)
+                    barriers_by_reaction[key] = (low, high, reaction_low, reaction_high)
             transition_rows = (
                 (
                     await session.execute(
@@ -2896,6 +3457,7 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                         )
                         .where(
                             col(MappedReaction.logical_reaction_id).in_(page_reaction_ids),
+                            *mapping_filters,
                             col(MappedReactionNode.role) == "transition_state",
                             mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
                             geometry_id_is_visible(
@@ -2906,6 +3468,7 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                                 col(MappedReactionNodeGeometry.geometry_id)
                             ),
                         )
+                        .distinct(col(MappedReaction.logical_reaction_id))
                         .order_by(
                             col(MappedReaction.logical_reaction_id),
                             col(MappedReactionNodeGeometry.geometry_id),
@@ -2916,58 +3479,8 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                 else []
             )
             transition_by_reaction: dict[UUID, UUID] = {}
-            for logical_id, geometry_id in transition_rows:
-                transition_by_reaction.setdefault(logical_id, geometry_id)
-            barrier_rows = (
-                (
-                    await session.execute(
-                        select(
-                            col(MappedReaction.logical_reaction_id),
-                            func.min(
-                                col(
-                                    MappedReactionThermodynamicProfile.activation_gibbs_free_energy_kcal_mol
-                                )
-                            ),
-                            func.max(
-                                col(
-                                    MappedReactionThermodynamicProfile.activation_gibbs_free_energy_kcal_mol
-                                )
-                            ),
-                            func.min(
-                                col(
-                                    MappedReactionThermodynamicProfile.reaction_gibbs_free_energy_kcal_mol
-                                )
-                            ),
-                            func.max(
-                                col(
-                                    MappedReactionThermodynamicProfile.reaction_gibbs_free_energy_kcal_mol
-                                )
-                            ),
-                        )
-                        .select_from(MappedReactionThermodynamicProfile)
-                        .join(
-                            MappedReaction,
-                            col(MappedReaction.id)
-                            == col(MappedReactionThermodynamicProfile.mapped_reaction_id),
-                        )
-                        .where(
-                            col(MappedReaction.logical_reaction_id).in_(page_reaction_ids),
-                            mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
-                            thermodynamic_profile_is_visible(
-                                scope,
-                                MappedReactionThermodynamicProfile,
-                            ),
-                        )
-                        .group_by(col(MappedReaction.logical_reaction_id))
-                    )
-                ).all()
-                if page_reaction_ids
-                else []
-            )
-            barriers_by_reaction = {
-                logical_id: (minimum, maximum, reaction_minimum, reaction_maximum)
-                for logical_id, minimum, maximum, reaction_minimum, reaction_maximum in barrier_rows
-            }
+            for reaction_id, geometry_id in transition_rows:
+                transition_by_reaction[reaction_id] = geometry_id
         result = LogicalReactionPage(
             items=[
                 _reaction_summary(
@@ -3083,69 +3596,7 @@ class LogicalReactionQueryService(UseCaseService):  # type: ignore[misc]
                 .all()
             )
             path_ids = [path.id for path in paths if path.id is not None]
-            profile_bounds_by_mapped_id: dict[
-                UUID, tuple[float | None, float | None, float | None, float | None]
-            ] = {}
-            if path_ids:
-                profile_bounds_by_mapped_id = {
-                    mapped_id: (
-                        float(minimum_activation) if minimum_activation is not None else None,
-                        float(maximum_activation) if maximum_activation is not None else None,
-                        float(minimum_reaction) if minimum_reaction is not None else None,
-                        float(maximum_reaction) if maximum_reaction is not None else None,
-                    )
-                    for (
-                        mapped_id,
-                        minimum_activation,
-                        maximum_activation,
-                        minimum_reaction,
-                        maximum_reaction,
-                    ) in (
-                        await session.execute(
-                            select(
-                                col(MappedReactionThermodynamicProfile.mapped_reaction_id),
-                                func.min(
-                                    col(
-                                        MappedReactionThermodynamicProfile.activation_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                                func.max(
-                                    col(
-                                        MappedReactionThermodynamicProfile.activation_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                                func.min(
-                                    col(
-                                        MappedReactionThermodynamicProfile.reaction_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                                func.max(
-                                    col(
-                                        MappedReactionThermodynamicProfile.reaction_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                            )
-                            .select_from(MappedReactionThermodynamicProfile)
-                            .join(
-                                MappedReaction,
-                                col(MappedReaction.id)
-                                == col(MappedReactionThermodynamicProfile.mapped_reaction_id),
-                            )
-                            .where(
-                                col(MappedReactionThermodynamicProfile.mapped_reaction_id).in_(
-                                    path_ids
-                                ),
-                                mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
-                                thermodynamic_profile_is_visible(
-                                    scope,
-                                    MappedReactionThermodynamicProfile,
-                                ),
-                            )
-                            .group_by(col(MappedReactionThermodynamicProfile.mapped_reaction_id))
-                        )
-                    ).all()
-                    if isinstance(mapped_id, UUID)
-                }
+            profile_bounds_by_mapped_id = await _page_profile_bounds(session, scope, path_ids)
         profile_bounds = [
             profile_bounds_by_mapped_id.get(
                 _required_uuid(path.id, "MappedReaction"),
@@ -3238,7 +3689,6 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
         has_compatibility_endpoints: bool | None = None,
         has_single_endpoint_fallback: bool | None = None,
         has_dual_endpoint_fallback: bool | None = None,
-        da_reaction_center: bool = False,
     ) -> MappedReactionPage:
         """List mapped paths, including topology and geometry reverse lookups."""
 
@@ -3261,8 +3711,9 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
                 predicates.append(fallback_predicate(field, mapped=True) == value)
         if logical_reaction_id is not None:
             predicates.append(col(MappedReaction.logical_reaction_id) == logical_reaction_id)
-        if topology_id is not None:
-            mapped_ids: Any = (
+        if topology_id is not None and node_role is None:
+            # An unqualified topology lookup also includes both reaction sides.
+            participant_ids = (
                 select(col(MappedReactionParticipant.mapped_reaction_id))
                 .join(
                     LogicalReactionParticipant,
@@ -3276,41 +3727,18 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
                     )
                 )
             )
-            transition_state_node_mapped_ids = (
-                select(col(MappedReactionNode.mapped_reaction_id))
-                .join(
-                    MappedReactionNodeGeometry,
-                    col(MappedReactionNodeGeometry.mapped_reaction_node_id)
-                    == col(MappedReactionNode.id),
-                )
-                .join(
-                    Geometry,
-                    col(MappedReactionNodeGeometry.geometry_id) == col(Geometry.id),
-                )
-                .where(
-                    col(Geometry.topology_id) == topology_id,
-                    col(MappedReactionNode.role) == "transition_state",
-                )
+            ts_ids = _mapped_reaction_ids_for_node(
+                scope, node_role="transition_state", topology_id=topology_id
             )
-            mapped_ids = mapped_ids.union(transition_state_node_mapped_ids)
-            predicates.append(col(MappedReaction.id).in_(mapped_ids))
-        if geometry_id is not None:
-            mapped_ids = (
-                select(col(MappedReactionNode.mapped_reaction_id))
-                .join(
-                    MappedReactionNodeGeometry,
-                    col(MappedReactionNodeGeometry.mapped_reaction_node_id)
-                    == col(MappedReactionNode.id),
-                )
-                .where(
-                    col(MappedReactionNodeGeometry.geometry_id) == geometry_id,
-                    geometry_has_thermodynamic_property_predicate(
-                        col(MappedReactionNodeGeometry.geometry_id)
-                    ),
-                )
+            predicates.append(col(MappedReaction.id).in_(participant_ids.union(ts_ids)))
+        if node_role is not None or geometry_id is not None:
+            node_ids = _mapped_reaction_ids_for_node(
+                scope,
+                node_role=node_role,
+                topology_id=topology_id if node_role is not None else None,
+                geometry_id=geometry_id,
             )
-            predicates.append(col(MappedReaction.id).in_(mapped_ids))
-            predicates.append(geometry_id_is_visible(scope, literal(geometry_id)))
+            predicates.append(col(MappedReaction.id).in_(node_ids))
         if mapping_hash is not None:
             predicates.append(col(MappedReaction.mapping_hash) == mapping_hash)
         if mapped_reaction_kind is not None:
@@ -3359,15 +3787,6 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
                         maximum_reaction_gibbs_free_energy_kcal_mol
                     ),
                 )
-            )
-        if node_role is not None:
-            predicates.append(
-                select(col(MappedReactionNode.id))
-                .where(
-                    col(MappedReactionNode.mapped_reaction_id) == col(MappedReaction.id),
-                    col(MappedReactionNode.role) == node_role,
-                )
-                .exists()
             )
         geometry_count = (
             select(func.count())
@@ -3521,11 +3940,6 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
             .limit(limit)
         )
         async with session_factory() as session:
-            if da_reaction_center:
-                center = await da_center_predicate(session, predicates[0])
-                statement = statement.where(center)
-                count_statement = count_statement.where(center)
-                candidate_predicates.append(center)
             if similarity_threshold_setting is not None and minimum_similarity is not None:
                 await session.exec(
                     sqlmodel_select(
@@ -3549,69 +3963,9 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
             page_mapped_ids = [
                 reaction.id for reaction, *_values in rows if reaction.id is not None
             ]
-            profile_bounds_by_mapped_id: dict[
-                UUID, tuple[float | None, float | None, float | None, float | None]
-            ] = {}
-            if page_mapped_ids:
-                profile_bounds_by_mapped_id = {
-                    mapped_id: (
-                        float(minimum_activation) if minimum_activation is not None else None,
-                        float(maximum_activation) if maximum_activation is not None else None,
-                        float(minimum_reaction) if minimum_reaction is not None else None,
-                        float(maximum_reaction) if maximum_reaction is not None else None,
-                    )
-                    for (
-                        mapped_id,
-                        minimum_activation,
-                        maximum_activation,
-                        minimum_reaction,
-                        maximum_reaction,
-                    ) in (
-                        await session.execute(
-                            select(
-                                col(MappedReactionThermodynamicProfile.mapped_reaction_id),
-                                func.min(
-                                    col(
-                                        MappedReactionThermodynamicProfile.activation_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                                func.max(
-                                    col(
-                                        MappedReactionThermodynamicProfile.activation_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                                func.min(
-                                    col(
-                                        MappedReactionThermodynamicProfile.reaction_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                                func.max(
-                                    col(
-                                        MappedReactionThermodynamicProfile.reaction_gibbs_free_energy_kcal_mol
-                                    )
-                                ),
-                            )
-                            .select_from(MappedReactionThermodynamicProfile)
-                            .join(
-                                MappedReaction,
-                                col(MappedReaction.id)
-                                == col(MappedReactionThermodynamicProfile.mapped_reaction_id),
-                            )
-                            .where(
-                                col(MappedReactionThermodynamicProfile.mapped_reaction_id).in_(
-                                    page_mapped_ids
-                                ),
-                                mapped_reaction_id_is_visible(scope, col(MappedReaction.id)),
-                                thermodynamic_profile_is_visible(
-                                    scope,
-                                    MappedReactionThermodynamicProfile,
-                                ),
-                            )
-                            .group_by(col(MappedReactionThermodynamicProfile.mapped_reaction_id))
-                        )
-                    ).all()
-                    if isinstance(mapped_id, UUID)
-                }
+            profile_bounds_by_mapped_id = await _page_profile_bounds(
+                session, scope, page_mapped_ids
+            )
         result = MappedReactionPage(
             items=[
                 _mapped_reaction_summary(
@@ -3656,7 +4010,11 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
         async with session_factory() as session:
             path_row = (
                 await session.execute(
-                    select(MappedReaction, LogicalReaction)
+                    select(
+                        MappedReaction,
+                        LogicalReaction,
+                        has_unknown_profile_sources(col(MappedReaction.id)),
+                    )
                     .join(
                         LogicalReaction,
                         col(MappedReaction.logical_reaction_id) == col(LogicalReaction.id),
@@ -3669,7 +4027,7 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
             ).first()
             if path_row is None:
                 return None
-            path, reaction = path_row
+            path, reaction, has_unknown = path_row
             logical_topology = aliased(MolecularTopology)
             concrete_topology = aliased(MolecularTopology)
             participant_rows = (
@@ -3819,51 +4177,7 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
                 )
             if geometry_ids:
                 calculation_rows = (
-                    await session.execute(
-                        select(
-                            CalculationFrame,
-                            CalculationSegment,
-                            ParseRevision,
-                            ArtifactFile,
-                            Geometry,
-                            MolecularTopology,
-                            CalculationProtocol,
-                            ThermochemistryResult,
-                        )
-                        .join(
-                            CalculationSegment,
-                            col(CalculationFrame.segment_id) == col(CalculationSegment.id),
-                        )
-                        .join(
-                            ParseRevision,
-                            col(CalculationFrame.parse_revision_id) == col(ParseRevision.id),
-                        )
-                        .join(
-                            ArtifactFile,
-                            col(ParseRevision.artifact_file_id) == col(ArtifactFile.id),
-                        )
-                        .join(Geometry, col(CalculationFrame.geometry_id) == col(Geometry.id))
-                        .join(
-                            MolecularTopology,
-                            col(Geometry.topology_id) == col(MolecularTopology.id),
-                        )
-                        .outerjoin(
-                            CalculationProtocol,
-                            col(CalculationSegment.protocol_id) == col(CalculationProtocol.id),
-                        )
-                        .outerjoin(
-                            ThermochemistryResult,
-                            col(ThermochemistryResult.frame_id) == col(CalculationFrame.id),
-                        )
-                        .where(
-                            col(CalculationFrame.geometry_id).in_(geometry_ids),
-                            col(CalculationFrame.id).in_(visible_frame_ids(scope)),
-                        )
-                        .order_by(
-                            col(CalculationFrame.geometry_id),
-                            col(CalculationFrame.file_frame_index),
-                        )
-                    )
+                    await session.execute(_geometry_calculations(scope, geometry_ids))
                 ).all()
             edges = (
                 (
@@ -3915,6 +4229,7 @@ class MappedReactionQueryService(UseCaseService):  # type: ignore[misc]
                         thermodynamic_profile_is_visible(
                             scope,
                             MappedReactionThermodynamicProfile,
+                            include_unknown=has_unknown,
                         ),
                     )
                 )
@@ -4210,10 +4525,17 @@ class CalculationQueryService(UseCaseService):  # type: ignore[misc]
             predicates.append(
                 energy_column.is_not(None) if has_selected_energy else energy_column.is_(None)
             )
+        frequency_column = col(CalculationFrame.frequency_count)
+        if (
+            minimum_negative_frequency_count is not None
+            or maximum_negative_frequency_count is not None
+        ):
+            predicates.append(frequency_column > 0)
         if has_frequencies is not None:
-            frequency_column = col(CalculationFrame.frequency_count)
             predicates.append(
-                frequency_column.is_not(None) if has_frequencies else frequency_column.is_(None)
+                frequency_column > 0
+                if has_frequencies
+                else or_(frequency_column.is_(None), frequency_column == 0)
             )
         candidates = _frame_candidates(scope, predicates)
         use_counts = scope.uses_project_owned_fast_path and not predicates
@@ -4264,40 +4586,54 @@ class CalculationQueryService(UseCaseService):  # type: ignore[misc]
 
         scope = await query_visibility_scope(project_id=project_id)
         async with session_factory() as session:
-            row = (
-                await session.execute(
-                    _frame_select().where(
-                        col(CalculationFrame.id) == frame_id,
-                        frame_id_is_visible(scope, col(CalculationFrame.id)),
-                    )
+            # Each result table is unique on frame_id. Keep collections in
+            # separate queries so observations and arrays cannot multiply rows.
+            statement = (
+                _frame_select()
+                .add_columns(MolecularTopologyDerivation)
+                .join(
+                    MolecularTopologyDerivation,
+                    col(MolecularTopologyDerivation.id)
+                    == col(CalculationFrame.topology_derivation_id),
                 )
-            ).first()
+                .options(
+                    defer(cast(Any, MolecularTopology.mol)),
+                    defer(cast(Any, MolecularTopology.morgan_bfp)),
+                )
+                .where(
+                    col(CalculationFrame.id) == frame_id,
+                    frame_id_is_visible(scope, col(CalculationFrame.id)),
+                    topology_derivation_id_is_visible(scope, col(MolecularTopologyDerivation.id)),
+                )
+            )
+            for result in (
+                FrameEnergyResult,
+                GeometryOptimizationResult,
+                VibrationResult,
+                ThermochemistryResult,
+                CalculationStatusResult,
+            ):
+                statement = statement.add_columns(result).outerjoin(
+                    result, col(result.frame_id) == col(CalculationFrame.id)
+                )
+            row = (await session.execute(statement)).one_or_none()
             if row is None:
                 return None
-            frame, segment, revision, artifact, geometry, topology, protocol = row
-            topology_derivation = (
-                await session.execute(
-                    select(MolecularTopologyDerivation).where(
-                        col(MolecularTopologyDerivation.id) == frame.topology_derivation_id,
-                        topology_derivation_id_is_visible(
-                            scope,
-                            col(MolecularTopologyDerivation.id),
-                        ),
-                    )
-                )
-            ).scalar_one_or_none()
-            # A frame can survive in the raw source chain while its derived
-            # topology has been quarantined during historical isolation. The
-            # frame visibility predicate should normally reject that row; keep
-            # this endpoint fail-closed if a legacy/correlated query ever
-            # reaches this branch instead of turning it into a 500.
-            if topology_derivation is None:
-                return None
-            energy = (
-                await session.execute(
-                    select(FrameEnergyResult).where(col(FrameEnergyResult.frame_id) == frame_id)
-                )
-            ).scalar_one_or_none()
+            (
+                frame,
+                segment,
+                revision,
+                artifact,
+                geometry,
+                topology,
+                protocol,
+                topology_derivation,
+                energy,
+                optimization,
+                vibration,
+                thermochemistry,
+                calculation_status,
+            ) = row
             observations: Sequence[EnergyObservation] = ()
             if energy is not None:
                 energy_id = _required_uuid(energy.id, "FrameEnergyResult")
@@ -4312,32 +4648,6 @@ class CalculationQueryService(UseCaseService):  # type: ignore[misc]
                     .scalars()
                     .all()
                 )
-            optimization = (
-                await session.execute(
-                    select(GeometryOptimizationResult).where(
-                        col(GeometryOptimizationResult.frame_id) == frame_id
-                    )
-                )
-            ).scalar_one_or_none()
-            vibration = (
-                await session.execute(
-                    select(VibrationResult).where(col(VibrationResult.frame_id) == frame_id)
-                )
-            ).scalar_one_or_none()
-            thermochemistry = (
-                await session.execute(
-                    select(ThermochemistryResult).where(
-                        col(ThermochemistryResult.frame_id) == frame_id
-                    )
-                )
-            ).scalar_one_or_none()
-            calculation_status = (
-                await session.execute(
-                    select(CalculationStatusResult).where(
-                        col(CalculationStatusResult.frame_id) == frame_id
-                    )
-                )
-            ).scalar_one_or_none()
             array_rows = (
                 await session.execute(
                     select(ScientificArray, ScientificArrayAssignment)

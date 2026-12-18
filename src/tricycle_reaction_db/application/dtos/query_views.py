@@ -128,6 +128,7 @@ class MolecularFormulaDetail(MolecularFormulaSummary):
 
 
 class MolecularTopologySearchResult(QueryView):
+    project_id: UUID | None = None
     id: UUID
     formula_id: UUID
     hill_formula: str
@@ -161,8 +162,18 @@ class MolecularTopologySearchPage(QueryView):
     page: PageInfo
 
 
-class MolecularTopologyDetail(MolecularTopologySearchResult):
+class TopologyCatalogItem(MolecularTopologySearchResult):
     geometry_count: int
+    thermodynamic_geometry_count: int
+    conformer_count: int
+
+
+class TopologyCatalogPage(QueryView):
+    items: list[TopologyCatalogItem]
+    page: PageInfo
+
+
+class MolecularTopologyDetail(TopologyCatalogItem):
     logical_reaction_count: int
     derivation_count: int
 
@@ -440,7 +451,13 @@ class TransitionStateInferencePage(QueryView):
     page: PageInfo
 
 
+class SegmentProtocolView(CalculationProtocolView):
+    segment_index: int
+    protocol_level: list[str | None]
+
+
 class ParseRevisionSummary(QueryView):
+    segment_protocols: list[SegmentProtocolView] = Field(default_factory=list)
     shared_result_id: str | None = None
     id: UUID
     artifact_file_id: UUID

@@ -432,12 +432,12 @@ def test_mapped_reaction_thermodynamics_keeps_all_source_keys() -> None:
     assert [p.total_running_time_seconds for p in materialized.profiles] == [150.0, 500.0]
 
 
-def test_composite_level_uses_raw_method_and_basis_in_thermochemistry_first_order() -> None:
+def test_composite_level_uses_raw_method_and_basis_in_single_point_first_order() -> None:
     electronic = ("DFT", "DFT", None, "wB97M-V", "Def2TZVPP", None, None, None, None)
     thermochemistry = ("DFT", "DFT", None, "B3LYP-D3BJ", "Def2SVP", None, None, None, None)
 
     assert format_composite_level_of_theory(electronic, thermochemistry) == (
-        "B3LYP-D3BJ/Def2SVP//wB97M-V/Def2TZVPP"
+        "wB97M-V/Def2TZVPP//B3LYP-D3BJ/Def2SVP"
     )
 
 

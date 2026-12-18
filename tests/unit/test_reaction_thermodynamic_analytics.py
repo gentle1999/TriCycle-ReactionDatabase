@@ -67,7 +67,7 @@ def test_level_label_distinguishes_composite_levels() -> None:
     assert _level_label(
         ["CC", "CCSD(T)", None, "DLPNO-CCSD(T)", "def2-TZVP"],
         shared,
-    ) == ("B3LYP/def2-SVP//DLPNO-CCSD(T)/def2-TZVP")
+    ) == ("DLPNO-CCSD(T)/def2-TZVP//B3LYP/def2-SVP")
 
 
 @pytest.mark.asyncio
@@ -224,8 +224,8 @@ async def test_export_csv_uses_the_same_visible_profile_predicate(
 
     stream = await ReactionThermodynamicAnalyticsService.export_csv(
         requested_project_id,
-        da_reaction_center=True,
         filter_expression='{"field":"reaction_hash","value":"test"}',
+        profile_level="B3LYP/def2-SVP",
         limit=10,
         offset=20,
     )
@@ -235,7 +235,7 @@ async def test_export_csv_uses_the_same_visible_profile_predicate(
         "project_id": requested_project_id,
         "scope": scope,
         "filters": {
-            "da_reaction_center": True,
+            "profile_level": "B3LYP/def2-SVP",
             "filter_expression": '{"field":"reaction_hash","value":"test"}',
             "has_activation_gibbs_free_energy": None,
             "has_reaction_gibbs_free_energy": None,

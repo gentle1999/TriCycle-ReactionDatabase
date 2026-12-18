@@ -1,9 +1,11 @@
 from uuid import uuid4
 
 from sqlalchemy.dialects import postgresql
+from sqlalchemy.sql import ClauseElement
 from sqlmodel import col, select
 
 from tricycle_reaction_db.application.services.queries import (
+    _geometry_calculations,
     mapped_reaction_has_thermodynamic_profile,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
@@ -26,8 +28,9 @@ from tricycle_reaction_db.db.models import (
 )
 
 
-def _sql(statement: object) -> str:
-    return str(statement.compile(dialect=postgresql.dialect()))
+def _sql(statement: ClauseElement) -> str:
+    dialect = postgresql.dialect()  # type: ignore[no-untyped-call]
+    return str(statement.compile(dialect=dialect))
 
 
 def test_profile_range_filter_keeps_all_conditions_in_one_exists() -> None:
@@ -159,3 +162,21 @@ def test_frame_visibility_correlates_to_outer_frame_or_array_without_extra_outer
     assert ", calculation_frame\n" not in frame_sql
     assert "visibility_fast_frame.id = scientific_array.frame_id" in array_sql
     assert ", scientific_array\n" not in array_sql
+
+
+def test_mapped_reaction_frame_visibility_is_limited_to_path_geometries() -> None:
+    project_id = uuid4()
+    scope = QueryVisibilityScope(
+        principal=None,
+        project_ids=frozenset({project_id}),
+        requested_project_id=project_id,
+        requested_project_permitted=True,
+    )
+    sql = _sql(_geometry_calculations(scope, [uuid4(), uuid4()]))
+    outer, visibility = sql.split("calculation_frame.id IN (SELECT calculation_frame.id")
+    assert "calculation_frame.geometry_id IN (" in outer
+    assert "calculation_frame.geometry_id IN (" in visibility
+    assert "artifact_ingestion.status" in visibility
+    assert "molecular_topology_derivation.project_id" in visibility
+    assert "molecular_topology.mol," not in outer
+    assert "calculation_protocol.normalized_spec" in outer

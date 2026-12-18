@@ -8,7 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import String, and_, cast, false, func, literal, or_, select, tuple_
 from sqlmodel import col
 
@@ -23,26 +23,30 @@ from tricycle_reaction_db.application.dtos import (
     GeometryPage,
     LogicalReactionPage,
     MappedReactionThermodynamicStatistics,
+    MolecularTopologyFilters,
     ProjectAccessView,
     UploadBatchPage,
 )
+from tricycle_reaction_db.application.dtos.query_views import TopologyCatalogPage
+from tricycle_reaction_db.application.query_cost import QueryBudgetExceeded
 from tricycle_reaction_db.application.services.additional_queries import GeometryQueryService
 from tricycle_reaction_db.application.services.authentication import AuthenticatedPrincipal
 from tricycle_reaction_db.application.services.authorization import (
     AuthorizationService,
     ProjectPermission,
 )
-from tricycle_reaction_db.application.services.da_reaction_center import da_center_predicate
 from tricycle_reaction_db.application.services.mapped_reaction_geometry_export import (
     iter_mapped_reaction_geometry_export,
 )
 from tricycle_reaction_db.application.services.queries import (
     ArtifactQueryService,
     LogicalReactionQueryService,
+    MolecularTopologyQueryService,
     PageLimit,
     PageOffset,
     _frame_select,
     _frame_summary,
+    artifact_count_expression,
     visible_frame_count_statement,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
@@ -135,6 +139,7 @@ class Entry(BaseModel):
 
 class ReactionCatalogQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    profile_level: str | None = None
     topology_id: UUID | None = None
     reaction_key: str | None = None
     label: str | None = None
@@ -166,7 +171,6 @@ class ReactionCatalogQuery(BaseModel):
     sort_direction: str = "asc"
     include_totals: bool = True
     totals_only: bool = False
-    da_reaction_center: bool = False
 
 
 class GeometryCatalogQuery(BaseModel):
@@ -231,10 +235,69 @@ def _workspace_scope(
 CatalogScope = Annotated[QueryVisibilityScope, Depends(_catalog_scope)]
 
 
+@router.get("/reaction-profile-levels")
+async def reaction_profile_levels(
+    principal: Reader, organization_id: UUID | None = None, project_id: UUID | None = None
+) -> list[str]:
+    scopes = await _scopes(principal, organization_id)
+    if project_id is not None:
+        scopes = [scope for scope in scopes if scope.requested_project_id == project_id]
+    if not scopes:
+        return []
+    scope = scopes[0] if len(scopes) == 1 else _workspace_scope(principal, scopes)
+    return await ReactionThermodynamicAnalyticsService.available_levels(scope)
+
+
 @router.post("/reactions")
 async def reactions(query: ReactionCatalogQuery, scope: CatalogScope) -> LogicalReactionPage:
     try:
         return await LogicalReactionQueryService.list_for_scope(scope, **query.model_dump())
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+class TopologyCatalogQuery(MolecularTopologyFilters):
+    model_config = ConfigDict(extra="forbid")
+    project_id: UUID | None = None
+    term: str = Field(default="", max_length=256)
+    filter_expression: str | None = Field(default=None, max_length=65_536)
+    thermodynamic_only: bool = False
+    sort_by: Literal[
+        "created_at",
+        "hill_formula",
+        "geometry_count",
+        "thermodynamic_geometry_count",
+        "conformer_count",
+        "atom_count",
+        "heavy_atom_count",
+        "formal_charge",
+        "similarity",
+    ] = "created_at"
+    sort_direction: Literal["asc", "desc"] = "desc"
+    limit: PageLimit = 24
+    offset: PageOffset = 0
+
+
+@router.post("/topologies")
+async def topologies(query: TopologyCatalogQuery, scope: CatalogScope) -> TopologyCatalogPage:
+    if query.project_id is not None:
+        if query.project_id not in scope.project_ids:
+            raise HTTPException(403, "Project is not accessible in this scope")
+        scope = replace(scope, project_ids=frozenset({query.project_id}))
+    try:
+        return await MolecularTopologyQueryService.list_for_scope(
+            scope,
+            query,
+            term=query.term.strip(),
+            thermodynamic_only=query.thermodynamic_only,
+            filter_expression=query.filter_expression,
+            sort_by=query.sort_by,
+            sort_direction=query.sort_direction,
+            limit=query.limit,
+            offset=query.offset,
+        )
+    except QueryBudgetExceeded:
+        raise
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
 
@@ -300,13 +363,11 @@ async def totals(scope: CatalogScope, project_id: UUID | None = None) -> dict[st
 
     # Single-project counts match the original file and frame lists. Only the
     # cross-project view collapses identical file content and shared parses.
-    files = (
-        func.count(func.distinct(col(ArtifactFile.content_sha256)))
-        if scope.workspace
-        else func.count()
-    )
     file_count = (
-        select(files).select_from(ArtifactFile).where(scope.artifact_predicate()).scalar_subquery()
+        select(artifact_count_expression(scope))
+        .select_from(ArtifactFile)
+        .where(scope.artifact_predicate())
+        .scalar_subquery()
     )
     geometry_count = (
         select(func.sum(col(ProjectGeometryCatalogCount.geometry_count)))
@@ -450,7 +511,7 @@ def _entries(
             )
             query = projection(
                 col(MolecularTopology.id), MolecularTopology, topology_label, topology_owner
-            )
+            ).where(col(MolecularTopology.retired_at).is_(None))
         return query.join(
             MolecularFormula,
             and_(
@@ -482,7 +543,6 @@ async def catalog(
     principal: Reader,
     organization_id: UUID | None = None,
     search: Annotated[str, Query(max_length=256)] = "",
-    da_reaction_center: bool = False,
     include_frames: bool = False,
     limit: Annotated[int, Query(ge=1, le=100)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
@@ -564,15 +624,6 @@ async def catalog(
             rows = select(entries)
             if search:
                 rows = rows.where(match)
-            if da_reaction_center and resource == "reactions":
-                visible = or_(
-                    false(),
-                    *(mapped_reaction_id_is_visible(s, col(MappedReaction.id)) for s in scopes),
-                )
-                center = await da_center_predicate(session, visible)
-                rows = rows.where(
-                    entries.c.id.in_(select(col(MappedReaction.logical_reaction_id)).where(center))
-                )
             rows = rows.order_by(entries.c.id).offset(offset).limit(limit)
         results = (await session.execute(rows)).mappings().all()
         groups: dict[str, Entry] = {}
@@ -626,8 +677,8 @@ async def sources(
 
 class AnalyticsFilter(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    profile_level: str | None = None
     organization_id: UUID | None = None
-    da_reaction_center: bool = False
     filter_expression: str | None = None
     has_activation_gibbs_free_energy: bool | None = None
     has_reaction_gibbs_free_energy: bool | None = None

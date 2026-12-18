@@ -17,7 +17,7 @@ from httpx import ASGITransport, AsyncClient, Timeout
 from httpx import Auth as HttpxAuth
 from mcp.types import TextContent
 from rdkit import Chem
-from sqlalchemy import delete, text
+from sqlalchemy import delete, event, text
 from sqlmodel import col
 
 from tricycle_reaction_db.api.app import create_app
@@ -31,6 +31,9 @@ from tricycle_reaction_db.application.services import (
     LogicalReactionQueryService,
     MappedReactionQueryService,
     MolecularTopologyDerivationQueryService,
+    MolecularTopologyDetailQueryService,
+    ReactionEnergyQueryService,
+    ReactionThermodynamicAnalyticsService,
     ScientificArrayContentService,
     ScientificArrayNotFoundError,
     ScientificArrayQueryService,
@@ -47,6 +50,7 @@ from tricycle_reaction_db.application.services.authentication import (
     set_current_principal,
     set_request_context_active,
 )
+from tricycle_reaction_db.core.chemistry_config import MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION
 from tricycle_reaction_db.db.models import (
     ArtifactFile,
     ArtifactIngestion,
@@ -61,6 +65,8 @@ from tricycle_reaction_db.db.models import (
     MappedReactionNode,
     MappedReactionNodeGeometry,
     MappedReactionParticipant,
+    MappedReactionThermodynamicProfile,
+    MappedReactionThermodynamicProfileSource,
     MolecularFormula,
     MolecularTopology,
     MolecularTopologyDerivation,
@@ -74,7 +80,7 @@ from tricycle_reaction_db.db.models import (
     UserAccount,
     WorkflowManifest,
 )
-from tricycle_reaction_db.db.session import dispose_engine, session_factory
+from tricycle_reaction_db.db.session import dispose_engine, engine, session_factory
 from tricycle_reaction_db.domain.enums import (
     ArtifactIngestionStatus,
     ArtifactKind,
@@ -95,6 +101,7 @@ from tricycle_reaction_db.domain.enums import (
     ScientificArrayKind,
     SourceFormat,
     StorageStatus,
+    ThermodynamicProfileSourceVisibility,
     TransitionStateEndpointDirection,
     WorkflowManifestStatus,
 )
@@ -1063,6 +1070,82 @@ async def test_artifact_frame_geometry_and_array_visibility(
 
 
 @pytest.mark.asyncio
+async def test_detail_and_derivation_queries_have_bounded_round_trips(
+    authorization_sample: AuthorizationSample,
+) -> None:
+    sample = authorization_sample
+    project = sample.project_a_id
+    # Include an unreferenced derivation to distinguish page totals from
+    # the count of derivations actually used by visible frames.
+    unused_id = uuid4()
+    async with session_factory() as session:
+        source = await session.get(MolecularTopologyDerivation, sample.derivation_a_id)
+        assert source is not None
+        session.add(
+            MolecularTopologyDerivation(
+                id=unused_id,
+                project_id=project,
+                topology_id=source.topology_id,
+                reconstruction_method="test/unused",
+                reconstruction_version="1",
+                reconstruction_metadata={},
+                provenance_hash=_fixture_hash(str(unused_id)),
+            )
+        )
+        await session.commit()
+    statements: list[str] = []
+
+    def capture(_conn: Any, _cursor: Any, statement: str, *_args: Any) -> None:
+        if statement.lstrip().startswith(("SELECT", "WITH")):
+            statements.append(statement)
+
+    event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        async with _request_as(sample.principal):
+            page = await MolecularTopologyDerivationQueryService.list_topology_derivations(
+                project_id=project, limit=200, offset=0
+            )
+            unused = next(item for item in page.items if item.id == unused_id)
+            assert unused.calculation_frame_count == unused.referenced_geometry_count == 0
+            derivation = next(item for item in page.items if item.id == sample.derivation_a_id)
+            assert derivation.calculation_frame_count == derivation.referenced_geometry_count == 1
+            assert len(statements) <= 4
+
+            statements.clear()
+            topology = await MolecularTopologyDetailQueryService.get_topology(
+                project_id=project, topology_id=derivation.topology_id
+            )
+            assert topology is not None
+            assert topology.derivation_count == 1
+            assert len(statements) <= 5
+
+            statements.clear()
+            geometry = await GeometryQueryService.get_geometry(
+                project_id=project, geometry_id=sample.shared_geometry_id
+            )
+            assert geometry is not None
+            assert geometry.calculation_count == len(geometry.frames)
+            assert len(statements) <= 4
+
+            statements.clear()
+            frame = await CalculationQueryService.get_calculation_frame(
+                project_id=project, frame_id=sample.frame_a_id
+            )
+            assert frame is not None
+            assert frame.geometry_id == geometry.id
+            assert len(statements) <= 6
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", capture)
+        async with session_factory() as session:
+            await session.execute(
+                delete(MolecularTopologyDerivation).where(
+                    col(MolecularTopologyDerivation.id) == unused_id
+                )
+            )
+            await session.commit()
+
+
+@pytest.mark.asyncio
 async def test_reaction_visibility_filters_mixed_calculation_sources(
     authorization_sample: AuthorizationSample,
 ) -> None:
@@ -1112,6 +1195,103 @@ async def test_reaction_visibility_filters_mixed_calculation_sources(
                 project_id=sample.project_a_id,
             )
             is not None
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_mapped_detail_and_thermodynamics_share_profile_visibility(
+    authorization_sample: AuthorizationSample,
+    legacy: bool,
+) -> None:
+    sample = authorization_sample
+    mapped_id = sample.shared_mapped_reaction_id
+    status = ThermodynamicProfileSourceVisibility
+    async with session_factory() as session:
+        geometry = await session.get(Geometry, sample.shared_geometry_id)
+        assert geometry is not None
+        energies = {
+            "enthalpy_hartree": -10.0,
+            "gibbs_free_energy_hartree": -10.0,
+            "entropy_cal_mol_k": 1.0,
+        }
+        state = {
+            **energies,
+            "topologies": [
+                {
+                    **energies,
+                    "side": "reactant",
+                    "topology_id": str(geometry.topology_id),
+                    "geometry_id": str(geometry.id),
+                    "stoichiometric_coefficient": 1,
+                }
+            ],
+        }
+        for index, visibility in enumerate(
+            [status.UNKNOWN if legacy else status.VISIBLE, status.HIDDEN]
+        ):
+            profile_id = uuid4()
+            session.add(
+                MappedReactionThermodynamicProfile(
+                    id=profile_id,
+                    mapped_reaction_id=mapped_id,
+                    policy_version=MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION,
+                    source_key_hash=_fixture_hash(f"{mapped_id}:{index}"),
+                    source_evidence_complete=visibility != status.UNKNOWN,
+                    electronic_level=["test"],
+                    thermochemistry_level=["test"],
+                    temperature_kelvin=298.15 + index,
+                    pressure_atm=1,
+                    reactants=state,
+                    reactants_gibbs_free_energy_hartree=-10.0,
+                    products_gibbs_free_energy_hartree=-10.0 + index,
+                )
+            )
+            # The database marks complete profiles without a source as hidden.
+            await session.flush()
+            if visibility == status.VISIBLE:
+                session.add(
+                    MappedReactionThermodynamicProfileSource(
+                        profile_id=profile_id,
+                        calculation_frame_id=sample.frame_a_id,
+                    )
+                )
+        await session.commit()
+
+    async with _request_as(sample.principal):
+        detail = await MappedReactionQueryService.get_mapped_reaction(
+            project_id=sample.project_a_id,
+            mapped_reaction_id=mapped_id,
+        )
+        assert detail is not None
+        assert detail.maximum_reaction_gibbs_free_energy_kcal_mol == 0
+        mapped = await MappedReactionQueryService.list_mapped_reactions(
+            project_id=sample.project_a_id, limit=200, offset=0
+        )
+        path = next(item for item in mapped.items if item.id == mapped_id)
+        assert path.maximum_reaction_gibbs_free_energy_kcal_mol == 0
+        logical = await LogicalReactionQueryService.list_logical_reactions(
+            project_id=sample.project_a_id, limit=200, offset=0
+        )
+        reaction = next(
+            item for item in logical.items if item.id == sample.shared_logical_reaction_id
+        )
+        assert reaction.maximum_reaction_gibbs_free_energy_kcal_mol == 0
+        statistics = await ReactionThermodynamicAnalyticsService.statistics(sample.project_a_id)
+        assert statistics.profile_count == statistics.reaction_profile_count == 1
+        assert sum(item.count for item in statistics.reaction_gibbs_free_energy_kcal_mol) == 1
+        result = await ReactionEnergyQueryService.get_mapped_reaction_thermodynamics(
+            project_id=sample.project_a_id,
+            mapped_reaction_id=mapped_id,
+        )
+        assert result is not None
+        assert [profile.temperature_kelvin for profile in result.profiles] == [298.15]
+        assert (
+            await ReactionEnergyQueryService.get_mapped_reaction_thermodynamics(
+                project_id=sample.project_b_id,
+                mapped_reaction_id=mapped_id,
+            )
+            is None
         )
 
 
@@ -1711,20 +1891,21 @@ async def test_depiction_authorization_matrix_covers_all_roles_and_formats(
                         denied.text,
                     )
 
-            for role_name in ("outsider", None):
-                headers = (
-                    {"Authorization": f"Bearer {role_name}"} if role_name is not None else None
+            for denied_role in ("outsider", None):
+                denied_headers = (
+                    {"Authorization": f"Bearer {denied_role}"} if denied_role is not None else None
                 )
                 for visible_url, missing_url in zip(visible_urls, missing_urls, strict=False):
-                    denied = await client.get(visible_url, headers=headers)
-                    absent = await client.get(missing_url, headers=headers)
+                    denied = await client.get(visible_url, headers=denied_headers)
+                    absent = await client.get(missing_url, headers=denied_headers)
                     expected = (
                         401
-                        if role_name is None and (".sdf?" in visible_url or ".xyz?" in visible_url)
+                        if denied_role is None
+                        and (".sdf?" in visible_url or ".xyz?" in visible_url)
                         else 404
                     )
                     assert denied.status_code == absent.status_code == expected, (
-                        role_name,
+                        denied_role,
                         visible_url,
                         denied.text,
                     )
@@ -2377,3 +2558,74 @@ async def test_frame_paging_ties_and_partial_ingestion_counts(
                     delete(ProjectMembership).where(col(ProjectMembership.id) == member.id)
                 )
                 await session.commit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("probe_limit", [0, 10000])
+async def test_workspace_file_pagination_selects_the_sorted_copy_and_latest_runtime(
+    authorization_sample: AuthorizationSample, monkeypatch: pytest.MonkeyPatch, probe_limit: int
+) -> None:
+    from tricycle_reaction_db.application.services import queries
+    from tricycle_reaction_db.application.services.query_visibility import QueryVisibilityScope
+
+    monkeypatch.setattr(queries, "_ARTIFACT_RUNTIME_PROBE_LIMIT", probe_limit)
+    sample = authorization_sample
+    scope = QueryVisibilityScope(
+        principal=sample.principal,
+        project_ids=frozenset({sample.project_a_id, sample.project_b_id}),
+        requested_project_permitted=True,
+        workspace=True,
+    )
+    prefix = uuid4().hex
+    async with session_factory() as session:
+        digest = _fixture_hash(prefix)
+        for index, (file_id, frame_id, runtime) in enumerate(
+            [
+                (sample.artifact_a_id, sample.frame_a_id, 10.0),
+                (sample.artifact_b_id, sample.frame_b_id, 20.0),
+                (sample.artifact_private_id, sample.frame_private_id, 30.0),
+            ]
+        ):
+            artifact = await session.get(ArtifactFile, file_id)
+            frame = await session.get(CalculationFrame, frame_id)
+            assert artifact and frame
+            revision = await session.get(ParseRevision, frame.parse_revision_id)
+            assert revision
+            artifact.original_filename = f"{prefix}-{index}.log"
+            revision.running_time_seconds = runtime
+            if index < 2:
+                artifact.content_sha256 = digest
+            else:
+                # The latest revision has no runtime. The old 30s value must
+                # neither win a descending sort nor appear in the response.
+                session.add(
+                    ParseRevision(
+                        **revision.model_dump(
+                            exclude={"id", "revision_number", "running_time_seconds"}
+                        ),
+                        id=uuid4(),
+                        revision_number=2,
+                        running_time_seconds=None,
+                    )
+                )
+        await session.commit()
+
+    for direction, winner, runtime in (
+        ("asc", sample.artifact_a_id, 10.0),
+        ("desc", sample.artifact_b_id, 20.0),
+    ):
+        for offset in range(3):
+            page = await ArtifactQueryService.list_for_scope(
+                scope,
+                original_filename_contains=prefix,
+                ingestion_status=ArtifactIngestionStatus.SUCCEEDED,
+                sort_by="running_time_seconds",
+                sort_direction=direction,
+                limit=1,
+                offset=offset,
+            )
+            assert page.page.total == 2
+            assert [(item.id, item.running_time_seconds) for item in page.items] == [
+                (winner, runtime),
+                (sample.artifact_private_id, None),
+            ][offset : offset + 1]

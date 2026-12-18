@@ -61,9 +61,12 @@ def test_reaction_smarts_and_similarity_use_indexed_rdkit_projections(
                     reaction_class=ReactionClass.CYCLOADDITION,
                     reaction_hash=logical_hash,
                 )
+                session.add(logical)
+                session.flush()
+                assert logical.id is not None
                 mapped = MappedReaction(
                     project_id=SYSTEM_PROJECT_ID,
-                    logical_reaction=logical,
+                    logical_reaction_id=logical.id,
                     mapped_reaction_key=f"path-{index}",
                     mapped_reaction_kind=MappedReactionKind.OTHER,
                     mapped_reaction_smiles=reaction_smiles,
@@ -71,7 +74,6 @@ def test_reaction_smarts_and_similarity_use_indexed_rdkit_projections(
                 )
                 session.add(mapped)
                 session.flush()
-                assert logical.id is not None
                 logical_ids.append(logical.id)
                 logical_hashes.append(logical_hash)
                 mapped_hashes.append(mapped.mapping_hash)
@@ -142,6 +144,22 @@ def test_reaction_smarts_and_similarity_use_indexed_rdkit_projections(
         )
         assert [item.id for item in logical_mapped_similarity.items] == [logical_ids[0]]
         assert logical_mapped_similarity.items[0].similarity_score == pytest.approx(1.0)
+
+        sorted_matches = asyncio.run(
+            LogicalReactionQueryService.list_logical_reactions(
+                project_id=SYSTEM_PROJECT_ID,
+                similarity_reaction_smiles=query_smiles,
+                sort_by="reaction_key",
+                sort_direction="desc",
+                include_totals=False,
+                limit=20,
+                offset=0,
+            )
+        )
+        keys = [item.reaction_key for item in sorted_matches.items]
+        assert len(keys) >= 2
+        assert keys == sorted(keys, reverse=True)
+        assert all(item.similarity_score is not None for item in sorted_matches.items)
 
         logical_and = asyncio.run(
             LogicalReactionQueryService.list_logical_reactions(
@@ -308,8 +326,8 @@ def test_reaction_smarts_and_similarity_use_indexed_rdkit_projections(
     finally:
         with Session(engine) as session:
             for logical_id in logical_ids:
-                logical = session.get(LogicalReaction, logical_id)
-                if logical is not None:
-                    session.delete(logical)
+                saved = session.get(LogicalReaction, logical_id)
+                if saved is not None:
+                    session.delete(saved)
             session.commit()
         engine.dispose()

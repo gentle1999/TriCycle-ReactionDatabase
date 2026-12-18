@@ -9,7 +9,7 @@ from collections.abc import AsyncIterator
 from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import and_, false, func, or_, select
+from sqlalchemy import and_, false, func, or_, select, true
 from sqlalchemy.orm import Session as SASession
 from sqlmodel import Session, col
 
@@ -20,7 +20,6 @@ from tricycle_reaction_db.application.dtos import (
     ThermodynamicScatterPoint,
 )
 from tricycle_reaction_db.application.services.authorization import ProjectPermission
-from tricycle_reaction_db.application.services.da_reaction_center import da_center_predicate
 from tricycle_reaction_db.application.services.mapped_reaction_runtime import profile_levels
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
     format_composite_level_of_theory,
@@ -28,10 +27,12 @@ from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics im
 from tricycle_reaction_db.application.services.queries import (
     _enforce_candidate_limit,
     logical_reaction_filter_expression_predicate,
+    profile_level_expression,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
     QueryVisibilityScope,
     mapped_reaction_id_is_visible,
+    needs_profile_source_checks,
     query_visibility_scope,
     thermodynamic_profile_is_visible,
 )
@@ -75,7 +76,8 @@ async def _profile_predicate(
     session: Any,
     scope: Any,
     *,
-    da_reaction_center: bool = False,
+    include_unknown: bool = True,
+    profile_level: str | None = None,
     filter_expression: str | None = None,
     has_activation_gibbs_free_energy: bool | None = None,
     has_reaction_gibbs_free_energy: bool | None = None,
@@ -83,35 +85,21 @@ async def _profile_predicate(
     profile = MappedReactionThermodynamicProfile
     mapped_visibility = mapped_reaction_id_is_visible(scope, col(MappedReaction.id))
     profile_visibility = thermodynamic_profile_is_visible(
-        scope, profile, mapped_reaction_id=col(MappedReaction.id)
+        scope, profile, mapped_reaction_id=col(MappedReaction.id), include_unknown=include_unknown
     )
     if (
-        filter_expression is None
-        and not da_reaction_center
+        profile_level is None
+        and filter_expression is None
         and not has_activation_gibbs_free_energy
         and not has_reaction_gibbs_free_energy
     ):
         return and_(mapped_visibility, profile_visibility)
 
     predicates: list[Any] = [mapped_visibility, profile_visibility]
+    if profile_level is not None:
+        predicates.append(profile_level_expression() == profile_level)
     structure_predicates: list[Any] = []
-    center_only = False
     if filter_expression is not None:
-        if len(filter_expression) > get_settings().runtime.structure_query_max_characters:
-            raise ValueError("filter_expression exceeds the configured character budget")
-        try:
-            expression = json.loads(filter_expression)
-        except ValueError as exc:
-            raise ValueError("filter_expression must contain valid JSON") from exc
-        center_only = (
-            isinstance(expression, dict)
-            and set(expression) == {"field", "value"}
-            and expression["field"] == "da_reaction_center"
-            and expression["value"] is True
-        )
-    if center_only or da_reaction_center:
-        predicates.append(await da_center_predicate(session, mapped_visibility))
-    if filter_expression is not None and not center_only:
         predicates.append(
             logical_reaction_filter_expression_predicate(
                 filter_expression,
@@ -141,51 +129,97 @@ def _level_label(electronic_level: list[Any], thermochemistry_level: list[Any]) 
     return format_composite_level_of_theory(electronic_level, thermochemistry_level)
 
 
-async def _histogram(
-    session: Any,
-    *,
-    column: Any,
-    minimum: float | None,
-    maximum: float | None,
-    predicate: Any,
+def _statistics_statement(predicate: Any, bin_count: int) -> Any:
+    """Filter source evidence once and build all charts from the same snapshot."""
+    profile = MappedReactionThermodynamicProfile
+    visible = (
+        select(
+            col(profile.id),
+            col(profile.mapped_reaction_id),
+            col(profile.activation_gibbs_free_energy_kcal_mol).label("activation"),
+            col(profile.reaction_gibbs_free_energy_kcal_mol).label("reaction"),
+            col(profile.electronic_level),
+            col(profile.thermochemistry_level),
+            col(profile.temperature_kelvin),
+        )
+        .select_from(profile)
+        .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
+        .where(predicate)
+        .cte("visible_profiles")
+        .prefix_with("MATERIALIZED")
+    )
+    v = visible.c
+    totals = select(
+        func.count(func.distinct(v.mapped_reaction_id)).label("mapped_count"),
+        func.count().label("profile_count"),
+        func.count(v.activation).label("activation_count"),
+        func.count(v.reaction).label("reaction_count"),
+        func.count(v.activation).filter(v.reaction.is_not(None)).label("complete_count"),
+        func.min(v.activation).label("activation_min"),
+        func.max(v.activation).label("activation_max"),
+        func.min(v.reaction).label("reaction_min"),
+        func.max(v.reaction).label("reaction_max"),
+    ).cte("totals")
+
+    def chart(statement: Any) -> Any:
+        # Return only grouped buckets/categories and the bounded scatter sample.
+        rows = statement.subquery()
+        return select(func.json_agg(func.json_build_array(*rows.c))).scalar_subquery()
+
+    def histogram(column: Any, low: Any, high: Any) -> Any:
+        # width_bucket rejects equal endpoints. A constant series has one bin.
+        bucket = func.coalesce(func.width_bucket(column, low, func.nullif(high, low), bin_count), 1)
+        return chart(
+            select(bucket, func.count())
+            .select_from(visible.join(totals, true()))
+            .where(column.is_not(None))
+            .group_by(bucket)
+        )
+
+    levels = select(v.electronic_level, v.thermochemistry_level, func.count()).group_by(
+        v.electronic_level, v.thermochemistry_level
+    )
+    temperatures = (
+        select(v.temperature_kelvin, func.count())
+        .group_by(v.temperature_kelvin)
+        .order_by(v.temperature_kelvin)
+    )
+    scatter = (
+        select(
+            v.mapped_reaction_id,
+            col(MappedReaction.mapped_reaction_smiles),
+            col(MappedReaction.project_id),
+            v.activation,
+            v.reaction,
+        )
+        .select_from(visible)
+        .join(MappedReaction, col(MappedReaction.id) == v.mapped_reaction_id)
+        .where(v.activation.is_not(None), v.reaction.is_not(None))
+        .order_by(v.mapped_reaction_id, v.id)
+        .limit(get_settings().runtime.analytics_max_scatter_points)
+    )
+    return select(
+        totals,
+        histogram(v.activation, totals.c.activation_min, totals.c.activation_max),
+        histogram(v.reaction, totals.c.reaction_min, totals.c.reaction_max),
+        chart(levels),
+        chart(temperatures),
+        chart(scatter),
+    )
+
+
+def _histogram(
+    rows: list[tuple[int, int]], minimum: float | None, maximum: float | None, bin_count: int
 ) -> list[ThermodynamicDistributionBin]:
     if minimum is None or maximum is None:
         return []
     if minimum == maximum:
-        count = int(
-            (
-                await session.execute(
-                    select(func.count())
-                    .select_from(MappedReactionThermodynamicProfile)
-                    .join(
-                        MappedReaction,
-                        col(MappedReaction.id)
-                        == col(MappedReactionThermodynamicProfile.mapped_reaction_id),
-                    )
-                    .where(predicate, column == minimum)
-                )
-            ).scalar_one()
-        )
         return [
-            ThermodynamicDistributionBin(lower=float(minimum), upper=float(maximum), count=count)
-        ]
-
-    bin_count = get_settings().runtime.analytics_histogram_bin_count
-    width = (maximum - minimum) / bin_count
-    bucket = func.width_bucket(column, minimum, maximum, bin_count)
-    rows = (
-        await session.execute(
-            select(bucket, func.count())
-            .select_from(MappedReactionThermodynamicProfile)
-            .join(
-                MappedReaction,
-                col(MappedReaction.id)
-                == col(MappedReactionThermodynamicProfile.mapped_reaction_id),
+            ThermodynamicDistributionBin(
+                lower=minimum, upper=maximum, count=sum(count for _, count in rows)
             )
-            .where(predicate, column.is_not(None))
-            .group_by(bucket)
-        )
-    ).all()
+        ]
+    width = (maximum - minimum) / bin_count
     counts = [0] * bin_count
     for raw_bucket, raw_count in rows:
         index = min(max(int(raw_bucket) - 1, 0), bin_count - 1)
@@ -207,10 +241,31 @@ class ReactionThermodynamicAnalyticsService:
     """Build read-only aggregates without bypassing artifact-rooted visibility."""
 
     @staticmethod
+    async def available_levels(scope: QueryVisibilityScope) -> list[str]:
+        """List distinct display levels without fetching charts or exposing hidden profiles."""
+        profile = MappedReactionThermodynamicProfile
+        async with session_factory() as session:
+            include_unknown = (
+                not scope.uses_project_owned_fast_path
+                or await needs_profile_source_checks(
+                    session, scope.owns(col(MappedReaction.project_id))
+                )
+            )
+            predicate = await _profile_predicate(session, scope, include_unknown=include_unknown)
+            rows = await session.execute(
+                select(col(profile.electronic_level), col(profile.thermochemistry_level))
+                .select_from(profile)
+                .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
+                .where(predicate)
+                .distinct()
+            )
+            return sorted({_level_label(electronic, thermal) for electronic, thermal in rows})
+
+    @staticmethod
     async def statistics(
         project_id: UUID,
         *,
-        da_reaction_center: bool = False,
+        profile_level: str | None = None,
         filter_expression: str | None = None,
         has_activation_gibbs_free_energy: bool | None = None,
         has_reaction_gibbs_free_energy: bool | None = None,
@@ -218,7 +273,7 @@ class ReactionThermodynamicAnalyticsService:
         scope = await query_visibility_scope(project_id=project_id)
         return await ReactionThermodynamicAnalyticsService.scoped_statistics(
             [scope],
-            da_reaction_center=da_reaction_center,
+            profile_level=profile_level,
             filter_expression=filter_expression,
             has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
             has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,
@@ -232,18 +287,27 @@ class ReactionThermodynamicAnalyticsService:
     async def scoped_statistics(
         scopes: list[QueryVisibilityScope],
         *,
-        da_reaction_center: bool = False,
+        profile_level: str | None = None,
         filter_expression: str | None = None,
         has_activation_gibbs_free_energy: bool | None = None,
         has_reaction_gibbs_free_energy: bool | None = None,
     ) -> MappedReactionThermodynamicStatistics:
-        profile = MappedReactionThermodynamicProfile
+        bin_count = get_settings().runtime.analytics_histogram_bin_count
         async with session_factory() as session:
+            owners = [
+                scope.owns(col(MappedReaction.project_id))
+                for scope in scopes
+                if scope.uses_project_owned_fast_path
+            ]
+            include_unknown = bool(owners) and await needs_profile_source_checks(
+                session, or_(*owners)
+            )
             predicates = [
                 await _profile_predicate(
                     session,
                     scope,
-                    da_reaction_center=da_reaction_center,
+                    include_unknown=include_unknown,
+                    profile_level=profile_level,
                     filter_expression=filter_expression,
                     has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
                     has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,
@@ -251,8 +315,6 @@ class ReactionThermodynamicAnalyticsService:
                 for scope in scopes
             ]
             predicate = or_(false(), *predicates)
-            activation = col(profile.activation_gibbs_free_energy_kcal_mol)
-            reaction = col(profile.reaction_gibbs_free_energy_kcal_mol)
             (
                 mapped_count,
                 profile_count,
@@ -263,97 +325,33 @@ class ReactionThermodynamicAnalyticsService:
                 activation_max,
                 reaction_min,
                 reaction_max,
-            ) = (
-                await session.execute(
-                    select(
-                        func.count(func.distinct(col(profile.mapped_reaction_id))),
-                        func.count(),
-                        func.count(activation),
-                        func.count(reaction),
-                        func.count(activation).filter(reaction.is_not(None)),
-                        func.min(activation),
-                        func.max(activation),
-                        func.min(reaction),
-                        func.max(reaction),
-                    )
-                    .select_from(profile)
-                    .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
-                    .where(predicate)
-                )
-            ).one()
-            activation_histogram = await _histogram(
-                session,
-                column=col(profile.activation_gibbs_free_energy_kcal_mol),
-                minimum=float(activation_min) if activation_min is not None else None,
-                maximum=float(activation_max) if activation_max is not None else None,
-                predicate=predicate,
-            )
-            reaction_histogram = await _histogram(
-                session,
-                column=col(profile.reaction_gibbs_free_energy_kcal_mol),
-                minimum=float(reaction_min) if reaction_min is not None else None,
-                maximum=float(reaction_max) if reaction_max is not None else None,
-                predicate=predicate,
-            )
-            level_rows = (
-                await session.execute(
-                    select(
-                        col(profile.electronic_level),
-                        col(profile.thermochemistry_level),
-                        func.count(),
-                    )
-                    .select_from(profile)
-                    .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
-                    .where(predicate)
-                    .group_by(col(profile.electronic_level), col(profile.thermochemistry_level))
-                )
-            ).all()
-            temperature_rows = (
-                await session.execute(
-                    select(col(profile.temperature_kelvin), func.count())
-                    .select_from(profile)
-                    .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
-                    .where(predicate)
-                    .group_by(col(profile.temperature_kelvin))
-                    .order_by(col(profile.temperature_kelvin))
-                )
-            ).all()
-            scatter_rows = (
-                await session.execute(
-                    select(
-                        col(MappedReaction.id),
-                        col(MappedReaction.mapped_reaction_smiles),
-                        col(MappedReaction.project_id),
-                        col(profile.activation_gibbs_free_energy_kcal_mol),
-                        col(profile.reaction_gibbs_free_energy_kcal_mol),
-                    )
-                    .select_from(profile)
-                    .join(MappedReaction, col(MappedReaction.id) == col(profile.mapped_reaction_id))
-                    .where(
-                        predicate,
-                        col(profile.activation_gibbs_free_energy_kcal_mol).is_not(None),
-                        col(profile.reaction_gibbs_free_energy_kcal_mol).is_not(None),
-                    )
-                    .order_by(col(MappedReaction.id), col(profile.id))
-                    .limit(get_settings().runtime.analytics_max_scatter_points)
-                )
-            ).all()
+                activation_rows,
+                reaction_rows,
+                level_rows,
+                temperature_rows,
+                scatter_rows,
+            ) = (await session.execute(_statistics_statement(predicate, bin_count))).one()
 
+        level_counts: dict[str, int] = {}
+        for electronic, thermal, count in level_rows or []:
+            label = _level_label(electronic, thermal)
+            level_counts[label] = level_counts.get(label, 0) + int(count)
         return MappedReactionThermodynamicStatistics(
             mapped_reaction_count=mapped_count,
             profile_count=profile_count,
             activation_profile_count=activation_count,
             reaction_profile_count=reaction_count,
             complete_profile_count=complete_count,
-            activation_gibbs_free_energy_kcal_mol=activation_histogram,
-            reaction_gibbs_free_energy_kcal_mol=reaction_histogram,
+            activation_gibbs_free_energy_kcal_mol=_histogram(
+                activation_rows or [], activation_min, activation_max, bin_count
+            ),
+            reaction_gibbs_free_energy_kcal_mol=_histogram(
+                reaction_rows or [], reaction_min, reaction_max, bin_count
+            ),
             level_of_theory=sorted(
                 [
-                    ThermodynamicDistributionCategory(
-                        label=_level_label(list(electronic), list(thermochemistry)),
-                        count=int(count),
-                    )
-                    for electronic, thermochemistry, count in level_rows
+                    ThermodynamicDistributionCategory(label=label, count=count)
+                    for label, count in level_counts.items()
                 ],
                 key=lambda item: (-item.count, item.label),
             ),
@@ -361,7 +359,7 @@ class ReactionThermodynamicAnalyticsService:
                 ThermodynamicDistributionCategory(
                     label=f"{float(temperature):g} K", count=int(count)
                 )
-                for temperature, count in temperature_rows
+                for temperature, count in temperature_rows or []
             ],
             scatter=[
                 ThermodynamicScatterPoint(
@@ -371,7 +369,7 @@ class ReactionThermodynamicAnalyticsService:
                     activation_gibbs_free_energy_kcal_mol=float(activation),
                     reaction_gibbs_free_energy_kcal_mol=float(reaction),
                 )
-                for mapped_id, smiles, owner, activation, reaction in scatter_rows
+                for mapped_id, smiles, owner, activation, reaction in scatter_rows or []
             ],
         )
 
@@ -379,7 +377,7 @@ class ReactionThermodynamicAnalyticsService:
     async def export_csv(
         project_id: UUID,
         *,
-        da_reaction_center: bool = False,
+        profile_level: str | None = None,
         filter_expression: str | None = None,
         has_activation_gibbs_free_energy: bool | None = None,
         has_reaction_gibbs_free_energy: bool | None = None,
@@ -400,7 +398,7 @@ class ReactionThermodynamicAnalyticsService:
             predicate = await _profile_predicate(
                 session,
                 scope,
-                da_reaction_center=da_reaction_center,
+                profile_level=profile_level,
                 filter_expression=filter_expression,
                 has_activation_gibbs_free_energy=has_activation_gibbs_free_energy,
                 has_reaction_gibbs_free_energy=has_reaction_gibbs_free_energy,

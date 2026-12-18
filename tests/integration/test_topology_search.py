@@ -1,5 +1,6 @@
 import asyncio
 import hashlib
+import json
 import os
 from collections.abc import Iterator
 from uuid import uuid4
@@ -750,3 +751,99 @@ async def test_nexusx_generated_topology_search_rest_and_graphql(
             "similarity_score": pytest.approx(1.0),
         }
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
+async def test_topology_catalog_filters_and_pages_visible_owners(
+    inserted_topologies: dict[str, object],
+) -> None:
+    path = "/api/workspace/topologies"
+    project = str(SYSTEM_PROJECT_ID)
+    try:
+        async with AsyncClient(
+            transport=ASGITransport(app=create_app()), base_url="http://test"
+        ) as client:
+            page = await client.post(path, json={"project_id": project, "limit": 2})
+            assert page.status_code == 200
+            assert len(page.json()["items"]) == 2
+            assert all(item["project_id"] == project for item in page.json()["items"])
+            query = {
+                "formula_hill_formula": "C2H6O",
+                "smarts": "CO",
+                "limit": 1,
+                "sort_by": "heavy_atom_count",
+                "sort_direction": "asc",
+            }
+            first = (await client.post(path, json=query)).json()
+            second = (await client.post(path, json={**query, "offset": 1})).json()
+            assert first["page"]["total"] == second["page"]["total"] == 2
+            assert first["items"][0]["id"] != second["items"][0]["id"]
+            identity = first["items"][0]["id"]
+            match = await client.post(path, json={"term": identity, "formal_charge": 0})
+            assert [row["id"] for row in match.json()["items"]] == [identity]
+            nearest = await client.post(
+                path,
+                json={
+                    "project_id": project,
+                    "similarity_smiles": "OCC",
+                    "sort_by": "similarity",
+                },
+            )
+            assert nearest.json()["items"][0]["similarity_score"] == pytest.approx(1)
+            exact = await client.post(path, json={"exact_smiles": "CCO"})
+            assert exact.json()["page"]["total"] == 1
+            ethanol = exact.json()["items"][0]
+            assert ethanol["geometry_count"] == 1
+            assert ethanol["thermodynamic_geometry_count"] == 0
+
+            def advanced(operator: str, *conditions: dict[str, object]) -> dict[str, str]:
+                return {
+                    "filter_expression": json.dumps(
+                        {"operator": operator, "conditions": conditions}
+                    )
+                }
+
+            formula = {"field": "formula_hill_formula", "value": "C2H6O"}
+            combined = advanced(
+                "and",
+                formula,
+                {"field": "formal_charge", "value": 0},
+                {"field": "smarts", "value": "COC", "negated": True},
+                {"field": "minimum_molecular_weight", "value": 40},
+            )
+            filtered = await client.post(path, json=combined)
+            assert filtered.status_code == 200, filtered.text
+            assert filtered.json()["items"] == [ethanol]
+            repeated = advanced(
+                "or",
+                {"field": "exact_smiles", "value": "OCC"},
+                {"field": "exact_smiles", "value": "COC"},
+            )
+            assert (await client.post(path, json=repeated)).json()["page"]["total"] == 2
+            either = advanced("or", formula, {"field": "minimum_ring_count", "value": 1})
+            assert (await client.post(path, json=either)).json()["page"]["total"] == 3
+            mol = Chem.MolToMolBlock(Chem.MolFromSmiles("CCO"))
+            block = advanced("and", {"field": "mol_block", "value": mol})
+            assert (await client.post(path, json=block)).json()["items"] == [ethanol]
+            hidden = await client.post(path, params={"organization_id": str(uuid4())}, json=either)
+            assert hidden.json()["page"]["total"] == 0
+            for invalid in (
+                {**combined, "term": "x"},
+                {**combined, "formal_charge": 0},
+                advanced("or"),
+                advanced("xor", formula),
+                advanced("and", *([formula] * 33)),
+                advanced("or", {"field": "formal_charge", "value": True}),
+                advanced("and", {"field": "project_id", "value": project}),
+                advanced("and", {**formula, "negated": "false"}),
+                advanced("and", {"field": "smarts", "value": "["}),
+            ):
+                assert (await client.post(path, json=invalid)).status_code == 422
+            assert (await client.post(path, json={"sort_by": "similarity"})).status_code == 422
+            assert (await client.post(path, json={"smarts": "["})).status_code == 422
+            assert (await client.post(path, json={"project_id": str(uuid4())})).status_code == 403
+            hidden = await client.post(path, params={"organization_id": str(uuid4())}, json={})
+            assert hidden.json()["page"]["total"] == 0
+    finally:
+        await dispose_engine()

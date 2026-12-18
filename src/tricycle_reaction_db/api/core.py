@@ -120,7 +120,9 @@ class ReactionThermodynamicAnalyticsQuery(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     project_id: UUID = Field(description="Internal database project ID used as the data scope.")
-    da_reaction_center: bool = False
+    profile_level: str | None = Field(
+        default=None, description="Exact single-point//geometry optimization level of theory."
+    )
     filter_expression: str | None = Field(
         default=None,
         description=(
@@ -643,6 +645,7 @@ async def download_units_ts_dataset(
 async def list_logical_reactions(
     project_id: ProjectQueryId,
     topology_id: UUID | None = None,
+    profile_level: str | None = None,
     reaction_key: str | None = None,
     reaction_hash: str | None = None,
     reaction_class: ReactionClass | None = None,
@@ -675,6 +678,7 @@ async def list_logical_reactions(
             await LogicalReactionQueryService.list_logical_reactions(
                 project_id=project_id,
                 topology_id=topology_id,
+                profile_level=profile_level,
                 reaction_key=reaction_key,
                 reaction_hash=reaction_hash,
                 reaction_class=reaction_class,
@@ -747,7 +751,7 @@ async def query_mapped_reaction_thermodynamic_statistics(
     try:
         return await ReactionThermodynamicAnalyticsService.statistics(
             project_id=query.project_id,
-            da_reaction_center=query.da_reaction_center,
+            profile_level=query.profile_level,
             filter_expression=query.filter_expression,
             has_activation_gibbs_free_energy=query.has_activation_gibbs_free_energy,
             has_reaction_gibbs_free_energy=query.has_reaction_gibbs_free_energy,
@@ -807,7 +811,7 @@ async def export_filtered_mapped_reaction_thermodynamics(
     try:
         stream = await ReactionThermodynamicAnalyticsService.export_csv(
             project_id=query.project_id,
-            da_reaction_center=query.da_reaction_center,
+            profile_level=query.profile_level,
             filter_expression=query.filter_expression,
             has_activation_gibbs_free_energy=query.has_activation_gibbs_free_energy,
             has_reaction_gibbs_free_energy=query.has_reaction_gibbs_free_energy,

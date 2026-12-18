@@ -75,14 +75,13 @@ class MolecularFormulaRangeQuery(BaseModel):
         return self
 
 
-class MolecularTopologySearchQuery(BaseModel):
+class MolecularTopologyFilters(BaseModel):
     """Canonical identity and indexed RDKit topology predicates.
 
     Formula selectors are intentionally separate from the structure predicate so the
     query service can apply the indexed Formula -> Topology join before cartridge
     matching. ``exact_smiles`` is normalized to the persisted display-SMILES identity,
-    while ``smarts`` uses the RDKit cartridge. At least one selector is required to
-    prevent unbounded topology scans.
+    while ``smarts`` uses the RDKit cartridge.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -175,7 +174,7 @@ class MolecularTopologySearchQuery(BaseModel):
         return Chem.MolToSmiles(molecule, canonical=True, isomericSmiles=True)
 
     @model_validator(mode="after")
-    def validate_search(self) -> "MolecularTopologySearchQuery":
+    def validate_search(self) -> "MolecularTopologyFilters":
         formula_selector_count = sum(
             selector is not None
             for selector in (
@@ -213,6 +212,14 @@ class MolecularTopologySearchQuery(BaseModel):
         ):
             if minimum is not None and maximum is not None and minimum > maximum:
                 raise ValueError(f"minimum_{label} cannot exceed maximum_{label}")
+        return self
+
+
+class MolecularTopologySearchQuery(MolecularTopologyFilters):
+    """Require a selector for the standalone structure search API."""
+
+    @model_validator(mode="after")
+    def require_selector(self) -> "MolecularTopologySearchQuery":
         if not any(
             value is not None
             for value in (
