@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { computed, ref } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 
@@ -11,7 +12,7 @@ const session = useSession();
 const isAuthenticated = session.isAuthenticated;
 const token = computed(() => typeof route.params.token === "string" ? route.params.token : "");
 const busy = ref(false);
-const error = ref<string | null>(null);
+const error = useMessage(null);
 const accepted = ref(false);
 
 async function accept(): Promise<void> {
@@ -24,7 +25,7 @@ async function accept(): Promise<void> {
     await session.refresh();
     await router.push({ name: "projects" });
   } catch (cause) {
-    error.value = cause instanceof ApiError ? cause.message : "邀请接受失败，请稍后重试。";
+    error.value = () => cause instanceof ApiError ? cause.message : ui("acceptInvitationFailed");
   } finally {
     busy.value = false;
   }
@@ -34,15 +35,15 @@ async function accept(): Promise<void> {
 <template>
   <main class="auth-page" aria-labelledby="invitation-title">
     <section class="state-page auth-card">
-      <span class="eyebrow">Project Invitation</span>
-      <h1 id="invitation-title">接受项目邀请</h1>
-      <p v-if="!isAuthenticated">请先登录与邀请邮箱匹配的组织账户。</p>
-      <p v-else-if="accepted">邀请已接受，项目访问已刷新。</p>
-      <p v-else>接受后，你将获得邀请中指定的项目角色。</p>
+      <span class="eyebrow">{{ ui('invitationTitle') }}</span>
+      <h1 id="invitation-title">{{ ui('acceptProjectInvitation') }}</h1>
+      <p v-if="!isAuthenticated">{{ ui('invitationSignIn') }}</p>
+      <p v-else-if="accepted">{{ ui('invitationAccepted') }}</p>
+      <p v-else>{{ ui('invitationRoleHint') }}</p>
       <p v-if="error" class="error-text" role="alert">{{ error }}</p>
-      <a v-if="!isAuthenticated" class="command-button" :href="api.loginUrl(route.fullPath)">先登录</a>
-      <button v-else class="command-button" type="button" :disabled="busy" @click="accept">{{ busy ? "正在接受…" : "接受邀请" }}</button>
-      <RouterLink class="text-link" :to="{ name: 'projects' }">返回项目</RouterLink>
+      <a v-if="!isAuthenticated" class="command-button" :href="api.loginUrl(route.fullPath)">{{ ui('signInFirst') }}</a>
+      <button v-else class="command-button" type="button" :disabled="busy" @click="accept">{{ busy ? ui('accepting') : ui('acceptInvitation') }}</button>
+      <RouterLink class="text-link" :to="{ name: 'projects' }">{{ ui('backToProjects') }}</RouterLink>
     </section>
   </main>
 </template>

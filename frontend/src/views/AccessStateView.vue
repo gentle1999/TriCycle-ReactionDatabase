@@ -9,7 +9,7 @@ const route = useRoute();
 const session = useSession();
 const { t } = useI18n();
 const isAuthenticated = session.isAuthenticated;
-const title = computed(() => String(route.meta.title ?? t("state.page")));
+const title = computed(() => typeof route.meta.title === "function" ? route.meta.title() : t("state.page"));
 const isNotFound = computed(() => route.name === "not-found");
 </script>
 

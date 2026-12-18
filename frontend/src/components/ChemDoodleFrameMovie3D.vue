@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Pause, Play } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
 import { getGeometryMolfile } from "@/api";
-import { loadChemRenderer } from "@/chem/useChemRenderer";
+import { loadChemRenderer, RendererError } from "@/chem/useChemRenderer";
 import type { CalculationFrameSummary } from "@/types";
 
 interface MovieCanvas extends ChemDoodleViewer {
@@ -39,7 +40,7 @@ const host = ref<HTMLElement | null>(null);
 const canvasId = `chemdoodle-frame-movie-${useId()}`;
 const canvasGeneration = ref(0);
 const loading = ref(true);
-const error = ref("");
+const error = useMessage("");
 const recovering = ref(false);
 const recoveryCount = ref(0);
 const loadedFrameCount = ref(0);
@@ -159,7 +160,7 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
   creatingMovie = true;
   try {
     const ChemDoodle = await loadChemRenderer() as MovieApi;
-    if (!ChemDoodle?.MovieCanvas3D) throw new Error("ChemDoodle MovieCanvas3D 未加载");
+    if (!ChemDoodle?.MovieCanvas3D) throw new RendererError("movieRendererMissing");
     await nextTick();
     if (unmounted || !host.value || !cachedMolecules.length) return;
 
@@ -172,10 +173,10 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
       );
       movie = nextMovie;
       const canvas = currentCanvas();
-      if (!canvas) throw new Error("WebGL canvas 创建失败");
+      if (!canvas) throw new RendererError("couldNotCreateTheWebglCanvas");
       const gl = canvas.getContext("webgl")
         ?? canvas.getContext("experimental-webgl") as WebGLRenderingContext | null;
-      if (!gl || gl.isContextLost()) throw new Error("WebGL context 不可用");
+      if (!gl || gl.isContextLost()) throw new RendererError("webglContextUnavailable");
       contextCanvas = canvas;
       contextCanvas.addEventListener("webglcontextlost", handleContextLost);
       configureMovie(nextMovie);
@@ -190,7 +191,7 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
     movieFrameCount.value = movie.frames.length;
     const boundedIndex = Math.max(0, Math.min(frameIndex, movieFrameCount.value - 1));
     const molecule = movie.frames[boundedIndex]?.mols[0];
-    if (!molecule) throw new Error("文件中没有可播放的构象");
+    if (!molecule) throw new RendererError("noPlayableGeometriesInThisFile");
     movie.loadMolecule(molecule);
     movie.frameNumber = boundedIndex;
     currentFrame.value = boundedIndex;
@@ -205,10 +206,10 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
     error.value = "";
   } catch (caught) {
     discardMovie(true);
-    if (caught instanceof Error && caught.message === "ChemDoodle MovieCanvas3D 未加载") {
+    if (caught instanceof RendererError && caught.key === "movieRendererMissing") {
       recovering.value = false;
       loading.value = false;
-      error.value = caught.message;
+      error.value = () => caught.message;
     } else {
       scheduleRecovery();
     }
@@ -260,7 +261,7 @@ async function loadMovie(): Promise<void> {
 
   try {
     const ChemDoodle = await loadChemRenderer() as MovieApi;
-    if (!ChemDoodle?.MovieCanvas3D) throw new Error("ChemDoodle MovieCanvas3D 未加载");
+    if (!ChemDoodle?.MovieCanvas3D) throw new RendererError("movieRendererMissing");
     if (!orderedFrames.value.length) {
       discardMovie(true);
       loading.value = false;
@@ -273,14 +274,14 @@ async function loadMovie(): Promise<void> {
 
     for (const frame of orderedFrames.value) {
       const molecule = ChemDoodle.readMOL(molfiles.get(frame.geometry_id) ?? "", 1);
-      if (!molecule) throw new Error(`frame ${frame.file_frame_index + 1} 的 MOL 无法解析`);
+      if (!molecule) throw new RendererError("couldNotParseMolDataForFrame", frame.file_frame_index + 1);
       cachedMolecules.push(molecule);
     }
     await rebuildMovie(0, true);
   } catch (caught) {
     if (controller.signal.aborted) return;
     loading.value = false;
-    error.value = caught instanceof Error ? caught.message : "全帧动画加载失败";
+    error.value = () => caught instanceof Error ? caught.message : ui("couldNotLoadTheAnimation");
   }
 }
 
@@ -361,34 +362,34 @@ onBeforeUnmount(() => {
     :style="panelStyle"
   >
     <header>
-      <div><span class="eyebrow">MovieCanvas3D</span><strong>{{ title ?? "全帧结构动画" }}</strong></div>
-      <span class="frame-movie-position" aria-live="polite">{{ movieFrameCount ? `第 ${currentFrame + 1} / ${movieFrameCount} 帧` : "—" }}</span>
+      <div><span class="eyebrow">MovieCanvas3D</span><strong>{{ title ?? ui('allFrameAnimation') }}</strong></div>
+      <span class="frame-movie-position" aria-live="polite">{{ movieFrameCount ? ui('frameOf', currentFrame + 1, movieFrameCount) : "—" }}</span>
     </header>
     <div ref="host" class="frame-movie-canvas molecule-canvas geometry-canvas-3d">
-      <canvas :id="canvasElementId" :key="canvasElementId" :aria-label="canvasLabel ?? '文件全部计算帧结构动画'" role="img"></canvas>
-      <div v-if="loading" class="molecule-state">{{ recovering ? "正在恢复全帧动画" : `正在加载 ${loadedFrameCount} / ${uniqueGeometryCount} 个构象` }}</div>
+      <canvas :id="canvasElementId" :key="canvasElementId" :aria-label="canvasLabel ?? ui('frameAnimationLabel')" role="img"></canvas>
+      <div v-if="loading" class="molecule-state">{{ recovering ? ui('restoringAnimation') : ui('loadingOfGeometries', loadedFrameCount, uniqueGeometryCount) }}</div>
       <div v-else-if="error" class="molecule-state is-error">{{ error }}</div>
-      <div v-else-if="!frames.length" class="molecule-state">没有可播放的计算帧</div>
+      <div v-else-if="!frames.length" class="molecule-state">{{ ui('noPlayableCalculationFrames') }}</div>
     </div>
-    <div class="frame-movie-controls" role="group" aria-label="动画控制">
-      <button class="icon-button" type="button" title="跳到首帧" aria-label="跳到首帧" :disabled="loading || Boolean(error) || !movieFrameCount" @click="showFrame(0)">
+    <div class="frame-movie-controls" role="group" :aria-label="ui('animationControls')">
+      <button class="icon-button" type="button" :title="ui('firstFrame')" :aria-label="ui('firstFrame')" :disabled="loading || Boolean(error) || !movieFrameCount" @click="showFrame(0)">
         <ChevronsLeft :size="15" aria-hidden="true" />
       </button>
-      <button class="icon-button" type="button" title="上一帧" aria-label="上一帧" :disabled="loading || Boolean(error) || !movieFrameCount || currentFrame === 0" @click="stepFrame(-1)">
+      <button class="icon-button" type="button" :title="ui('previousFrame')" :aria-label="ui('previousFrame')" :disabled="loading || Boolean(error) || !movieFrameCount || currentFrame === 0" @click="stepFrame(-1)">
         <ChevronLeft :size="15" aria-hidden="true" />
       </button>
-      <button class="icon-button frame-movie-play" type="button" :title="playing ? '暂停动画' : '播放动画'" :aria-label="playing ? '暂停动画' : '播放动画'" :disabled="loading || Boolean(error) || !movieFrameCount" @click="togglePlayback">
+      <button class="icon-button frame-movie-play" type="button" :title="playing ? ui('pauseAnimation') : ui('playAnimation')" :aria-label="playing ? ui('pauseAnimation') : ui('playAnimation')" :disabled="loading || Boolean(error) || !movieFrameCount" @click="togglePlayback">
         <Pause v-if="playing" :size="15" aria-hidden="true" />
         <Play v-else :size="15" aria-hidden="true" />
       </button>
-      <button class="icon-button" type="button" title="下一帧" aria-label="下一帧" :disabled="loading || Boolean(error) || !movieFrameCount || currentFrame >= movieFrameCount - 1" @click="stepFrame(1)">
+      <button class="icon-button" type="button" :title="ui('nextFrame')" :aria-label="ui('nextFrame')" :disabled="loading || Boolean(error) || !movieFrameCount || currentFrame >= movieFrameCount - 1" @click="stepFrame(1)">
         <ChevronRight :size="15" aria-hidden="true" />
       </button>
-      <button class="icon-button" type="button" title="跳到末帧" aria-label="跳到末帧" :disabled="loading || Boolean(error) || !movieFrameCount" @click="showFrame(movieFrameCount - 1)">
+      <button class="icon-button" type="button" :title="ui('lastFrame')" :aria-label="ui('lastFrame')" :disabled="loading || Boolean(error) || !movieFrameCount" @click="showFrame(movieFrameCount - 1)">
         <ChevronsRight :size="15" aria-hidden="true" />
       </button>
       <label class="frame-movie-slider">
-        <span class="sr-only">当前帧</span>
+        <span class="sr-only">{{ ui('currentFrame') }}</span>
         <input type="range" min="1" :max="Math.max(1, movieFrameCount)" :value="currentFrame + 1" :disabled="loading || Boolean(error) || !movieFrameCount" @input="seekFrame">
       </label>
     </div>

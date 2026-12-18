@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Activity, Building2, Code2, Database, ExternalLink, FolderKanban, LogIn, LogOut, RefreshCw, UserRound } from "@lucide/vue";
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RouterLink, RouterView, type LocationQueryRaw, useRoute, useRouter } from "vue-router";
 
 import WorkspaceSources from "@/components/WorkspaceSources.vue";
@@ -8,7 +8,7 @@ import { api, apiUrl } from "@/api";
 import { frontendAppName, frontendBrandName, frontendTagline } from "@/branding";
 import { useProjectContext } from "@/composables/useProjectContext";
 import { useSession } from "@/composables/useSession";
-import { setLocale, supportedLocales, type SupportedLocale } from "@/i18n";
+import { refreshLocale, selectedLocale, supportedLocales } from "@/i18n";
 import { queryClient } from "@/queryClient";
 import { internalRedirect, withoutAccessState } from "@/routeAccessState";
 import type { HealthStatus } from "@/types";
@@ -20,7 +20,7 @@ const route = useRoute();
 const router = useRouter();
 const session = useSession();
 const projectContext = useProjectContext();
-const { locale, t } = useI18n();
+const { t } = useI18n();
 const user = session.user;
 const projects = projectContext.projects;
 const currentProjectId = projectContext.currentProjectId;
@@ -43,10 +43,6 @@ const navigationQuery = computed(() => {
   const query = withoutAccessState(route.query);
   if (projectContext.browseScope.value) delete query.project_id;
   return query;
-});
-const selectedLocale = computed<SupportedLocale>({
-  get: () => locale.value as SupportedLocale,
-  set: (value) => setLocale(value),
 });
 
 const activeView = computed<ViewName>(() => {
@@ -147,7 +143,11 @@ async function logout(): Promise<void> {
   }
 }
 
-onMounted(() => void refreshHealth());
+onMounted(() => {
+  window.addEventListener("languagechange", refreshLocale);
+  void refreshHealth();
+});
+onBeforeUnmount(() => window.removeEventListener("languagechange", refreshLocale));
 watch(
   [user, () => route.name, () => route.query.login, () => route.query.unavailable, () => route.query.redirect],
   () => void recoverRouteAfterSession(),
@@ -162,7 +162,7 @@ watch(
         <span class="brand-mark" aria-hidden="true"><Database :size="21" /></span>
         <span>
           <strong>{{ frontendAppName }}</strong>
-          <small>{{ frontendBrandName }} · {{ frontendTagline }}</small>
+          <small>{{ frontendBrandName }} · {{ frontendTagline() }}</small>
         </span>
       </RouterLink>
       <div class="topbar-actions">
@@ -184,7 +184,7 @@ watch(
           <span>{{ t("app.navigation.browseScope") }}</span>
           <select
             :value="projectContext.browseScope.value ?? currentProjectId ?? ''"
-            aria-label="当前项目"
+            :aria-label="t('app.navigation.currentProject')"
             @change="projectContext.selectProject(($event.target as HTMLSelectElement).value)"
           >
             <option value="all">{{ t(user ? "app.navigation.allProjects" : "app.navigation.publicProjects") }}</option>
@@ -214,6 +214,7 @@ watch(
         <label class="locale-selector">
           <span class="sr-only">{{ t("app.locale.label") }}</span>
           <select v-model="selectedLocale" :aria-label="t('app.locale.label')">
+            <option value="auto">{{ t("app.locale.auto") }}</option>
             <option v-for="value in supportedLocales" :key="value" :value="value">
               {{ value === "zh-CN" ? t("app.locale.zhCN") : t("app.locale.enUS") }}
             </option>

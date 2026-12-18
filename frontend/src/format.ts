@@ -1,76 +1,30 @@
-import { currentLocale, i18n } from "@/i18n";
-
-export const roleLabels: Record<string, string> = {
-  initial: "初始帧",
-  intermediate: "优化中间帧",
-  terminal: "终止帧",
-  reactant: "反应物",
-  reactant_complex: "反应物复合物",
-  transition_state: "过渡态",
-  product_complex: "产物复合物",
-  product: "产物",
-  supporting: "辅助证据",
-  geometry_authority: "几何权威",
-  thermochemistry_source: "热化学来源",
-  single_point_energy: "单点能来源",
-  dienophile: "亲双烯体",
-  diene: "双烯体",
-};
-
-export const artifactLabels: Record<string, string> = {
-  calculation_output: "计算输出",
-  input: "输入文件",
-  workflow_manifest: "工作流清单",
-  auxiliary: "辅助文件",
-};
-
-const statusLabels: Record<string, string> = {
-  available: "可用",
-  unavailable: "不可用",
-  pending: "等待解析",
-  processing: "正在解析",
-  queued: "等待",
-  uploading: "上传中",
-  parsing: "正在解析",
-  succeeded: "成功",
-  failed: "失败",
-  partial: "部分成功",
-  filtered: "已过滤（无计算帧）",
-  cancelled: "已取消",
-  converged: "已收敛",
-  not_converged: "未收敛",
-  complete: "完成",
-  normal: "正常",
-  ok: "正常",
-  error: "错误",
-};
+import { currentLocale, i18n, ui } from "@/i18n";
 
 export function labelFor(value: string | null | undefined): string {
   if (!value) return i18n.global.t("common.none");
-  const group = Object.hasOwn(roleLabels, value)
-    ? "roles"
-    : Object.hasOwn(artifactLabels, value)
-    ? "artifacts"
-    : Object.hasOwn(statusLabels, value)
-    ? "statuses"
-    : null;
-  const translationKey = group ? `${group}.${value}` : null;
-  if (translationKey && i18n.global.te(translationKey)) return i18n.global.t(translationKey);
-  return roleLabels[value] ?? artifactLabels[value] ?? statusLabels[value] ?? value.replaceAll("_", " ");
+  for (const group of ["roles", "artifacts", "statuses"]) {
+    const key = group + "." + value;
+    if (i18n.global.te(key)) return i18n.global.t(key);
+  }
+  return value.replaceAll("_", " ");
 }
 
 export function formatEnergy(value: number | null | undefined): string {
   return formatNumber(value, 6);
 }
 
+export function formatReactionNumber(value: number | null | undefined): string {
+  return formatNumber(value, 2);
+}
+
 export function formatProtocolLevel(
   level: readonly (string | null)[] | null | undefined,
 ): string {
-  if (!level?.length) return "未标注";
+  if (!level?.length) return ui("unspecified");
   const method = level[3] || level[1] || level[2] || level[0] || "";
   const basis = level[4] || "";
   if (method && basis) return `${method}/${basis}`;
-  return method || basis || "未标注";
+  return method || basis || ui("unspecified");
 }
 
 export function formatNumber(

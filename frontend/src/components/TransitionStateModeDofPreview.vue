@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { computed, ref, watch } from "vue";
 
 import { transitionStateModeDofAnimationUrl } from "@/api";
@@ -25,17 +26,17 @@ watch(sourceUrl, () => {
 
 <template>
   <section class="transition-state-mode-dof-preview" data-renderer="rdkit-dof-ts-mode" data-animation="smil" :style="style">
-    <header><div><span class="eyebrow">RDKit-DOF</span><strong>虚频模式拓扑</strong></div></header>
+    <header><div><span class="eyebrow">RDKit-DOF</span><strong>{{ ui('imaginaryModeTopology') }}</strong></div></header>
     <div class="transition-state-mode-dof-image">
       <img
         :src="sourceUrl"
-        alt="虚频模式插值的分子拓扑动画"
+        :alt="ui('modeTopologyAnimation')"
         decoding="async"
         @load="loading = false"
         @error="loading = false; error = true"
       >
-      <div v-if="loading" class="molecule-state">正在生成虚频模式拓扑</div>
-      <div v-else-if="error" class="molecule-state is-error">虚频模式拓扑预览失败</div>
+      <div v-if="loading" class="molecule-state">{{ ui('generatingImaginaryModeTopology') }}</div>
+      <div v-else-if="error" class="molecule-state is-error">{{ ui('modePreviewFailed') }}</div>
     </div>
   </section>
 </template>

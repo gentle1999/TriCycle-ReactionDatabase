@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui, currentLocale, useMessage } from "@/i18n";
 import {
   CircleAlert,
   ChevronLeft,
@@ -109,8 +110,8 @@ const queueRunning = ref(false);
 const queuePaused = ref(false);
 const queueCancelled = ref(false);
 const loadingBatch = ref(false);
-const setupError = ref("");
-const queueError = ref("");
+const setupError = useMessage("");
+const queueError = useMessage("");
 const selectedErrorTask = ref<QueueTask | null>(null);
 const readingDrop = ref(false);
 let queueRunId = 0;
@@ -260,7 +261,7 @@ function setSelectedFiles(files: File[], relativePaths = files.map(fileRelativeP
   if (!files.length) return;
 
   if (relativePaths.length !== files.length) {
-    setupError.value = "无法读取拖放文件的相对路径";
+    setupError.value = () => ui("couldNotReadTheDroppedFileS");
     return;
   }
   const incomingPaths = relativePaths;
@@ -273,13 +274,13 @@ function setSelectedFiles(files: File[], relativePaths = files.map(fileRelativeP
   const existingPaths = new Set(tasks.value.map((task) => task.relativePath));
   const duplicateExisting = incomingPaths.find((path) => existingPaths.has(path));
   if (duplicateIncoming || duplicateExisting) {
-    setupError.value = duplicateIncoming
-      ? "所选文件中存在重复相对路径"
-      : `所选文件与队列中的文件重复：${duplicateExisting}`;
+    setupError.value = () => duplicateIncoming
+      ? ui("duplicateRelativePaths")
+      : ui("alreadyInTheQueue", duplicateExisting);
     return;
   }
   if (tasks.value.length + files.length > MAX_QUEUE_FILES) {
-    setupError.value = `一次队列最多 ${MAX_QUEUE_FILES.toLocaleString()} 个文件`;
+    setupError.value = () => ui("upToFilesPerQueue", MAX_QUEUE_FILES.toLocaleString(currentLocale()));
     return;
   }
 
@@ -352,7 +353,7 @@ async function droppedFiles(event: DragEvent): Promise<void> {
     const dropped = (await Promise.all(entries.map((entry) => collectDroppedEntry(entry)))).flat();
     setSelectedFiles(dropped.map((item) => item.file), dropped.map((item) => item.relativePath));
   } catch (error) {
-    setupError.value = error instanceof Error ? `读取拖放文件夹失败：${error.message}` : "读取拖放文件夹失败";
+    setupError.value = () => error instanceof Error ? ui("couldNotReadDroppedFolder", error.message) : ui("couldNotReadDroppedFolderLabel");
   } finally {
     readingDrop.value = false;
   }
@@ -373,11 +374,11 @@ function sharedMetadata(): Record<string, string> | null {
     const key = row.key.trim();
     if (!key && !row.value.trim()) continue;
     if (!key) {
-      setupError.value = "元数据键不能为空";
+      setupError.value = () => ui("metadataKeysCannotBeEmpty");
       return null;
     }
     if (Object.hasOwn(metadata, key)) {
-      setupError.value = `元数据键重复：${key}`;
+      setupError.value = () => ui("duplicateMetadataKey", key);
       return null;
     }
     metadata[key] = row.value;
@@ -489,7 +490,7 @@ async function openBatch(batchId: string, owner = selectedProjectId.value): Prom
   queueError.value = "";
   queueRunId += 1;
   try {
-    if (!owner) throw new Error("请选择项目");
+    if (!owner) throw new Error(ui("selectAProject"));
     batch.value = await api.uploadBatch(batchId, owner);
     selectedProjectId.value = batch.value.project_id;
     artifactKind.value = batch.value.artifact_kind;
@@ -521,7 +522,7 @@ async function openBatch(batchId: string, owner = selectedProjectId.value): Prom
       queuePage.value = 0;
       return;
     }
-    queueError.value = error instanceof Error ? error.message : "上传批次加载失败";
+    queueError.value = () => error instanceof Error ? error.message : ui("couldNotLoadUploadBatch");
   } finally {
     loadingBatch.value = false;
   }
@@ -553,7 +554,7 @@ async function reattachSelectedFiles(event: Event): Promise<void> {
     if (items.some((item) => item.status === "uploading") && !isUploadBatchActive(batch.value.id)) {
       batch.value = await api.recoverUploadBatch(batch.value.id);
       items = await fetchAllBatchItems(batch.value.id);
-      setupError.value = "检测到中断的上传，已恢复到等待队列";
+      setupError.value = () => ui("interruptedUploadRestored");
     }
     // Reattach can also be done in several rounds (for example one folder at
     // a time). Preserve files already associated with the queue and merge the
@@ -569,9 +570,9 @@ async function reattachSelectedFiles(event: Event): Promise<void> {
     const missing = tasks.value.filter((task) => task.status === "queued" && !task.file).length;
     remoteMode.value = false;
     queuePage.value = 0;
-    if (missing) setupError.value = `${missing.toLocaleString()} 个待上传文件未重新选中`;
+    if (missing) setupError.value = () => ui("missingFilesCount", missing.toLocaleString(currentLocale()));
   } catch (error) {
-    setupError.value = error instanceof Error ? error.message : "文件重新关联失败";
+    setupError.value = () => error instanceof Error ? error.message : ui("couldNotRelinkFiles");
   } finally {
     loadingBatch.value = false;
   }
@@ -584,9 +585,9 @@ async function recoverInterruptedUpload(): Promise<void> {
   try {
     batch.value = await api.recoverUploadBatch(batch.value.id);
     await refreshRemoteItems();
-    setupError.value = "检测到中断的上传，已恢复到等待队列。请重新选择未完成的本地文件后继续。";
+    setupError.value = () => ui("reselectInterruptedUpload");
   } catch (error) {
-    setupError.value = error instanceof Error ? error.message : "中断上传恢复失败";
+    setupError.value = () => error instanceof Error ? error.message : ui("couldNotRecoverInterruptedUpload");
   } finally {
     loadingBatch.value = false;
   }
@@ -596,8 +597,8 @@ async function ensureBatch(): Promise<UploadBatch> {
   if (batch.value) return batch.value;
   const metadata = sharedMetadata();
   if (metadata === null) throw new Error(setupError.value);
-  if (!selectedProjectId.value) throw new Error("请选择项目");
-  if (!tasks.value.length) throw new Error("请选择文件");
+  if (!selectedProjectId.value) throw new Error(ui("selectAProject"));
+  if (!tasks.value.length) throw new Error(ui("selectFiles"));
   const created = await api.createUploadBatch({
     project_id: selectedProjectId.value,
     artifact_kind: artifactKind.value,
@@ -726,7 +727,7 @@ async function runTaskBatch(selected: QueueTask[], runId: number): Promise<void>
         const itemsByClientId = new Map(items.map((item) => [item.client_file_id, item]));
         for (const task of selected) {
           const item = itemsByClientId.get(task.clientFileId);
-          if (!item) throw new Error(`批量上传未返回文件结果：${task.filename}`);
+          if (!item) throw new Error(ui("batchUploadReturnedNoResultFor", task.filename));
           applyItem(task, item);
         }
         return;
@@ -753,7 +754,7 @@ async function runTaskBatch(selected: QueueTask[], runId: number): Promise<void>
           for (const task of selected) {
             task.status = "queued";
             setTaskLoaded(task, 0);
-            task.error = "正在调整批次大小";
+            task.error = ui("adjustingBatchSize");
             task.parsePhase = null;
           }
           await Promise.all([
@@ -767,7 +768,7 @@ async function runTaskBatch(selected: QueueTask[], runId: number): Promise<void>
         if (!retryable || selected.some((task) => task.attempt >= MAX_AUTOMATIC_ATTEMPTS)) {
           for (const task of selected) {
             task.status = "failed";
-            task.error = error instanceof Error ? error.message : "上传失败";
+            task.error = error instanceof Error ? error.message : ui("uploadFailed");
             task.parsePhase = "failed";
           }
           return;
@@ -776,7 +777,7 @@ async function runTaskBatch(selected: QueueTask[], runId: number): Promise<void>
         const retrySeconds = error.retryAfterSeconds ?? Math.min(30, 2 ** (attempt - 1));
         for (const task of selected) {
           task.status = "queued";
-          task.error = `${retrySeconds} 秒后自动重试`;
+          task.error = ui("retryingInSeconds", retrySeconds);
         }
         const retryAt = Date.now() + retrySeconds * 1000;
         while (
@@ -855,7 +856,7 @@ async function startQueue(): Promise<void> {
       markUploadBatchInactive(activeBatch.id);
     }
   } catch (error) {
-    queueError.value = error instanceof Error ? error.message : "队列启动失败";
+    queueError.value = () => error instanceof Error ? error.message : ui("couldNotStartQueue");
   } finally {
     queueRunning.value = false;
   }
@@ -867,7 +868,7 @@ async function pauseQueue(): Promise<void> {
   try {
     batch.value = await api.updateUploadBatchStatus(batch.value.id, "paused");
   } catch (error) {
-    queueError.value = error instanceof Error ? error.message : "暂停失败";
+    queueError.value = () => error instanceof Error ? error.message : ui("couldNotPause");
   }
 }
 
@@ -884,7 +885,7 @@ async function cancelQueue(): Promise<void> {
     batch.value = await api.cancelUploadBatch(batch.value.id);
     await refreshRecentBatches();
   } catch (error) {
-    queueError.value = error instanceof Error ? error.message : "取消失败";
+    queueError.value = () => error instanceof Error ? error.message : ui("couldNotCancel");
   }
 }
 
@@ -897,7 +898,7 @@ async function retryTask(task: QueueTask): Promise<void> {
     queueCancelled.value = false;
     await startQueue();
   } catch (error) {
-    task.error = error instanceof Error ? error.message : "重试失败";
+    task.error = error instanceof Error ? error.message : ui("couldNotRetry");
   }
 }
 
@@ -916,36 +917,36 @@ async function retryFailed(): Promise<void> {
     queueCancelled.value = false;
     await startQueue();
   } catch (error) {
-    queueError.value = error instanceof Error ? error.message : "重试失败";
+    queueError.value = () => error instanceof Error ? error.message : ui("couldNotRetry");
   }
 }
 
 function taskStatusLabel(task: QueueTask): string {
-  if (task.ingestionStatus === "pending") return "已上传，等待解析";
-  if (task.ingestionStatus === "processing") return "已领取，正在解析";
-  if (task.ingestionStatus === "partial") return "已解析，部分计算帧可用";
-  if (task.ingestionStatus === "filtered") return "已保存，无可识别计算帧";
-  if (task.ingestionStatus === "failed") return "文件已上传，解析失败";
-  if (task.ingestionStatus === "succeeded") return "解析完成";
+  if (task.ingestionStatus === "pending") return ui("uploadedWaitingToParse");
+  if (task.ingestionStatus === "processing") return ui("claimedForParsing");
+  if (task.ingestionStatus === "partial") return ui("parsedSomeFramesAvailable");
+  if (task.ingestionStatus === "filtered") return ui("savedNoRecognizedFrames");
+  if (task.ingestionStatus === "failed") return ui("uploadedParsingFailed");
+  if (task.ingestionStatus === "succeeded") return ui("parsingComplete");
   if (task.status === "uploading" && task.parsePhase === "parsing") {
     const suffix = task.parseTotal > 0 ? ` · ${task.parseCompleted}/${task.parseTotal}` : "";
-    return `解析中${suffix}`;
+    return ui("parsingLabel", suffix);
   }
-  if (task.status === "uploading" && task.parsePhase === "parsed") return "解析完成，入库中";
-  if (task.status === "uploading" && task.parsePhase === "parse_failed") return "解析失败，收尾中";
+  if (task.status === "uploading" && task.parsePhase === "parsed") return ui("parsedSavingResults");
+  if (task.status === "uploading" && task.parsePhase === "parse_failed") return ui("parsingFailedFinishingUp");
   return {
-    queued: "等待",
-    uploading: "上传中",
-    staged: "已上传，等待解析",
-    processing: "服务端解析中",
-    succeeded: "完成",
-    failed: "失败",
-    cancelled: "取消",
+    queued: ui("queued"),
+    uploading: ui("uploading"),
+    staged: ui("uploadedWaitingToParse"),
+    processing: ui("parsingOnServer"),
+    succeeded: ui("complete"),
+    failed: ui("failed"),
+    cancelled: ui("cancel"),
   }[task.status];
 }
 
 function batchStatusLabel(status: UploadBatch["status"]): string {
-  return { active: "进行中", paused: "已暂停", completed: "已结束", cancelled: "已取消" }[status];
+  return { active: ui("inProgress"), paused: ui("paused"), completed: ui("finished"), cancelled: ui("cancelled") }[status];
 }
 
 async function newBatch(): Promise<void> {
@@ -1023,87 +1024,87 @@ onBeforeUnmount(() => {
   <main class="upload-page">
     <header class="upload-page-header">
       <div>
-        <span class="eyebrow">Artifact ingestion</span>
-        <h1>批量文件上传</h1>
+        <span class="eyebrow">{{ ui('uploadSection') }}</span>
+        <h1>{{ ui('batchFileUpload') }}</h1>
       </div>
       <div class="upload-page-header-actions">
         <UiButton v-if="batch" variant="secondary" :disabled="queueRunning" @click="newBatch">
-          <Plus :size="16" aria-hidden="true" />新建批次
+          <Plus :size="16" aria-hidden="true" />{{ ui('newBatch') }}
         </UiButton>
         <RouterLink class="command-button command-button-secondary" :to="{ name: 'artifacts', query: { scope: route.query.scope, project_id: projectContext.catalogScope.value ? undefined : selectedProjectId } }">
-          <FileStack :size="16" aria-hidden="true" />文件目录
+          <FileStack :size="16" aria-hidden="true" />{{ ui('fileCatalog') }}
         </RouterLink>
       </div>
     </header>
 
     <section class="upload-setup" aria-labelledby="upload-setup-title">
       <div class="upload-settings">
-        <header><h2 id="upload-setup-title">批次设置</h2><span v-if="batch">{{ shortId(batch.id) }}</span></header>
+        <header><h2 id="upload-setup-title">{{ ui('batchSettings') }}</h2><span v-if="batch">{{ shortId(batch.id) }}</span></header>
         <label>
-          <span>项目</span>
-          <select v-model="selectedProjectId" :disabled="settingsLocked" aria-label="上传项目">
-            <option v-if="projectContext.catalogScope.value" value="" disabled>选择上传目标项目</option>
+          <span>{{ ui('projects') }}</span>
+          <select v-model="selectedProjectId" :disabled="settingsLocked" :aria-label="ui('uploadProject')">
+            <option v-if="projectContext.catalogScope.value" value="" disabled>{{ ui('selectDestinationProject') }}</option>
             <option v-for="project in uploadProjects" :key="project.project_id" :value="project.project_id">
               {{ project.organization_name }} / {{ project.project_name }}
             </option>
           </select>
         </label>
         <label>
-          <span>文件类型</span>
-          <select v-model="artifactKind" :disabled="settingsLocked" aria-label="上传文件类型">
-            <option value="calculation_output">计算输出</option>
-            <option value="input">计算输入</option>
-            <option value="workflow_manifest">Workflow manifest</option>
-            <option value="auxiliary">辅助文件</option>
+          <span>{{ ui('fileType') }}</span>
+          <select v-model="artifactKind" :disabled="settingsLocked" :aria-label="ui('uploadFileType')">
+            <option value="calculation_output">{{ ui('calculationOutput') }}</option>
+            <option value="input">{{ ui('calculationInput') }}</option>
+            <option value="workflow_manifest">{{ ui('workflowManifest') }}</option>
+            <option value="auxiliary">{{ ui('auxiliaryFile') }}</option>
           </select>
         </label>
         <label>
-          <span>并发数 <strong>{{ concurrency }}</strong></span>
-          <input v-model.number="concurrency" type="range" min="1" max="6" step="1" aria-label="上传并发数">
+          <span>{{ ui('concurrency') }} <strong>{{ concurrency }}</strong></span>
+          <input v-model.number="concurrency" type="range" min="1" max="6" step="1" :aria-label="ui('concurrentUploads')">
         </label>
       </div>
 
       <div class="upload-metadata">
-        <header><h2>共享元数据</h2><span>{{ metadataRows.filter((row) => row.key.trim()).length }} 项</span></header>
+        <header><h2>{{ ui('sharedMetadata') }}</h2><span>{{ ui('metadataCount', metadataRows.filter((row) => row.key.trim()).length) }}</span></header>
         <div class="metadata-rows">
           <div v-for="row in metadataRows" :key="row.id" class="metadata-row">
-            <input v-model="row.key" :disabled="settingsLocked" type="text" maxlength="128" placeholder="键" aria-label="元数据键">
-            <input v-model="row.value" :disabled="settingsLocked" type="text" maxlength="2048" placeholder="值" aria-label="元数据值">
-            <button class="icon-button" type="button" title="删除元数据" aria-label="删除元数据" :disabled="settingsLocked" @click="removeMetadataRow(row.id)">
+            <input v-model="row.key" :disabled="settingsLocked" type="text" maxlength="128" :placeholder="ui('key')" :aria-label="ui('metadataKey')">
+            <input v-model="row.value" :disabled="settingsLocked" type="text" maxlength="2048" :placeholder="ui('value')" :aria-label="ui('metadataValue')">
+            <button class="icon-button" type="button" :title="ui('removeMetadata')" :aria-label="ui('removeMetadata')" :disabled="settingsLocked" @click="removeMetadataRow(row.id)">
               <Trash2 :size="15" aria-hidden="true" />
             </button>
           </div>
         </div>
         <button class="command-button command-button-secondary metadata-add" type="button" :disabled="settingsLocked" @click="addMetadataRow">
-          <Plus :size="15" aria-hidden="true" />添加字段
+          <Plus :size="15" aria-hidden="true" />{{ ui('addField') }}
         </button>
       </div>
 
       <div class="upload-source">
-        <header><h2>文件来源</h2><span>{{ tasks.length.toLocaleString() }} 个</span></header>
+        <header><h2>{{ ui('fileSource') }}</h2><span>{{ ui('countTotal', tasks.length.toLocaleString(currentLocale())) }}</span></header>
         <div class="upload-dropzone" :aria-busy="readingDrop" @dragover.prevent @drop.prevent="droppedFiles">
           <UploadCloud :size="25" aria-hidden="true" />
-          <strong>拖放文件</strong>
-          <span>{{ readingDrop ? "正在读取文件夹..." : formatBytes(totalBytes) }}</span>
+          <strong>{{ ui('dropFiles') }}</strong>
+          <span>{{ readingDrop ? ui('readingFolder') : formatBytes(totalBytes) }}</span>
         </div>
         <div class="upload-source-actions">
           <input ref="fileInput" class="sr-only" type="file" multiple @change="selectedFiles">
           <input ref="folderInput" class="sr-only" type="file" multiple webkitdirectory @change="selectedFiles">
-          <button class="command-button command-button-secondary" type="button" title="可重复选择，后续选择会追加到队列" :disabled="settingsLocked" @click="fileInput?.click()">
-            <Files :size="16" aria-hidden="true" />选择文件
+          <button class="command-button command-button-secondary" type="button" :title="ui('selectAgainToAppendFilesToThe')" :disabled="settingsLocked" @click="fileInput?.click()">
+            <Files :size="16" aria-hidden="true" />{{ ui('selectFile') }}
           </button>
-          <button class="command-button command-button-secondary" type="button" title="可重复选择多个文件夹，后续选择会追加到队列" :disabled="settingsLocked" @click="folderInput?.click()">
-            <FolderOpen :size="16" aria-hidden="true" />选择文件夹
+          <button class="command-button command-button-secondary" type="button" :title="ui('appendFolders')" :disabled="settingsLocked" @click="folderInput?.click()">
+            <FolderOpen :size="16" aria-hidden="true" />{{ ui('selectFolder') }}
           </button>
         </div>
         <div v-if="remoteMode && batch?.status !== 'completed' && batch?.status !== 'cancelled'" class="reattach-files">
           <input ref="reattachFileInput" class="sr-only" type="file" multiple @change="reattachSelectedFiles">
           <input ref="reattachFolderInput" class="sr-only" type="file" multiple webkitdirectory @change="reattachSelectedFiles">
-          <button class="command-button command-button-secondary" type="button" title="可重复选择，后续选择会追加到队列" :disabled="loadingBatch" @click="reattachFileInput?.click()">
-            <Files :size="16" aria-hidden="true" />重新选择文件
+          <button class="command-button command-button-secondary" type="button" :title="ui('selectAgainToAppendFilesToThe')" :disabled="loadingBatch" @click="reattachFileInput?.click()">
+            <Files :size="16" aria-hidden="true" />{{ ui('reselectFiles') }}
           </button>
-          <button class="command-button command-button-secondary" type="button" title="可重复选择多个文件夹，后续选择会追加到队列" :disabled="loadingBatch" @click="reattachFolderInput?.click()">
-            <FolderOpen :size="16" aria-hidden="true" />重新选择文件夹
+          <button class="command-button command-button-secondary" type="button" :title="ui('appendFolders')" :disabled="loadingBatch" @click="reattachFolderInput?.click()">
+            <FolderOpen :size="16" aria-hidden="true" />{{ ui('reselectFolder') }}
           </button>
           <button
             v-if="batch && (batch.uploading_count || batch.processing_count) && !isUploadBatchActive(batch.id)"
@@ -1112,7 +1113,7 @@ onBeforeUnmount(() => {
             :disabled="loadingBatch"
             @click="recoverInterruptedUpload"
           >
-            <RotateCcw :size="16" aria-hidden="true" />恢复中断上传
+            <RotateCcw :size="16" aria-hidden="true" />{{ ui('recoverInterruptedUpload') }}
           </button>
         </div>
       </div>
@@ -1124,32 +1125,32 @@ onBeforeUnmount(() => {
     <section class="upload-queue-workspace" aria-labelledby="upload-queue-title">
       <header class="upload-queue-toolbar">
         <div>
-          <span class="eyebrow">Queue</span>
-          <h2 id="upload-queue-title">上传队列</h2>
+          <span class="eyebrow">{{ ui('queueSection') }}</span>
+          <h2 id="upload-queue-title">{{ ui('uploadQueue') }}</h2>
         </div>
         <div class="upload-queue-actions">
           <button v-if="!queueRunning" class="command-button" type="button" :disabled="!canStart" @click="startQueue">
-            <Play :size="16" aria-hidden="true" />{{ batch?.status === "paused" ? "继续" : "开始上传" }}
+            <Play :size="16" aria-hidden="true" />{{ batch?.status === "paused" ? ui('resume') : ui('startUpload') }}
           </button>
           <button v-else class="command-button command-button-secondary" type="button" :disabled="queuePaused" @click="pauseQueue">
-            <Pause :size="16" aria-hidden="true" />暂停
+            <Pause :size="16" aria-hidden="true" />{{ ui('pause') }}
           </button>
           <button v-if="batchCounters.failed && !remoteMode" class="command-button command-button-secondary" type="button" :disabled="queueRunning" @click="retryFailed">
-            <RotateCcw :size="16" aria-hidden="true" />重试失败项
+            <RotateCcw :size="16" aria-hidden="true" />{{ ui('retryFailedItems') }}
           </button>
-          <button v-if="batch && batch.status !== 'completed' && batch.status !== 'cancelled'" class="icon-button" type="button" title="取消批次" aria-label="取消批次" @click="cancelQueue">
+          <button v-if="batch && batch.status !== 'completed' && batch.status !== 'cancelled'" class="icon-button" type="button" :title="ui('cancelBatch')" :aria-label="ui('cancelBatch')" @click="cancelQueue">
             <X :size="17" aria-hidden="true" />
           </button>
         </div>
       </header>
 
       <div class="upload-progress-band">
-        <div><strong>{{ batchCounters.succeeded.toLocaleString() }}</strong><span>完成</span></div>
-        <div><strong>{{ batchCounters.failed.toLocaleString() }}</strong><span>失败</span></div>
-        <div><strong>{{ batchCounters.staged.toLocaleString() }}</strong><span>待解析</span></div>
-        <div><strong>{{ batchCounters.processing.toLocaleString() }}</strong><span>解析中</span></div>
-        <div><strong>{{ batchCounters.cancelled.toLocaleString() }}</strong><span>取消</span></div>
-        <div><strong>{{ batchCounters.total.toLocaleString() }}</strong><span>总计</span></div>
+        <div><strong>{{ batchCounters.succeeded.toLocaleString(currentLocale()) }}</strong><span>{{ ui('complete') }}</span></div>
+        <div><strong>{{ batchCounters.failed.toLocaleString(currentLocale()) }}</strong><span>{{ ui('failed') }}</span></div>
+        <div><strong>{{ batchCounters.staged.toLocaleString(currentLocale()) }}</strong><span>{{ ui('waitingToParseLabel') }}</span></div>
+        <div><strong>{{ batchCounters.processing.toLocaleString(currentLocale()) }}</strong><span>{{ ui('parsingStatus') }}</span></div>
+        <div><strong>{{ batchCounters.cancelled.toLocaleString(currentLocale()) }}</strong><span>{{ ui('cancel') }}</span></div>
+        <div><strong>{{ batchCounters.total.toLocaleString(currentLocale()) }}</strong><span>{{ ui('total') }}</span></div>
         <div class="upload-progress-total">
           <span>{{ remoteMode ? batchStatusLabel(batch?.status ?? "active") : `${overallPercent}% · ${formatBytes(uploadedBytes)}` }}</span>
           <progress :value="remoteMode ? batchCounters.succeeded : uploadedBytes" :max="remoteMode ? Math.max(1, batchCounters.total) : Math.max(1, totalBytes)"></progress>
@@ -1158,19 +1159,19 @@ onBeforeUnmount(() => {
 
       <div class="upload-list-controls">
         <label>
-          <span class="sr-only">队列状态筛选</span>
-          <select v-model="statusFilter" aria-label="队列状态筛选">
-            <option value="all">全部状态</option>
-            <option value="queued">等待</option>
-            <option value="uploading">上传中</option>
-            <option value="staged">待解析</option>
-            <option value="processing">解析中</option>
-            <option value="succeeded">完成</option>
-            <option value="failed">失败</option>
-            <option value="cancelled">取消</option>
+          <span class="sr-only">{{ ui('queueStatusFilter') }}</span>
+          <select v-model="statusFilter" :aria-label="ui('queueStatusFilter')">
+            <option value="all">{{ ui('allStatuses') }}</option>
+            <option value="queued">{{ ui('queued') }}</option>
+            <option value="uploading">{{ ui('uploading') }}</option>
+            <option value="staged">{{ ui('waitingToParseLabel') }}</option>
+            <option value="processing">{{ ui('parsingStatus') }}</option>
+            <option value="succeeded">{{ ui('complete') }}</option>
+            <option value="failed">{{ ui('failed') }}</option>
+            <option value="cancelled">{{ ui('cancel') }}</option>
           </select>
         </label>
-        <span>{{ filteredTotal.toLocaleString() }} 项 · 第 {{ queuePage + 1 }} / {{ pageCount }} 页</span>
+        <span>{{ ui('uploadPage', filteredTotal.toLocaleString(currentLocale()), queuePage + 1, pageCount) }}</span>
         <UiIconButton :label="t('upload.previousBatch')" :disabled="queuePage === 0" @click="previousPage">
           <ChevronLeft :size="16" aria-hidden="true" />
         </UiIconButton>
@@ -1182,23 +1183,23 @@ onBeforeUnmount(() => {
         </UiIconButton>
       </div>
 
-      <div class="upload-task-list" role="list" aria-label="上传文件状态">
-        <div v-if="loadingBatch" class="table-loading">正在加载上传批次</div>
-        <div v-else-if="!visibleTasks.length" class="compact-empty">队列为空</div>
+      <div class="upload-task-list" role="list" :aria-label="ui('uploadFileStatus')">
+        <div v-if="loadingBatch" class="table-loading">{{ ui('loadingUploadBatch') }}</div>
+        <div v-else-if="!visibleTasks.length" class="compact-empty">{{ ui('queueEmpty') }}</div>
         <div v-for="task in visibleTasks" v-else :key="task.clientFileId" class="upload-task-row" :class="[`is-${task.status}`, { 'is-parsing': task.ingestionStatus === 'processing' }]" role="listitem">
           <span class="upload-task-status" :title="taskStatusLabel(task)"></span>
           <div class="upload-task-name"><strong>{{ task.filename }}</strong><span>{{ task.relativePath }}</span></div>
           <span class="upload-task-size">{{ formatBytes(task.size) }}</span>
           <div class="upload-task-progress">
             <progress :value="['staged', 'processing', 'succeeded'].includes(task.status) ? task.size : task.loaded" :max="Math.max(1, task.size)"></progress>
-            <span>{{ taskStatusLabel(task) }}<template v-if="task.attempt"> · {{ task.attempt }} 次</template></span>
+            <span>{{ taskStatusLabel(task) }}<template v-if="task.attempt"> {{ ui('attempts', task.attempt) }}</template></span>
           </div>
           <button
             v-if="task.error"
             class="upload-task-error"
             type="button"
-            title="查看完整错误"
-            :aria-label="`查看 ${task.filename} 的完整错误`"
+            :title="ui('viewFullError')"
+            :aria-label="ui('viewFullErrorFor', task.filename)"
             @click="openTaskError(task)"
           >
             <CircleAlert :size="14" aria-hidden="true" />
@@ -1209,12 +1210,12 @@ onBeforeUnmount(() => {
             v-if="task.artifactId"
             class="icon-button"
             :to="{ name: 'artifact-detail', params: { artifactId: task.artifactId }, query: route.query }"
-            title="查看文件"
-            aria-label="查看文件"
+            :title="ui('viewFile')"
+            :aria-label="ui('viewFile')"
           >
             <FileStack :size="15" aria-hidden="true" />
           </RouterLink>
-          <button v-else-if="task.status === 'failed' && task.file" class="icon-button" type="button" title="重试文件" aria-label="重试文件" :disabled="queueRunning" @click="retryTask(task)">
+          <button v-else-if="task.status === 'failed' && task.file" class="icon-button" type="button" :title="ui('retryFile')" :aria-label="ui('retryFile')" :disabled="queueRunning" @click="retryTask(task)">
             <RotateCcw :size="15" aria-hidden="true" />
           </button>
           <span v-else class="upload-task-action-placeholder"></span>
@@ -1223,18 +1224,18 @@ onBeforeUnmount(() => {
     </section>
 
     <section class="upload-history" aria-labelledby="upload-history-title">
-      <header><div><span class="eyebrow">Recent batches</span><h2 id="upload-history-title">最近批次</h2></div></header>
-      <nav v-if="projectContext.catalogScope.value && historyTotal > 8" class="pagination-controls" aria-label="上传批次分页">
-        <button class="command-button command-button-muted" :disabled="historyOffset === 0" @click="refreshRecentBatches(historyOffset - 8)">上一页</button>
-        <button class="command-button command-button-muted" :disabled="historyOffset + 8 >= historyTotal" @click="refreshRecentBatches(historyOffset + 8)">下一页</button>
+      <header><div><span class="eyebrow">{{ ui('batchesSection') }}</span><h2 id="upload-history-title">{{ ui('recentBatches') }}</h2></div></header>
+      <nav v-if="projectContext.catalogScope.value && historyTotal > 8" class="pagination-controls" :aria-label="ui('uploadBatchPages')">
+        <button class="command-button command-button-muted" :disabled="historyOffset === 0" @click="refreshRecentBatches(historyOffset - 8)">{{ ui('previousPage') }}</button>
+        <button class="command-button command-button-muted" :disabled="historyOffset + 8 >= historyTotal" @click="refreshRecentBatches(historyOffset + 8)">{{ ui('nextPage') }}</button>
       </nav>
       <div class="upload-history-list">
         <button v-for="item in recentBatches" :key="item.id" type="button" :class="{ 'is-active': item.id === batch?.id }" @click="openBatch(item.id, item.project_id)">
-          <span><strong><template v-if="projectContext.catalogScope.value">{{ projectContext.projectNames.value.get(item.project_id) }} · </template>{{ shortId(item.id) }}</strong><small>{{ new Date(item.created_at).toLocaleString() }}</small></span>
-          <span>{{ item.succeeded_count.toLocaleString() }} / {{ item.total_count.toLocaleString() }}</span>
+          <span><strong><template v-if="projectContext.catalogScope.value">{{ projectContext.projectNames.value.get(item.project_id) }} · </template>{{ shortId(item.id) }}</strong><small>{{ new Date(item.created_at).toLocaleString(currentLocale()) }}</small></span>
+          <span>{{ item.succeeded_count.toLocaleString(currentLocale()) }} / {{ item.total_count.toLocaleString(currentLocale()) }}</span>
           <span :class="`status-${item.status}`">{{ batchStatusLabel(item.status) }}</span>
         </button>
-        <div v-if="!recentBatches.length" class="compact-empty">暂无上传批次</div>
+        <div v-if="!recentBatches.length" class="compact-empty">{{ ui('noUploadBatchesYet') }}</div>
       </div>
     </section>
 

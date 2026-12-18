@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { useQuery } from "@tanstack/vue-query";
 import { computed, ref, watch } from "vue";
 import { api } from "@/api";
@@ -36,7 +37,7 @@ const search = ref("");
 const page = ref(1);
 watch([search, () => props.revision?.id, () => props.artifact.id], () => { page.value = 1; });
 const filtered = computed(() => diagnostics.value.items.filter((item) =>
-  [item.message, item.code, diagnosticStage(item.stage), item.frameIndex === null ? "文件级" : `第 ${item.frameIndex + 1} 帧`]
+  [item.message, item.code, diagnosticStage(item.stage), item.frameIndex === null ? ui("fileLevel") : ui("frame", item.frameIndex + 1)]
     .join(" ").toLowerCase().includes(search.value.trim().toLowerCase()),
 ));
 const pageCount = computed(() => Math.max(1, Math.ceil(filtered.value.length / 20)));
@@ -50,46 +51,46 @@ function retry() { emit("retry"); if (props.revision) void inferenceQuery.refetc
 <template>
   <section id="parse-diagnostics" class="artifact-detail-section parse-diagnostics" aria-labelledby="parse-diagnostics-title">
     <header class="artifact-detail-section-header">
-      <div><h2 id="parse-diagnostics-title">解析诊断</h2><p>查看失败阶段、具体原因及对应的源文件帧。</p></div>
-      <span v-if="revision && !processing">解析版本 {{ revision.revision_number }}</span>
+      <div><h2 id="parse-diagnostics-title">{{ ui('parseDiagnostics') }}</h2><p>{{ ui('diagnosticsIntro') }}</p></div>
+      <span v-if="revision && !processing">{{ ui('parseRevision', revision.revision_number) }}</span>
     </header>
-    <p v-if="processing" role="status">文件正在等待解析或解析中，完成后自动更新诊断。</p>
+    <p v-if="processing" role="status">{{ ui('diagnosticsPending') }}</p>
     <template v-else>
-      <p v-if="loading" role="status">正在读取解析诊断…</p>
-      <div v-if="queryError" class="inline-error" role="alert">诊断未完整加载：{{ queryError }} <button type="button" class="command-button is-quiet" @click="retry">重试</button></div>
-      <p v-if="diagnostics.unreadable" class="inline-error" role="alert">部分诊断数据格式无法读取，不能据此判断文件没有问题。</p>
+      <p v-if="loading" role="status">{{ ui('loadingDiagnostics') }}</p>
+      <div v-if="queryError" class="inline-error" role="alert">{{ ui('someDiagnosticsCouldNotBeLoaded', queryError) }} <button type="button" class="command-button is-quiet" @click="retry">{{ ui('retry') }}</button></div>
+      <p v-if="diagnostics.unreadable" class="inline-error" role="alert">{{ ui('diagnosticsIncomplete') }}</p>
       <template v-if="diagnostics.items.length">
         <div class="diagnostic-toolbar">
-          <span>{{ diagnostics.items.length }} 条诊断 · 涉及 {{ affectedFrames }} 帧 <small>（帧号从 1 开始）</small></span>
-          <input v-model="search" type="search" placeholder="搜索帧号、原因或错误码" aria-label="搜索解析诊断" />
+          <span>{{ ui('diagnosticsAffectedFrames', diagnostics.items.length, affectedFrames) }} <small>{{ ui('frameNumbering') }}</small></span>
+          <input v-model="search" type="search" :placeholder="ui('searchByFrameReasonOrErrorCode')" :aria-label="ui('searchDiagnostics')" />
         </div>
         <ol class="diagnostic-list">
           <li v-for="(item, index) in visible" :key="`${currentPage}-${index}`" class="diagnostic-item">
             <div class="diagnostic-meta">
-              <span class="diagnostic-severity" :class="item.severity">{{ { error: "错误", warning: "警告", info: "信息" }[item.severity] }}</span>
-              <strong>{{ item.frameIndex === null ? "文件级诊断（未提供帧号）" : `源文件第 ${item.frameIndex + 1} 帧` }}</strong>
-              <span v-if="item.segmentIndex !== null">第 {{ item.segmentIndex + 1 }} 段</span>
+              <span class="diagnostic-severity" :class="item.severity">{{ { error: ui('error'), warning: ui('warning'), info: ui('info') }[item.severity] }}</span>
+              <strong>{{ item.frameIndex === null ? ui('fileDiagnosticNoFrameNumber') : ui('sourceFrame', item.frameIndex + 1) }}</strong>
+              <span v-if="item.segmentIndex !== null">{{ ui('segment', item.segmentIndex + 1) }}</span>
               <span>{{ diagnosticStage(item.stage) }}</span>
-              <span v-if="item.sourceLine !== null">源文件第 {{ item.sourceLine + 1 }} 行</span>
+              <span v-if="item.sourceLine !== null">{{ ui('sourceLine', item.sourceLine + 1) }}</span>
             </div>
             <p class="diagnostic-message">{{ item.message }}</p>
             <code class="diagnostic-code">{{ item.code }}</code>
             <div class="diagnostic-actions">
-              <button v-if="item.frameId" class="command-button is-quiet" type="button" @click="emit('openFrame', item.frameId)">{{ item.frameIndex === null ? '查看对应帧' : `查看第 ${item.frameIndex + 1} 帧` }}</button>
-              <span v-else-if="item.frameIndex !== null" class="diagnostic-unavailable">{{ framesLoading ? '正在查找对应计算帧…' : framesError ? '计算帧列表未能读取，请重试。' : '该源帧未生成可查看的计算记录，请根据帧号检查原文件。' }}</span>
-              <a href="#artifact-content-title">查看原文件</a>
+              <button v-if="item.frameId" class="command-button is-quiet" type="button" @click="emit('openFrame', item.frameId)">{{ item.frameIndex === null ? ui('viewMatchingFrame') : ui('viewFrame', item.frameIndex + 1) }}</button>
+              <span v-else-if="item.frameIndex !== null" class="diagnostic-unavailable">{{ framesLoading ? ui('findingFrame') : framesError ? ui('framesLoadError') : ui('frameNotRecorded') }}</span>
+              <a href="#artifact-content-title">{{ ui('viewOriginalFile') }}</a>
             </div>
-            <details><summary>原始诊断与附加信息</summary><pre>{{ JSON.stringify(item.evidence, null, 2) }}</pre></details>
+            <details><summary>{{ ui('rawDiagnostics') }}</summary><pre>{{ JSON.stringify(item.evidence, null, 2) }}</pre></details>
           </li>
         </ol>
-        <p v-if="!filtered.length">没有匹配的诊断。</p>
-        <nav v-if="pageCount > 1" class="diagnostic-pagination" aria-label="诊断分页">
-          <button class="command-button is-quiet" type="button" :disabled="currentPage <= 1" @click="page = currentPage - 1">上一页</button>
-          <span>{{ currentPage }} / {{ pageCount }} · {{ filtered.length }} 条</span>
-          <button class="command-button is-quiet" type="button" :disabled="currentPage >= pageCount" @click="page = currentPage + 1">下一页</button>
+        <p v-if="!filtered.length">{{ ui('noMatchingDiagnostics') }}</p>
+        <nav v-if="pageCount > 1" class="diagnostic-pagination" :aria-label="ui('diagnosticPages')">
+          <button class="command-button is-quiet" type="button" :disabled="currentPage <= 1" @click="page = currentPage - 1">{{ ui('previousPage') }}</button>
+          <span>{{ ui('entries', currentPage, pageCount, filtered.length) }}</span>
+          <button class="command-button is-quiet" type="button" :disabled="currentPage >= pageCount" @click="page = currentPage + 1">{{ ui('nextPage') }}</button>
         </nav>
       </template>
-      <p v-else-if="!loading && !queryError && !diagnostics.unreadable">{{ ['failed', 'partial'].includes(artifact.ingestion_status ?? '') ? '本次解析未记录可定位到具体帧的诊断信息。' : '本次解析没有记录错误或警告。' }}</p>
+      <p v-else-if="!loading && !queryError && !diagnostics.unreadable">{{ ['failed', 'partial'].includes(artifact.ingestion_status ?? '') ? ui('noFrameDiagnostics') : ui('cleanParse') }}</p>
     </template>
   </section>
 </template>

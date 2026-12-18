@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { Braces, Cable, Check, Clipboard, Code2, ExternalLink, KeyRound, Waypoints } from "@lucide/vue";
 import { computed, onBeforeUnmount, ref } from "vue";
 
@@ -42,47 +43,47 @@ const mcpClientDefinitions: Array<Omit<McpClientConfig, "config"> & { build: (au
     name: "Claude Desktop",
     file: "claude_desktop_config.json",
     build: (authorization) => ({ mcpServers: { [mcpServerName]: { url: mcpUrl, headers: { Authorization: authorization } } } }),
-    note: "将 JSON 合并到 Claude Desktop 的 MCP 配置后重启客户端。",
+    get note() { return ui("mergeTheJsonIntoTheClaudeDesktop"); },
   },
   {
     id: "cursor",
     name: "Cursor",
     file: ".cursor/mcp.json",
     build: (authorization) => ({ mcpServers: { [mcpServerName]: { url: mcpUrl, headers: { Authorization: authorization } } } }),
-    note: "保存到项目 .cursor/mcp.json，或在 Cursor Settings > MCP 中粘贴同一配置。",
+    get note() { return ui("saveToCursorMcpJsonInThe"); },
   },
   {
     id: "cline",
     name: "Cline",
     file: "cline_mcp_settings.json",
     build: (authorization) => ({ mcpServers: { [mcpServerName]: { url: mcpUrl, headers: { Authorization: authorization } } } }),
-    note: "在 Cline MCP Servers 的配置文件中合并 mcpServers 字段，然后重新连接。",
+    get note() { return ui("clineSetup"); },
   },
   {
     id: "windsurf",
     name: "Windsurf",
     file: "~/.codeium/windsurf/mcp_config.json",
     build: (authorization) => ({ mcpServers: { [mcpServerName]: { serverUrl: mcpUrl, headers: { Authorization: authorization } } } }),
-    note: "将配置合并到 Windsurf 的 mcp_config.json，再从 MCP 面板刷新。",
+    get note() { return ui("mergeIntoWindsurfSMcpConfigJson"); },
   },
   {
     id: "vscode",
     name: "VS Code / Copilot",
     file: ".vscode/mcp.json",
     build: (authorization) => ({ servers: { [mcpServerName]: { type: "http", url: mcpUrl, headers: { Authorization: authorization } } } }),
-    note: "保存到工作区 .vscode/mcp.json，并从 Copilot Chat 的工具列表启动。",
+    get note() { return ui("saveToVscodeMcpJsonInYour"); },
   },
   {
     id: "claude-code",
     name: "Claude Code",
-    file: "终端命令",
+    get file() { return ui("terminalCommand"); },
     build: (authorization) => `claude mcp add --transport http --header \"Authorization: ${authorization}\" ${mcpServerName} ${mcpUrl}`,
-    note: "在终端执行命令后运行 /mcp 检查连接状态。",
+    get note() { return ui("runTheCommandInATerminalThen"); },
   },
 ];
 const mcpAccessToken = ref<string | null>(null);
 const mcpTokenName = ref("NexusX client");
-const mcpTokenError = ref<string | null>(null);
+const mcpTokenError = useMessage(null);
 const mcpTokenBusy = ref(false);
 const copiedMcpToken = ref(false);
 const copiedMcpHeader = ref(false);
@@ -97,9 +98,9 @@ const mcpClientConfigs = computed<McpClientConfig[]>(() => mcpClientDefinitions.
 })));
 const activeMcpClientId = ref(mcpClientConfigs.value[0].id);
 const copiedMcpClientId = ref<string | null>(null);
-const mcpCopyError = ref<string | null>(null);
+const mcpCopyError = useMessage(null);
 const copiedGraphqlEndpointId = ref<string | null>(null);
-const graphqlCopyError = ref<string | null>(null);
+const graphqlCopyError = useMessage(null);
 let mcpCopyResetTimer: number | undefined;
 let graphqlCopyResetTimer: number | undefined;
 const activeMcpClient = computed(
@@ -140,7 +141,7 @@ async function copyMcpConfig(): Promise<void> {
       copiedMcpClientId.value = null;
     }, 1800);
   } catch {
-    mcpCopyError.value = "浏览器不允许自动复制，请手动选择上方配置文本。";
+    mcpCopyError.value = () => ui("configCopyBlocked");
   }
 }
 
@@ -155,7 +156,7 @@ async function copyGraphqlExample(endpoint: NexusXEndpoint): Promise<void> {
       copiedGraphqlEndpointId.value = null;
     }, 1800);
   } catch {
-    graphqlCopyError.value = "浏览器不允许自动复制，请手动选择查询文本。";
+    graphqlCopyError.value = () => ui("queryCopyBlocked");
   }
 }
 
@@ -169,7 +170,7 @@ async function generateMcpToken(): Promise<void> {
     copiedMcpToken.value = false;
     copiedMcpHeader.value = false;
   } catch (error) {
-    mcpTokenError.value = error instanceof ApiError ? error.message : "MCP token 创建失败。";
+    mcpTokenError.value = () => error instanceof ApiError ? error.message : ui("couldNotCreateMcpToken");
   } finally {
     mcpTokenBusy.value = false;
   }
@@ -181,7 +182,7 @@ async function copyMcpToken(): Promise<void> {
     await copyText(mcpAccessToken.value);
     copiedMcpToken.value = true;
   } catch {
-    mcpTokenError.value = "浏览器不允许自动复制，请手动选择 token。";
+    mcpTokenError.value = () => ui("tokenCopyBlocked");
   }
 }
 
@@ -190,7 +191,7 @@ async function copyMcpHeader(): Promise<void> {
     await copyText(mcpAuthorizationHeader.value);
     copiedMcpHeader.value = true;
   } catch {
-    mcpTokenError.value = "浏览器不允许自动复制，请手动选择 Authorization。";
+    mcpTokenError.value = () => ui("authCopyBlocked");
   }
 }
 
@@ -203,27 +204,27 @@ onBeforeUnmount(() => {
 <template>
   <main class="nexusx-page" aria-labelledby="nexusx-page-title">
     <header class="page-heading">
-      <span class="eyebrow">NexusX transports</span>
-      <h1 id="nexusx-page-title">增强接口</h1>
-      <p>统一入口访问 GraphQL、MCP、Voyager 等 NexusX 增强能力；项目 API 文档集中提供 REST 接口。</p>
+      <span class="eyebrow">{{ ui('transportsSection') }}</span>
+      <h1 id="nexusx-page-title">{{ ui('nexusx') }}</h1>
+      <p>{{ ui('nexusxIntro') }}</p>
     </header>
 
-    <section class="nexusx-launch-band" aria-label="NexusX 服务启动提示">
+    <section class="nexusx-launch-band" :aria-label="ui('nexusxStartupTips')">
       <div>
-        <span class="eyebrow">Local services</span>
-        <h2>开发接口入口</h2>
-        <p>浏览器只访问当前前端 origin，默认由组合 API 提供全部入口；本地后端端口仅供代理连接。</p>
+        <span class="eyebrow">{{ ui('servicesSection') }}</span>
+        <h2>{{ ui('developerEndpoints') }}</h2>
+        <p>{{ ui('endpointRouting') }}</p>
         <div class="nexusx-runtime-list">
-          <span><strong>推荐</strong> <code>make serve</code> + <code>make serve-frontend</code></span>
-          <span><strong>独立演示</strong> <code>make serve-nexusx</code>（不要与组合 API 同时占用 8000）</span>
+          <span><strong>{{ ui('recommended') }}</strong> <code>make serve</code> + <code>make serve-frontend</code></span>
+          <span><strong>{{ ui('standaloneDemo') }}</strong> <code>make serve-nexusx</code>{{ ui('avoidRunningBothServicesOnPort') }}</span>
         </div>
       </div>
       <a class="command-button nexusx-docs-link" :href="apiDocsUrl" target="_blank" rel="noreferrer">
-        项目 API 文档 <ExternalLink :size="14" aria-hidden="true" />
+        {{ ui('projectApiDocs') }} <ExternalLink :size="14" aria-hidden="true" />
       </a>
     </section>
 
-    <section class="nexusx-endpoint-grid" aria-label="NexusX 服务列表">
+    <section class="nexusx-endpoint-grid" :aria-label="ui('nexusxServices')">
       <article
         v-for="endpoint in displayedEndpoints"
         :key="endpoint.id"
@@ -240,82 +241,82 @@ onBeforeUnmount(() => {
         <p>{{ endpoint.description }}</p>
         <dl class="nexusx-endpoint-details">
           <div>
-            <dt>用途</dt>
+            <dt>{{ ui('purpose') }}</dt>
             <dd>{{ endpoint.purpose }}</dd>
           </div>
           <div>
-            <dt>使用</dt>
+            <dt>{{ ui('usage') }}</dt>
             <dd>{{ endpoint.usage }}</dd>
           </div>
           <div>
-            <dt>返回</dt>
+            <dt>{{ ui('response') }}</dt>
             <dd>{{ endpoint.output }}</dd>
           </div>
           <div>
-            <dt>适用</dt>
+            <dt>{{ ui('bestFor') }}</dt>
             <dd>{{ endpoint.mode }}</dd>
           </div>
         </dl>
-        <section v-if="endpoint.exampleQuery" class="nexusx-graphql-start" aria-label="GraphQL 起步查询">
+        <section v-if="endpoint.exampleQuery" class="nexusx-graphql-start" :aria-label="ui('graphqlStarterQuery')">
           <header class="nexusx-graphql-start-heading">
             <div>
-              <span class="eyebrow">Start here</span>
-              <h3>起步查询</h3>
+              <span class="eyebrow">{{ ui('startHere') }}</span>
+              <h3>{{ ui('starterQuery') }}</h3>
             </div>
             <button class="command-button nexusx-copy-button" type="button" @click="copyGraphqlExample(endpoint)">
               <Check v-if="copiedGraphqlEndpointId === endpoint.id" :size="14" aria-hidden="true" />
               <Clipboard v-else :size="14" aria-hidden="true" />
-              {{ copiedGraphqlEndpointId === endpoint.id ? "已复制" : "复制查询" }}
+              {{ copiedGraphqlEndpointId === endpoint.id ? ui('copied') : ui('copyQuery') }}
             </button>
           </header>
-          <p>打开入口时已自动填入。点击 Execute Query 查看结果；从右上角 Docs 选择字段后再次执行。</p>
+          <p>{{ ui('starterQueryHelp') }}</p>
           <pre class="nexusx-graphql-snippet"><code>{{ endpoint.exampleQuery }}</code></pre>
           <p v-if="graphqlCopyError" class="nexusx-mcp-copy-error" role="alert">{{ graphqlCopyError }}</p>
         </section>
         <section v-if="endpoint.id === 'mcp'" class="nexusx-mcp-config" aria-labelledby="mcp-config-title">
           <header class="nexusx-mcp-config-heading">
             <div>
-              <span class="eyebrow">Client setup</span>
-              <h3 id="mcp-config-title">一键复制配置</h3>
+              <span class="eyebrow">{{ ui('clientSetup') }}</span>
+              <h3 id="mcp-config-title">{{ ui('copyClientConfiguration') }}</h3>
             </div>
             <code>{{ endpoint.url }}</code>
           </header>
           <section class="nexusx-mcp-token-panel" aria-labelledby="mcp-token-title">
             <div class="nexusx-mcp-token-heading">
               <div>
-                <span class="eyebrow">Authentication</span>
-                <h4 id="mcp-token-title">登录后生成 MCP Token</h4>
+                <span class="eyebrow">{{ ui('authSection') }}</span>
+                <h4 id="mcp-token-title">{{ ui('signInToGenerateAnMcpToken') }}</h4>
               </div>
               <KeyRound :size="18" aria-hidden="true" />
             </div>
-            <p class="nexusx-mcp-token-help">外部客户端不能使用浏览器 Cookie。生成后把配置片段中的 Bearer 值一起复制到客户端。</p>
+            <p class="nexusx-mcp-token-help">{{ ui('externalClientAuth') }}</p>
             <div class="nexusx-mcp-token-actions">
-              <label>Token 名称<input v-model="mcpTokenName" maxlength="128" /></label>
+              <label>{{ ui('tokenName') }}<input v-model="mcpTokenName" maxlength="128" /></label>
               <button class="command-button" type="button" :disabled="mcpTokenBusy" @click="generateMcpToken">
-                {{ mcpTokenBusy ? "生成中…" : "生成 Token" }}
+                {{ mcpTokenBusy ? ui('generating') : ui('generateToken') }}
               </button>
             </div>
             <div v-if="mcpAccessToken" class="nexusx-mcp-token-result">
-              <span class="eyebrow">仅显示本次生成的原文</span>
+              <span class="eyebrow">{{ ui('newTokenOnly') }}</span>
               <code class="nexusx-mcp-token-value">{{ mcpAccessToken }}</code>
               <div class="nexusx-mcp-token-copy-actions">
                 <button class="command-button" type="button" @click="copyMcpToken">
                   <Check v-if="copiedMcpToken" :size="14" aria-hidden="true" />
                   <Clipboard v-else :size="14" aria-hidden="true" />
-                  {{ copiedMcpToken ? "Token 已复制" : "复制 Token" }}
+                  {{ copiedMcpToken ? ui('tokenCopiedLabel') : ui('copyToken') }}
                 </button>
                 <button class="command-button" type="button" @click="copyMcpHeader">
                   <Check v-if="copiedMcpHeader" :size="14" aria-hidden="true" />
                   <Clipboard v-else :size="14" aria-hidden="true" />
-                  {{ copiedMcpHeader ? "Header 已复制" : "复制 Authorization" }}
+                  {{ copiedMcpHeader ? ui('headerCopied') : ui('copyAuthorization') }}
                 </button>
               </div>
               <p class="nexusx-mcp-token-header"><code>{{ mcpAuthorizationHeader }}</code></p>
-              <p class="nexusx-mcp-token-warning">原文不会再次从服务端返回；离开此页前请完成客户端配置。需要重新显示时请撤销后生成新 Token。</p>
+              <p class="nexusx-mcp-token-warning">{{ ui('theServerWillNotShowTheToken') }}</p>
             </div>
             <p v-if="mcpTokenError" class="nexusx-mcp-copy-error" role="alert">{{ mcpTokenError }}</p>
           </section>
-          <div class="nexusx-mcp-client-tabs" role="tablist" aria-label="MCP 客户端">
+          <div class="nexusx-mcp-client-tabs" role="tablist" :aria-label="ui('mcpClient')">
             <button
               v-for="client in mcpClientConfigs"
               :id="`mcp-client-${client.id}`"
@@ -332,28 +333,28 @@ onBeforeUnmount(() => {
           </div>
           <pre class="nexusx-mcp-snippet"><code>{{ activeMcpClient.config }}</code></pre>
           <div class="nexusx-mcp-config-footer">
-            <span>文件：<code>{{ activeMcpClient.file }}</code></span>
+            <span>{{ ui('fileLabel') }}<code>{{ activeMcpClient.file }}</code></span>
             <button class="command-button nexusx-copy-button" type="button" @click="copyMcpConfig">
               <Check v-if="copiedMcpClientId === activeMcpClient.id" :size="14" aria-hidden="true" />
               <Clipboard v-else :size="14" aria-hidden="true" />
-              {{ copiedMcpClientId === activeMcpClient.id ? "已复制" : "复制配置" }}
+              {{ copiedMcpClientId === activeMcpClient.id ? ui('copied') : ui('copyConfiguration') }}
             </button>
           </div>
           <p class="nexusx-mcp-client-note">{{ activeMcpClient.note }}</p>
           <p v-if="mcpCopyError" class="nexusx-mcp-copy-error" role="alert">{{ mcpCopyError }}</p>
-          <p class="nexusx-mcp-auth-note">配置片段已包含 <code>Authorization: Bearer &lt;token&gt;</code>。尖括号占位符仅在尚未生成 Token 时显示。</p>
+          <p class="nexusx-mcp-auth-note">{{ ui('theConfigurationAlreadyIncludes') }} <code>Authorization: Bearer &lt;token&gt;</code>{{ ui('tokenPlaceholderHelp') }}</p>
         </section>
         <div class="nexusx-endpoint-meta">
           <span>{{ endpoint.request }}</span>
           <code>{{ endpoint.path }}</code>
         </div>
         <a class="command-button nexusx-open-link" :href="endpoint.url" target="_blank" rel="noreferrer">
-          打开入口 <ExternalLink :size="14" aria-hidden="true" />
+          {{ ui('openEndpoint') }} <ExternalLink :size="14" aria-hidden="true" />
         </a>
         <code class="nexusx-endpoint-url">{{ endpoint.url }}</code>
       </article>
     </section>
 
-    <p class="nexusx-note">接口沿用当前账户认证和服务端权限边界；MCP 地址供支持 Streamable HTTP 的客户端使用。</p>
+    <p class="nexusx-note">{{ ui('endpointPermissions') }}</p>
   </main>
 </template>

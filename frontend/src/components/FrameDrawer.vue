@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { ArrowUpRight, X } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
@@ -18,7 +19,11 @@ const props = defineProps<{
 
 const emit = defineEmits<{ close: [] }>();
 const route = useRoute();
-const navigationQuery = computed(() => withoutAccessState(route.query));
+const navigationQuery = computed(() => {
+  const query = withoutAccessState(route.query);
+  if (props.projectId) query.project_id = props.projectId;
+  return query;
+});
 
 function onKeydown(event: KeyboardEvent): void {
   if (event.key === "Escape" && props.open) emit("close");
@@ -39,27 +44,27 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <Transition name="drawer">
-      <button v-if="open" type="button" class="drawer-backdrop" aria-label="关闭帧详情" @click="emit('close')"></button>
+      <button v-if="open" type="button" class="drawer-backdrop" :aria-label="ui('closeFrameDetails')" @click="emit('close')"></button>
     </Transition>
     <Transition name="drawer-panel">
       <aside v-if="open" class="detail-drawer" aria-labelledby="drawer-title">
         <header class="drawer-header">
-          <div><span class="eyebrow">CalculationFrame</span><h2 id="drawer-title">帧详情</h2></div>
+          <div><span class="eyebrow">CalculationFrame</span><h2 id="drawer-title">{{ ui('frameDetails') }}</h2></div>
           <div class="drawer-actions">
             <RouterLink
               v-if="frame"
               class="icon-button"
               :to="{ name: 'calculation-detail', params: { frameId: frame.id }, query: navigationQuery }"
-              title="在独立页面打开"
-              aria-label="在独立页面打开计算帧"
+              :title="ui('openOnASeparatePage')"
+              :aria-label="ui('openFramePage')"
               @click="emit('close')"
             ><ArrowUpRight :size="18" aria-hidden="true" /></RouterLink>
-            <button class="icon-button" type="button" title="关闭" aria-label="关闭" @click="emit('close')"><X :size="18" aria-hidden="true" /></button>
+            <button class="icon-button" type="button" :title="ui('close')" :aria-label="ui('close')" @click="emit('close')"><X :size="18" aria-hidden="true" /></button>
           </div>
         </header>
         <div v-if="loading" class="drawer-loading"><div class="loading-block"></div><div class="loading-block is-wide"></div></div>
         <div v-else-if="error" class="drawer-error">{{ error }}</div>
-        <div v-else-if="!frame" class="drawer-error">计算帧不存在或当前项目不可见</div>
+        <div v-else-if="!frame" class="drawer-error">{{ ui('thisFrameDoesNotExistOrIs') }}</div>
         <FrameDetailContent v-else class="drawer-content" :frame="frame" :project-id="projectId" @navigate="emit('close')" />
       </aside>
     </Transition>

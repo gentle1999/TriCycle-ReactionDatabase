@@ -1,15 +1,22 @@
+import { computed, shallowRef } from "vue";
 import { createI18n } from "vue-i18n";
+
+import zh from "./locales/zh-CN.json" with { type: "json" };
+import en from "./locales/en-US.json" with { type: "json" };
 
 export const supportedLocales = ["zh-CN", "en-US"] as const;
 export type SupportedLocale = (typeof supportedLocales)[number];
+type LocalePreference = SupportedLocale | "auto";
 
 const LOCALE_STORAGE_KEY = "tricycle.locale";
 
 const messages = {
   "zh-CN": {
+    ui: zh,
     app: {
       navigation: {
         reactions: "反应路径",
+        topologies: "分子拓扑",
         geometry: "几何构象",
         artifacts: "原始文件",
         statistics: "分布统计",
@@ -35,6 +42,7 @@ const messages = {
       },
       locale: {
         label: "界面语言",
+        auto: "跟随系统",
         zhCN: "中文",
         enUS: "English",
       },
@@ -61,7 +69,7 @@ const messages = {
       pageSizeMax: "最多 {max}",
     },
     auth: {
-      eyebrow: "Authentication",
+      eyebrow: "身份认证",
       title: "登录 {app}",
       description: "使用组织身份提供方登录或创建账户。首次登录后可创建组织和项目，也可以接受已有项目的邀请。",
       loginFailed: "登录失败：{error}",
@@ -72,8 +80,8 @@ const messages = {
       tokenUnavailable: "此服务尚未配置开发访问令牌。",
     },
     state: {
-      workspace: "Workspace",
-      authentication: "Authentication",
+      workspace: "工作区",
+      authentication: "身份认证",
       notFound: "页面不存在",
       page: "页面",
       authRequired: "请先完成身份认证后访问此页面。",
@@ -82,7 +90,7 @@ const messages = {
       backToWorkspace: "返回反应工作区",
     },
     upload: {
-      diagnostics: "Upload diagnostics",
+      diagnostics: "上传诊断",
       errorTitle: "上传错误",
       status: "状态",
       attempts: "尝试次数",
@@ -114,6 +122,8 @@ const messages = {
       auxiliary: "辅助文件",
     },
     statuses: {
+      assigned: "已指认", unassigned: "未指认", conflict: "冲突", ambiguous: "不明确",
+      unknown: "未知", sanitized: "已净化",
       available: "可用",
       unavailable: "不可用",
       pending: "等待解析",
@@ -135,9 +145,11 @@ const messages = {
     },
   },
   "en-US": {
+    ui: en satisfies Record<keyof typeof zh, string>,
     app: {
       navigation: {
         reactions: "Reaction paths",
+        topologies: "Molecular topologies",
         geometry: "Geometries",
         artifacts: "Raw files",
         statistics: "Statistics",
@@ -163,6 +175,7 @@ const messages = {
       },
       locale: {
         label: "Language",
+        auto: "System",
         zhCN: "中文",
         enUS: "English",
       },
@@ -242,6 +255,8 @@ const messages = {
       auxiliary: "Auxiliary file",
     },
     statuses: {
+      assigned: "Assigned", unassigned: "Unassigned", conflict: "Conflict", ambiguous: "Ambiguous",
+      unknown: "Unknown", sanitized: "Sanitized",
       available: "Available",
       unavailable: "Unavailable",
       pending: "Waiting to parse",
@@ -268,17 +283,37 @@ function isSupportedLocale(value: string | null | undefined): value is Supported
   return value !== undefined && value !== null && supportedLocales.includes(value as SupportedLocale);
 }
 
-function preferredLocale(): SupportedLocale {
-  const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY);
-  if (isSupportedLocale(stored)) return stored;
-  // Keep the existing Chinese product experience as the stable default. A
-  // user can opt into another locale through the app-level selector.
-  return "zh-CN";
+export function matchLocale(languages: readonly string[]): SupportedLocale {
+  for (const language of languages) {
+    const primary = language.toLowerCase().split(/[-_]/, 1)[0];
+    if (primary === "zh") return "zh-CN";
+    if (primary === "en") return "en-US";
+  }
+  return "en-US";
 }
+
+function systemLocale(): SupportedLocale {
+  if (typeof window === "undefined") return "zh-CN";
+  const { languages, language } = window.navigator;
+  return matchLocale(languages?.length ? languages : [language]);
+}
+
+function readPreference(): LocalePreference {
+  if (typeof window === "undefined") return "auto";
+  try {
+    const saved = window.localStorage.getItem(LOCALE_STORAGE_KEY);
+    return isSupportedLocale(saved) ? saved : "auto";
+  } catch {
+    return "auto";
+  }
+}
+
+const preference = shallowRef<LocalePreference>(readPreference());
+const resolvedLocale = () => preference.value === "auto" ? systemLocale() : preference.value;
 
 export const i18n = createI18n({
   legacy: false,
-  locale: preferredLocale(),
+  locale: resolvedLocale(),
   fallbackLocale: "zh-CN",
   messages,
   globalInjection: true,
@@ -286,15 +321,45 @@ export const i18n = createI18n({
   fallbackWarn: false,
 });
 
-export function setLocale(value: SupportedLocale): void {
-  i18n.global.locale.value = value;
-  window.localStorage.setItem(LOCALE_STORAGE_KEY, value);
-  document.documentElement.lang = value;
+export function refreshLocale(): void {
+  const locale = resolvedLocale();
+  i18n.global.locale.value = locale;
+  if (typeof document !== "undefined") document.documentElement.lang = locale;
 }
+
+export function setLocale(value: LocalePreference): void {
+  preference.value = value;
+  refreshLocale();
+  if (typeof window === "undefined") return;
+  try {
+    if (value === "auto") window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    else window.localStorage.setItem(LOCALE_STORAGE_KEY, value);
+  } catch {
+    // The choice still applies to this page when storage is unavailable.
+  }
+}
+
+export const selectedLocale = computed({ get: () => preference.value, set: setLocale });
 
 export function currentLocale(): SupportedLocale {
   const value = i18n.global.locale.value;
   return isSupportedLocale(value) ? value : "zh-CN";
 }
 
-setLocale(currentLocale());
+// Keep the same reactive locale in templates, query option getters and formatters.
+export type UiKey = keyof typeof zh;
+export function ui(key: UiKey, ...values: unknown[]): string {
+  return i18n.global.t(`ui.${key}`, values);
+}
+
+if (typeof document !== "undefined") document.documentElement.lang = currentLocale();
+
+// Resolve app messages at display time. Server messages are already plain strings.
+export function useMessage<T extends string | null>(initial: T) {
+  type Message = string | T;
+  const source = shallowRef<Message | (() => Message)>(initial);
+  return computed<Message, Message | (() => Message)>({
+    get: () => typeof source.value === "function" ? source.value() : source.value,
+    set: (message) => { source.value = message; },
+  });
+}

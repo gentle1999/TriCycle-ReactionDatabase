@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { RotateCcw } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
@@ -178,8 +179,8 @@ defineExpose({ clear, getReactionSmiles: () => Promise.resolve(localReactionSmil
       ></iframe>
       <div v-if="!ready" class="topology-editor-state" :class="{ 'is-error': error }">
         <div>
-          <span>{{ error || "正在加载反应编辑器" }}</span>
-          <button v-if="error" class="icon-button" type="button" title="重新加载编辑器" aria-label="重新加载编辑器" @click="reload">
+          <span>{{ error || ui('loadingReactionEditor') }}</span>
+          <button v-if="error" class="icon-button" type="button" :title="ui('reloadEditor')" :aria-label="ui('reloadEditor')" @click="reload">
             <RotateCcw :size="14" aria-hidden="true" />
           </button>
         </div>
@@ -190,7 +191,7 @@ defineExpose({ clear, getReactionSmiles: () => Promise.resolve(localReactionSmil
       <input
         :value="localReactionSmiles"
         type="text"
-        placeholder="也可直接输入，例如 C=C>>CC"
+        :placeholder="ui('orEnterAReactionEGC')"
         @input="onReactionSmilesInput"
       >
       <slot name="validation" />

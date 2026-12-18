@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { computed } from "vue";
 import { useRoute } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
@@ -14,8 +15,8 @@ const sources = useQuery({
 });
 </script>
 <template>
-  <nav v-if="sources.data.value?.length" class="source-links workspace-sources" aria-label="项目来源">
-    <span>项目来源</span>
+  <nav v-if="sources.data.value?.length" class="source-links workspace-sources" :aria-label="ui('sourceProjects')">
+    <span>{{ ui('sourceProjects') }}</span>
     <RouterLink v-for="s in sources.data.value" :key="s.id" :title="s.label" :to="{
       name: route.name ?? undefined,
       params: resource === 'frames' ? {frameId: s.id} : {artifactId: s.id},

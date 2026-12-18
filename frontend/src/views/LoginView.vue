@@ -5,6 +5,7 @@ import { RouterLink, useRoute } from "vue-router";
 import { ApiError, api } from "@/api";
 import { internalRedirect } from "@/routeAccessState";
 import { frontendAppName } from "@/branding";
+import { useMessage } from "@/i18n";
 import { useI18n } from "vue-i18n";
 
 const route = useRoute();
@@ -12,7 +13,7 @@ const { t } = useI18n();
 const returnTo = computed(() => internalRedirect(route.query.redirect) ?? "/reactions");
 const token = ref("");
 const signingIn = ref(false);
-const loginError = ref("");
+const loginError = useMessage("");
 
 async function signIn() {
   signingIn.value = true;
@@ -21,7 +22,7 @@ async function signIn() {
     await api.developmentLogin(token.value);
     window.location.assign(returnTo.value);
   } catch (error) {
-    loginError.value = t(error instanceof ApiError && error.status === 503 ? "auth.tokenUnavailable" : "auth.invalidToken");
+    loginError.value = () => t(error instanceof ApiError && error.status === 503 ? "auth.tokenUnavailable" : "auth.invalidToken");
   } finally {
     token.value = "";
     signingIn.value = false;

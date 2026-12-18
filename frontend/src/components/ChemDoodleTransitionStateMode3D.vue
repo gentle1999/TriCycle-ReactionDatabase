@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Pause, Play } from "@lucide/vue";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
 import { getTransitionStateAnchorMolfile } from "@/api";
-import { loadChemRenderer } from "@/chem/useChemRenderer";
+import { loadChemRenderer, RendererError } from "@/chem/useChemRenderer";
 
 type Anchor = "negative" | "center" | "positive";
 
@@ -42,7 +43,7 @@ const host = ref<HTMLElement | null>(null);
 const canvasId = `chemdoodle-ts-mode-${useId()}`;
 const canvasGeneration = ref(0);
 const loading = ref(true);
-const error = ref("");
+const error = useMessage("");
 const recovering = ref(false);
 const recoveryCount = ref(0);
 const currentFrame = ref(0);
@@ -156,7 +157,7 @@ function copyWithCoordinates(
 ): ChemDoodleMoleculeModel {
   const molecule = ChemDoodle.readMOL(molfile, 1);
   if (!molecule || molecule.atoms.length !== center.atoms.length || molecule.atoms.length !== endpoint.atoms.length) {
-    throw new Error("TS mode anchors have incompatible atom order");
+    throw new RendererError("anchorOrderMismatch");
   }
   molecule.atoms.forEach((atom, index) => {
     const centerAtom = center.atoms[index];
@@ -175,7 +176,7 @@ function buildInterpolatedFrames(
   const center = ChemDoodle.readMOL(molfiles.center, 1);
   const negative = ChemDoodle.readMOL(molfiles.negative, 1);
   const positive = ChemDoodle.readMOL(molfiles.positive, 1);
-  if (!center || !negative || !positive) throw new Error("TS mode anchor MOL 无法解析");
+  if (!center || !negative || !positive) throw new RendererError("couldNotParseMolDataForThe");
   const frames: unknown[] = [];
   for (let step = 10; step >= 1; step -= 1) {
     frames.push(copyWithCoordinates(ChemDoodle, molfiles.negative, center, negative, step / 10));
@@ -192,7 +193,7 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
   creatingMovie = true;
   try {
     const ChemDoodle = await loadChemRenderer() as MovieApi;
-    if (!ChemDoodle?.MovieCanvas3D) throw new Error("ChemDoodle MovieCanvas3D 未加载");
+    if (!ChemDoodle?.MovieCanvas3D) throw new RendererError("movieRendererMissing");
     await nextTick();
     if (unmounted || !host.value) return;
     if (!movie) {
@@ -203,10 +204,10 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
         Math.max(210, Math.floor(host.value.clientHeight)),
       );
       const canvas = currentCanvas();
-      if (!canvas) throw new Error("WebGL canvas 创建失败");
+      if (!canvas) throw new RendererError("couldNotCreateTheWebglCanvas");
       const gl = canvas.getContext("webgl")
         ?? canvas.getContext("experimental-webgl") as WebGLRenderingContext | null;
-      if (!gl || gl.isContextLost()) throw new Error("WebGL context 不可用");
+      if (!gl || gl.isContextLost()) throw new RendererError("webglContextUnavailable");
       contextCanvas = canvas;
       contextCanvas.addEventListener("webglcontextlost", handleContextLost);
       configureMovie(movie);
@@ -233,10 +234,10 @@ async function rebuildMovie(frameIndex: number, shouldPlay: boolean): Promise<vo
     error.value = "";
   } catch (caught) {
     discardMovie(true);
-    if (caught instanceof Error && caught.message.includes("未加载")) {
+    if (caught instanceof RendererError && caught.key === "movieRendererMissing") {
       loading.value = false;
       recovering.value = false;
-      error.value = caught.message;
+      error.value = () => caught.message;
     } else {
       scheduleRecovery();
     }
@@ -259,7 +260,7 @@ async function loadMovie(): Promise<void> {
   cachedMolecules = [];
   try {
     const ChemDoodle = await loadChemRenderer() as MovieApi;
-    if (!ChemDoodle?.MovieCanvas3D) throw new Error("ChemDoodle MovieCanvas3D 未加载");
+    if (!ChemDoodle?.MovieCanvas3D) throw new RendererError("movieRendererMissing");
     const [negative, center, positive] = await Promise.all([
       getTransitionStateAnchorMolfile(props.frameId, "negative", props.projectId, controller.signal),
       getTransitionStateAnchorMolfile(props.frameId, "center", props.projectId, controller.signal),
@@ -272,7 +273,7 @@ async function loadMovie(): Promise<void> {
     if (controller.signal.aborted) return;
     loading.value = false;
     recovering.value = false;
-    error.value = caught instanceof Error ? caught.message : "虚频模式加载失败";
+    error.value = () => caught instanceof Error ? caught.message : ui("couldNotLoadTheImaginaryMode");
   }
 }
 
@@ -341,23 +342,23 @@ onBeforeUnmount(() => {
     :style="panelStyle"
   >
     <header>
-      <div><span class="eyebrow">Imaginary mode</span><strong>虚频模式插值</strong></div>
+      <div><span class="eyebrow">{{ ui('modeSection') }}</span><strong>{{ ui('imaginaryModeInterpolation') }}</strong></div>
       <span class="frame-movie-position" aria-live="polite">{{ movieFrameCount ? `mode ${signedModeRatio.toFixed(3)}` : "—" }}</span>
     </header>
     <div ref="host" class="frame-movie-canvas molecule-canvas geometry-canvas-3d">
-      <canvas :id="canvasElementId" :key="canvasElementId" aria-label="虚频模式插值动画" role="img"></canvas>
-      <div v-if="loading" class="molecule-state">{{ recovering ? "正在恢复虚频模式" : "正在生成虚频模式锚点" }}</div>
+      <canvas :id="canvasElementId" :key="canvasElementId" :aria-label="ui('imaginaryModeAnimation')" role="img"></canvas>
+      <div v-if="loading" class="molecule-state">{{ recovering ? ui('restoringImaginaryMode') : ui('generatingImaginaryModeAnchors') }}</div>
       <div v-else-if="error" class="molecule-state is-error">{{ error }}</div>
     </div>
-    <div class="frame-movie-controls" role="group" aria-label="虚频模式控制">
-      <button class="icon-button" type="button" title="负方向起点" aria-label="负方向起点" :disabled="loading || Boolean(error)" @click="showFrame(0)"><ChevronsLeft :size="15" aria-hidden="true" /></button>
-      <button class="icon-button" type="button" title="上一帧" aria-label="上一帧" :disabled="loading || Boolean(error) || currentFrame === 0" @click="showFrame(currentFrame - 1)"><ChevronLeft :size="15" aria-hidden="true" /></button>
-      <button class="icon-button frame-movie-play" type="button" :title="playing ? '暂停动画' : '播放动画'" :aria-label="playing ? '暂停动画' : '播放动画'" :disabled="loading || Boolean(error)" @click="togglePlayback">
+    <div class="frame-movie-controls" role="group" :aria-label="ui('imaginaryModeControls')">
+      <button class="icon-button" type="button" :title="ui('negativeEndpoint')" :aria-label="ui('negativeEndpoint')" :disabled="loading || Boolean(error)" @click="showFrame(0)"><ChevronsLeft :size="15" aria-hidden="true" /></button>
+      <button class="icon-button" type="button" :title="ui('previousFrame')" :aria-label="ui('previousFrame')" :disabled="loading || Boolean(error) || currentFrame === 0" @click="showFrame(currentFrame - 1)"><ChevronLeft :size="15" aria-hidden="true" /></button>
+      <button class="icon-button frame-movie-play" type="button" :title="playing ? ui('pauseAnimation') : ui('playAnimation')" :aria-label="playing ? ui('pauseAnimation') : ui('playAnimation')" :disabled="loading || Boolean(error)" @click="togglePlayback">
         <Pause v-if="playing" :size="15" aria-hidden="true" /><Play v-else :size="15" aria-hidden="true" />
       </button>
-      <button class="icon-button" type="button" title="下一帧" aria-label="下一帧" :disabled="loading || Boolean(error) || currentFrame >= movieFrameCount - 1" @click="showFrame(currentFrame + 1)"><ChevronRight :size="15" aria-hidden="true" /></button>
-      <button class="icon-button" type="button" title="正方向终点" aria-label="正方向终点" :disabled="loading || Boolean(error)" @click="showFrame(movieFrameCount - 1)"><ChevronsRight :size="15" aria-hidden="true" /></button>
-      <label class="frame-movie-slider"><span class="sr-only">虚频模式位置</span><input type="range" min="0" :max="Math.max(0, movieFrameCount - 1)" :value="currentFrame" :disabled="loading || Boolean(error)" @input="seekFrame"></label>
+      <button class="icon-button" type="button" :title="ui('nextFrame')" :aria-label="ui('nextFrame')" :disabled="loading || Boolean(error) || currentFrame >= movieFrameCount - 1" @click="showFrame(currentFrame + 1)"><ChevronRight :size="15" aria-hidden="true" /></button>
+      <button class="icon-button" type="button" :title="ui('positiveEndpoint')" :aria-label="ui('positiveEndpoint')" :disabled="loading || Boolean(error)" @click="showFrame(movieFrameCount - 1)"><ChevronsRight :size="15" aria-hidden="true" /></button>
+      <label class="frame-movie-slider"><span class="sr-only">{{ ui('imaginaryModePosition') }}</span><input type="range" min="0" :max="Math.max(0, movieFrameCount - 1)" :value="currentFrame" :disabled="loading || Boolean(error)" @input="seekFrame"></label>
     </div>
   </section>
 </template>

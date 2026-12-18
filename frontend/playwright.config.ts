@@ -9,6 +9,7 @@ export default defineConfig({
   fullyParallel: false,
   reporter: "line",
   use: {
+    locale: "zh-CN",
     baseURL: externalBaseUrl || "http://127.0.0.1:5173",
     ignoreHTTPSErrors: process.env.PLAYWRIGHT_IGNORE_HTTPS_ERRORS === "true",
     trace: "retain-on-failure",

@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
 import { getTopologyMolfile } from "@/api";
-import { loadChemRenderer } from "@/chem/useChemRenderer";
+import { loadChemRenderer, RendererError } from "@/chem/useChemRenderer";
 
 const props = withDefaults(
   defineProps<{
@@ -13,7 +14,6 @@ const props = withDefaults(
     height?: number;
   }>(),
   {
-    label: "分子结构",
     height: 184,
   },
 );
@@ -21,7 +21,7 @@ const props = withDefaults(
 const host = ref<HTMLElement | null>(null);
 const canvasId = `chemdoodle-molecule-${useId()}`;
 const loading = ref(true);
-const error = ref("");
+const error = useMessage("");
 const formalCharges = ref<number[]>([]);
 const style = computed(() => ({ height: `${props.height}px` }));
 const atomMapStart = computed(() => props.atomMapNumbers?.length ? Math.min(...props.atomMapNumbers) : null);
@@ -95,7 +95,7 @@ async function renderMolecule(): Promise<void> {
       requestController.signal,
     );
     const molecule = ChemDoodle.readMOL(molfile);
-    if (!molecule) throw new Error("molfile 无法解析");
+    if (!molecule) throw new RendererError("couldNotParseTheMolfile");
     const molCharges = readMolCharges(molfile);
     // Only coordinate-bearing atoms from the stored MOL are rendered.
     molecule.atoms.forEach((atom) => {
@@ -111,11 +111,11 @@ async function renderMolecule(): Promise<void> {
     formalCharges.value = [...molCharges.values()];
     if (props.atomMapNumbers?.length) {
       if (molecule.atoms.length !== props.atomMapNumbers.length) {
-        throw new Error("atom map 数量与拓扑原子数不一致");
+        throw new RendererError("theAtomMapCountDiffersFromThe");
       }
       molecule.atoms.forEach((atom, index) => {
         const mapNumber = props.atomMapNumbers?.[index];
-        if (!mapNumber || mapNumber < 1) throw new Error("atom map 必须从 1 开始");
+        if (!mapNumber || mapNumber < 1) throw new RendererError("atomMapNumbersMustStartAt");
         atom.altLabel = mappedAtomLabel(atom, mapNumber);
       });
     }
@@ -125,7 +125,7 @@ async function renderMolecule(): Promise<void> {
   } catch (caught) {
     if (caught instanceof DOMException && caught.name === "AbortError") return;
     loading.value = false;
-    error.value = caught instanceof Error ? caught.message : "结构绘制失败";
+    error.value = () => caught instanceof Error ? caught.message : ui("couldNotRenderTheStructure");
   }
 }
 
@@ -159,8 +159,8 @@ onBeforeUnmount(() => {
     :data-atom-map-start="atomMapStart"
     :data-formal-charges="formalChargeSummary || undefined"
   >
-    <canvas :id="canvasId" :aria-label="label" role="img"></canvas>
-    <div v-if="loading" class="molecule-state">正在绘制</div>
+    <canvas :id="canvasId" :aria-label="label ?? ui('molecularStructure')" role="img"></canvas>
+    <div v-if="loading" class="molecule-state">{{ ui('rendering') }}</div>
     <div v-else-if="error" class="molecule-state is-error">{{ error }}</div>
   </div>
 </template>

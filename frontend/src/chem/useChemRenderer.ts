@@ -1,3 +1,21 @@
+import { ui, type UiKey } from "@/i18n";
+
+// Recovery decisions use the error key, independent of the display language.
+export class RendererError extends Error {
+  readonly key: UiKey;
+  private readonly values: unknown[];
+
+  constructor(key: UiKey, ...values: unknown[]) {
+    super();
+    this.key = key;
+    this.values = values;
+  }
+
+  override get message(): string {
+    return ui(this.key, ...this.values);
+  }
+}
+
 const CORE_SCRIPT = "/vendor/chemdoodle/ChemDoodleWeb.js";
 const GLOBAL_BRIDGE_SCRIPT = "/vendor/ChemDoodleWeb-global.js";
 const CORE_STYLESHEET = "/vendor/chemdoodle/ChemDoodleWeb.css";
@@ -78,7 +96,7 @@ function loadScript(source: string, marker: string): Promise<void> {
     };
     const failed = (): void => {
       script.remove();
-      reject(new Error(`ChemDoodle resource failed to load: ${source}`));
+      reject(new RendererError("rendererResourceFailed", source));
     };
     script.addEventListener("load", loaded, { once: true });
     script.addEventListener("error", failed, { once: true });
@@ -101,7 +119,7 @@ export function loadChemRenderer(): Promise<ChemDoodleApi> {
   rendererPromise = loadScript(CORE_SCRIPT, "core")
     .then(() => loadScript(GLOBAL_BRIDGE_SCRIPT, "global-bridge"))
     .then(() => {
-      if (!window.ChemDoodle) throw new Error("ChemDoodle global bridge did not initialize");
+      if (!window.ChemDoodle) throw new RendererError("rendererInitFailed");
       ensureDesktopMonitorBridge(window.ChemDoodle);
       return window.ChemDoodle;
     })

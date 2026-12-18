@@ -1,3 +1,4 @@
+import { ui } from "./i18n.ts";
 import type { ArtifactSummary, CalculationFrameSummary, ParseRevisionSummary, TransitionStateInferenceSummary } from "./types";
 
 export interface ParseDiagnostic {
@@ -39,7 +40,7 @@ export function collectParseDiagnostics(
   }
   for (const inference of inferences) {
     if (inference.status !== "failed" || inference.parse_revision_id !== revision?.id) continue;
-    records.push({ code: inference.error_code || "ts_inference_failed", message: inference.error_message || "过渡态推导失败",
+    records.push({ code: inference.error_code || "ts_inference_failed", message: inference.error_message || ui("transitionStateInferenceFailed"),
       stage: "inference", severity: "error", file_frame_index: inference.file_frame_index,
       calculation_frame_id: inference.calculation_frame_id, metadata: decode(inference.error_metadata_json, {}) });
   }
@@ -53,7 +54,7 @@ export function collectParseDiagnostics(
     const metadata = record(item.metadata) ?? {};
     const frameIndex = index(item.file_frame_index) ?? index(metadata.file_frame_index);
     const code = text(item.code) || text(item.error_type) || "parse_diagnostic";
-    const message = text(item.message) || text(item.reason) || "解析器未提供说明，请展开原始诊断。";
+    const message = text(item.message) || text(item.reason) || ui("theParserGaveNoDetailsExpandThe");
     const key = JSON.stringify([code, message, frameIndex, index(item.segment_index)]);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -69,6 +70,6 @@ export function collectParseDiagnostics(
 }
 
 export function diagnosticStage(stage: string): string {
-  return ({ file: "文件处理", parsing: "文件解析", conversion: "帧转换", topology_normalization: "拓扑规范化",
-    inference: "TS 推导 / 入库", persistence: "帧入库", source: "源文件" } as Record<string, string>)[stage] ?? stage;
+  return ({ file: ui("fileProcessing"), parsing: ui("fileParsing"), conversion: ui("frameConversion"), topology_normalization: ui("topologyNormalization"),
+    inference: ui("tsInferenceStorage"), persistence: ui("frameStorage"), source: ui("sourceFile") } as Record<string, string>)[stage] ?? stage;
 }

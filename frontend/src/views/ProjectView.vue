@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui, currentLocale, useMessage } from "@/i18n";
 import { Check, Copy, MailPlus, RefreshCw, Search, UserPlus, X } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
@@ -17,10 +18,10 @@ const project = computed(() => session.projectAccess(projectId.value ?? ""));
 const enabled = computed(() => projectId.value !== null && project.value !== null);
 const isMembersRoute = computed(() => route.name === "project-members");
 const canManage = computed(() => project.value?.permissions.includes("project:manage") ?? false);
-const formError = ref<string | null>(null);
+const formError = useMessage(null);
 const inviteForm = ref({ email: "", role: "viewer", expires_in_days: 7 });
 const createdInviteUrl = ref<string | null>(null);
-const copyMessage = ref<string | null>(null);
+const copyMessage = useMessage(null);
 const memberRole = ref<Record<string, string>>({});
 const showAddMember = ref(false);
 const memberSearch = ref("");
@@ -64,12 +65,12 @@ function invalidateMembers(): Promise<void> {
 const roleMutation = useMutation({
   mutationFn: ({ userId, role }: { userId: string; role: string }) => api.updateProjectMember(projectId.value ?? "", userId, role),
   onSuccess: invalidateMembers,
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "成员角色更新失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotUpdateMemberRole"); },
 });
 const removeMutation = useMutation({
   mutationFn: (userId: string) => api.removeProjectMember(projectId.value ?? "", userId),
   onSuccess: invalidateMembers,
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "成员移除失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotRemoveMember"); },
 });
 const inviteMutation = useMutation({
   mutationFn: () => api.createProjectInvitation(projectId.value ?? "", inviteForm.value),
@@ -78,26 +79,26 @@ const inviteMutation = useMutation({
     copyMessage.value = null;
     inviteForm.value = { email: "", role: "viewer", expires_in_days: 7 };
     formError.value = result?.delivery_status === "failed"
-      ? (result.delivery_error ?? "邀请邮件发送失败，可在邀请记录中重发。")
+      ? (result.delivery_error ?? ui("inviteResendHint"))
       : null;
     await invalidateMembers();
   },
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "邀请创建失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotCreateInvitation"); },
 });
 const revokeInviteMutation = useMutation({
   mutationFn: (invitationId: string) => api.revokeProjectInvitation(projectId.value ?? "", invitationId),
   onSuccess: invalidateMembers,
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "邀请撤销失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotRevokeInvitation"); },
 });
 const resendInviteMutation = useMutation({
   mutationFn: (invitationId: string) => api.resendProjectInvitation(projectId.value ?? "", invitationId),
   onSuccess: async (result) => {
     createdInviteUrl.value = result?.accept_url ?? null;
     copyMessage.value = null;
-    formError.value = result?.delivery_status === "failed" ? (result.delivery_error ?? "邀请邮件发送失败。") : null;
+    formError.value = () => result?.delivery_status === "failed" ? (result.delivery_error ?? ui("invitationDeliveryFailed")) : null;
     await invalidateMembers();
   },
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "邀请重发失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotResendInvitation"); },
 });
 const addMemberMutation = useMutation({
   mutationFn: () => api.addProjectMember(projectId.value ?? "", addMemberForm.value),
@@ -109,7 +110,7 @@ const addMemberMutation = useMutation({
     await invalidateMembers();
     await queryClient.invalidateQueries({ queryKey: ["project-user-directory", projectId.value] });
   },
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "添加成员失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotAddMember"); },
 });
 
 const availableUsers = computed(() => (userDirectory.data.value?.items ?? []).filter((item) => !item.project_role && !item.is_service_account));
@@ -132,7 +133,7 @@ function updateRole(userId: string): void {
 }
 
 function removeMember(userId: string, name: string): void {
-  if (window.confirm(`确定移除成员“${name}”？`)) removeMutation.mutate(userId);
+  if (window.confirm(ui("removeMember", name))) removeMutation.mutate(userId);
 }
 
 function toggleAddMember(): void {
@@ -147,16 +148,16 @@ function addMember(): void {
 }
 
 function roleLabel(role: string | null | undefined): string {
-  return role === "manager" ? "管理员" : role === "contributor" ? "贡献者" : "查看者";
+  return role === "manager" ? ui("administrator") : role === "contributor" ? ui("contributor") : ui("viewer");
 }
 
 function invitationStatus(invitation: { accepted_at: string | null; revoked_at: string | null; expires_at: string; delivery_status: string }): string {
-  if (invitation.accepted_at) return "已接受";
-  if (invitation.revoked_at) return "已撤销";
-  if (new Date(invitation.expires_at) < new Date()) return "已过期";
-  if (invitation.delivery_status === "failed") return "投递失败";
-  if (invitation.delivery_status === "sent") return "邮件已发送";
-  return "待接受";
+  if (invitation.accepted_at) return ui("accepted");
+  if (invitation.revoked_at) return ui("revoked");
+  if (new Date(invitation.expires_at) < new Date()) return ui("expired");
+  if (invitation.delivery_status === "failed") return ui("deliveryFailed");
+  if (invitation.delivery_status === "sent") return ui("emailSent");
+  return ui("awaitingAcceptance");
 }
 
 function invitationClass(invitation: { accepted_at: string | null; revoked_at: string | null; expires_at: string; delivery_status: string }): string {
@@ -172,27 +173,27 @@ async function copyInviteUrl(): Promise<void> {
   // navigator.clipboard only exists in secure contexts (HTTPS/localhost);
   // degrade with a manual-copy hint when served over plain HTTP on a LAN host.
   if (!navigator.clipboard?.writeText) {
-    copyMessage.value = "浏览器不允许自动复制，请手动选择链接。";
+    copyMessage.value = () => ui("linkCopyBlocked");
     return;
   }
   try {
     await navigator.clipboard.writeText(createdInviteUrl.value);
-    copyMessage.value = "邀请链接已复制。";
+    copyMessage.value = () => ui("invitationLinkCopied");
   } catch {
-    copyMessage.value = "浏览器不允许自动复制，请手动选择链接。";
+    copyMessage.value = () => ui("linkCopyBlocked");
   }
 }
 
 const auditLabels: Record<string, string> = {
-  "project.created": "创建项目",
-  "project.updated": "更新项目",
-  "project.member.added": "添加成员",
-  "project.member.role_changed": "修改成员角色",
-  "project.member.removed": "移除成员",
-  "project.invitation.created": "创建邀请",
-  "project.invitation.delivery_failed": "邀请投递失败",
-  "project.invitation.accepted": "接受邀请",
-  "project.invitation.revoked": "撤销邀请",
+  get "project.created"() { return ui("createProject"); },
+  get "project.updated"() { return ui("updateProject"); },
+  get "project.member.added"() { return ui("addMember"); },
+  get "project.member.role_changed"() { return ui("changeMemberRole"); },
+  get "project.member.removed"() { return ui("removeMemberLabel"); },
+  get "project.invitation.created"() { return ui("createInvitation"); },
+  get "project.invitation.delivery_failed"() { return ui("invitationDeliveryFailedLabel"); },
+  get "project.invitation.accepted"() { return ui("acceptInvitation"); },
+  get "project.invitation.revoked"() { return ui("revokeInvitation"); },
 };
 
 function auditLabel(action: string): string {
@@ -210,64 +211,64 @@ function auditDetail(event: AuditEventView): string {
 <template>
   <main class="project-page" aria-labelledby="project-page-title">
     <section v-if="!project" class="state-page" role="alert">
-      <span class="eyebrow">Access denied</span><h1 id="project-page-title">项目不可访问</h1><p>当前会话没有该项目的访问记录，或项目已被归档。</p><RouterLink class="command-button" :to="{ name: 'projects' }">返回项目</RouterLink>
+      <span class="eyebrow">{{ ui('accessDenied') }}</span><h1 id="project-page-title">{{ ui('projectUnavailable') }}</h1><p>{{ ui('thisSessionHasNoAccessToThe') }}</p><RouterLink class="command-button" :to="{ name: 'projects' }">{{ ui('backToProjects') }}</RouterLink>
     </section>
     <template v-else>
-      <header class="page-heading"><span class="eyebrow">{{ project.organization_name }}</span><h1 id="project-page-title">{{ project.project_name }}</h1><p>{{ project.project_slug }} · {{ project.is_public ? "公开" : "私有" }} · {{ project.project_role || project.organization_role || "只读访问" }}</p></header>
-      <nav class="project-links" aria-label="项目导航"><RouterLink :to="{ name: 'project', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">概览</RouterLink><RouterLink v-if="canManage" :to="{ name: 'project-members', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">成员与邀请</RouterLink></nav>
+      <header class="page-heading"><span class="eyebrow">{{ project.organization_name }}</span><h1 id="project-page-title">{{ project.project_name }}</h1><p>{{ project.project_slug }} · {{ project.is_public ? ui('public') : ui('private') }} · {{ project.project_role || project.organization_role || ui('readOnlyAccess') }}</p></header>
+      <nav class="project-links" :aria-label="ui('projectNavigation')"><RouterLink :to="{ name: 'project', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">{{ ui('overview') }}</RouterLink><RouterLink v-if="canManage" :to="{ name: 'project-members', params: { projectId: project.project_id }, query: { project_id: project.project_id } }">{{ ui('membersAndInvitations') }}</RouterLink></nav>
 
       <template v-if="!isMembersRoute">
         <DatabaseTotals :project-id="project.project_id" overview />
-        <section class="project-permissions"><header class="section-heading"><div><span class="eyebrow">Capabilities</span><h2>当前权限</h2></div></header><div class="permission-list"><span v-for="permission in project.permissions" :key="permission">{{ permission }}</span></div></section>
+        <section class="project-permissions"><header class="section-heading"><div><span class="eyebrow">{{ ui('capabilities') }}</span><h2>{{ ui('currentPermissions') }}</h2></div></header><div class="permission-list"><span v-for="permission in project.permissions" :key="permission">{{ permission }}</span></div></section>
       </template>
 
       <template v-else-if="!canManage">
-        <section class="state-page project-blocked"><h2>没有成员管理权限</h2><p>成员和邀请只对项目 manager 或组织 admin/owner 开放。</p></section>
+        <section class="state-page project-blocked"><h2>{{ ui('noPermissionToManageMembers') }}</h2><p>{{ ui('memberPermissions') }}</p></section>
       </template>
       <template v-else>
         <p v-if="formError" class="error-text" role="alert">{{ formError }}</p>
         <section class="management-form invite-form-panel">
-          <div class="form-panel-heading"><div><span class="eyebrow">Invite</span><h2>邀请新成员</h2><p>受邀者登录后可通过一次性链接加入此项目。</p></div><MailPlus :size="20" aria-hidden="true" /></div>
+          <div class="form-panel-heading"><div><span class="eyebrow">{{ ui('inviteSection') }}</span><h2>{{ ui('inviteAMember') }}</h2><p>{{ ui('inviteesCanSignInAndUseA') }}</p></div><MailPlus :size="20" aria-hidden="true" /></div>
           <form class="form-grid" @submit.prevent="inviteMutation.mutate()">
-            <label>邮箱<input v-model="inviteForm.email" type="email" required placeholder="name@example.com" /></label>
-            <label>角色<select v-model="inviteForm.role"><option value="viewer">查看者</option><option value="contributor">贡献者</option><option value="manager">管理员</option></select></label>
-            <label>有效期（天）<input v-model.number="inviteForm.expires_in_days" type="number" min="1" max="30" required /></label>
-            <button class="command-button" type="submit" :disabled="inviteMutation.isPending.value"><MailPlus :size="15" aria-hidden="true" />{{ inviteMutation.isPending.value ? "生成中…" : "生成邀请链接" }}</button>
+            <label>{{ ui('email') }}<input v-model="inviteForm.email" type="email" required placeholder="name@example.com" /></label>
+            <label>{{ ui('role') }}<select v-model="inviteForm.role"><option value="viewer">{{ ui('viewer') }}</option><option value="contributor">{{ ui('contributor') }}</option><option value="manager">{{ ui('administrator') }}</option></select></label>
+            <label>{{ ui('validForDays') }}<input v-model.number="inviteForm.expires_in_days" type="number" min="1" max="30" required /></label>
+            <button class="command-button" type="submit" :disabled="inviteMutation.isPending.value"><MailPlus :size="15" aria-hidden="true" />{{ inviteMutation.isPending.value ? ui('generating') : ui('generateInvitationLink') }}</button>
           </form>
           <div v-if="createdInviteUrl" class="invite-result">
-            <strong>邀请链接已生成</strong>
-            <div class="invite-link-row"><code>{{ createdInviteUrl }}</code><button class="icon-button" type="button" title="复制邀请链接" aria-label="复制邀请链接" @click="copyInviteUrl"><Check v-if="copyMessage === '邀请链接已复制。'" :size="15" aria-hidden="true" /><Copy v-else :size="15" aria-hidden="true" /></button></div>
+            <strong>{{ ui('invitationLinkCreated') }}</strong>
+            <div class="invite-link-row"><code>{{ createdInviteUrl }}</code><button class="icon-button" type="button" :title="ui('copyInvitationLink')" :aria-label="ui('copyInvitationLink')" @click="copyInviteUrl"><Check v-if="copyMessage === ui('invitationLinkCopied')" :size="15" aria-hidden="true" /><Copy v-else :size="15" aria-hidden="true" /></button></div>
             <p v-if="copyMessage" class="success-text">{{ copyMessage }}</p>
           </div>
         </section>
 
         <section class="management-section">
-          <header class="section-heading"><div><span class="eyebrow">Members</span><h2>项目成员</h2></div><div class="section-heading-actions"><span>{{ members.data.value?.length ?? "—" }} 人</span><button class="text-button" type="button" @click="toggleAddMember"><X v-if="showAddMember" :size="14" aria-hidden="true" /><UserPlus v-else :size="14" aria-hidden="true" />{{ showAddMember ? "取消添加" : "添加已有用户" }}</button></div></header>
+          <header class="section-heading"><div><span class="eyebrow">{{ ui('membersSection') }}</span><h2>{{ ui('projectMembers') }}</h2></div><div class="section-heading-actions"><span>{{ ui('members', members.data.value?.length ?? "—") }}</span><button class="text-button" type="button" @click="toggleAddMember"><X v-if="showAddMember" :size="14" aria-hidden="true" /><UserPlus v-else :size="14" aria-hidden="true" />{{ showAddMember ? ui('cancelAdding') : ui('addExistingUser') }}</button></div></header>
           <div v-if="showAddMember" class="add-member-panel">
-            <div class="add-member-search"><Search :size="15" aria-hidden="true" /><label for="member-directory-search">搜索已登录用户</label><input id="member-directory-search" v-model="memberSearch" type="search" placeholder="姓名或邮箱" /></div>
-            <div v-if="userDirectory.isLoading.value" class="muted-text">正在查找用户…</div>
-            <div v-else-if="userDirectory.error.value" class="error-text" role="alert">用户目录暂时不可用，请稍后重试。</div>
-            <div v-else-if="!availableUsers.length" class="muted-text">没有找到可添加的用户。已是成员的用户不会重复显示。</div>
+            <div class="add-member-search"><Search :size="15" aria-hidden="true" /><label for="member-directory-search">{{ ui('searchUsersWhoHaveSignedIn') }}</label><input id="member-directory-search" v-model="memberSearch" type="search" :placeholder="ui('nameOrEmail')" /></div>
+            <div v-if="userDirectory.isLoading.value" class="muted-text">{{ ui('findingUsers') }}</div>
+            <div v-else-if="userDirectory.error.value" class="error-text" role="alert">{{ ui('userDirectoryError') }}</div>
+            <div v-else-if="!availableUsers.length" class="muted-text">{{ ui('noEligibleUsers') }}</div>
             <form v-else class="add-member-controls" @submit.prevent="addMember">
-              <label for="project-member-user">用户<select id="project-member-user" v-model="addMemberForm.user_id" aria-label="添加成员用户" required><option value="" disabled>选择用户</option><option v-for="item in availableUsers" :key="item.id" :value="item.id">{{ item.display_name }}{{ item.primary_email ? ` · ${item.primary_email}` : "" }}</option></select></label>
-              <label>角色<select v-model="addMemberForm.role"><option value="viewer">查看者</option><option value="contributor">贡献者</option><option value="manager">管理员</option></select></label>
-              <button class="command-button" type="submit" :disabled="addMemberMutation.isPending.value || !addMemberForm.user_id"><UserPlus :size="15" aria-hidden="true" />{{ addMemberMutation.isPending.value ? "添加中…" : "添加成员" }}</button>
+              <label for="project-member-user">{{ ui('user') }}<select id="project-member-user" v-model="addMemberForm.user_id" :aria-label="ui('userToAdd')" required><option value="" disabled>{{ ui('selectUser') }}</option><option v-for="item in availableUsers" :key="item.id" :value="item.id">{{ item.display_name }}{{ item.primary_email ? ` · ${item.primary_email}` : "" }}</option></select></label>
+              <label>{{ ui('role') }}<select v-model="addMemberForm.role"><option value="viewer">{{ ui('viewer') }}</option><option value="contributor">{{ ui('contributor') }}</option><option value="manager">{{ ui('administrator') }}</option></select></label>
+              <button class="command-button" type="submit" :disabled="addMemberMutation.isPending.value || !addMemberForm.user_id"><UserPlus :size="15" aria-hidden="true" />{{ addMemberMutation.isPending.value ? ui('adding') : ui('addMember') }}</button>
             </form>
           </div>
-          <div v-if="members.isLoading.value" class="muted-text">正在加载成员…</div>
-          <div v-else-if="members.error.value" class="error-text" role="alert">成员列表暂时不可用，请刷新重试。</div>
-          <div v-else-if="!(members.data.value ?? []).length" class="muted-text">暂无项目成员。</div>
-          <div v-else class="data-table"><div v-for="member in members.data.value ?? []" :key="member.user_id" class="data-row"><div><strong>{{ member.display_name }}</strong><small>{{ member.primary_email || "未提供邮箱" }} · {{ roleLabel(member.role) }}</small></div><select v-model="memberRole[member.user_id]" :aria-label="`${member.display_name} 的角色`" @change="updateRole(member.user_id)"><option value="viewer">查看者</option><option value="contributor">贡献者</option><option value="manager">管理员</option></select><button class="text-button danger" type="button" :disabled="removeMutation.isPending.value" @click="removeMember(member.user_id, member.display_name)">移除</button></div></div>
+          <div v-if="members.isLoading.value" class="muted-text">{{ ui('loadingMembers') }}</div>
+          <div v-else-if="members.error.value" class="error-text" role="alert">{{ ui('membersLoadError') }}</div>
+          <div v-else-if="!(members.data.value ?? []).length" class="muted-text">{{ ui('noProjectMembersYet') }}</div>
+          <div v-else class="data-table"><div v-for="member in members.data.value ?? []" :key="member.user_id" class="data-row"><div><strong>{{ member.display_name }}</strong><small>{{ member.primary_email || ui('emailUnavailable') }} · {{ roleLabel(member.role) }}</small></div><select v-model="memberRole[member.user_id]" :aria-label="ui('roleFor', member.display_name)" @change="updateRole(member.user_id)"><option value="viewer">{{ ui('viewer') }}</option><option value="contributor">{{ ui('contributor') }}</option><option value="manager">{{ ui('administrator') }}</option></select><button class="text-button danger" type="button" :disabled="removeMutation.isPending.value" @click="removeMember(member.user_id, member.display_name)">{{ ui('remove') }}</button></div></div>
         </section>
 
         <section class="management-section">
-          <header class="section-heading"><div><span class="eyebrow">Invitations</span><h2>邀请记录</h2></div><label class="compact-filter"><span class="sr-only">邀请状态</span><select v-model="invitationFilter" aria-label="邀请状态"><option value="all">全部状态</option><option value="active">待接受</option><option value="failed">投递失败</option><option value="expired">已过期</option><option value="accepted">已接受</option><option value="revoked">已撤销</option></select></label></header>
-          <div v-if="invitations.isLoading.value" class="muted-text">正在加载邀请记录…</div>
-          <div v-else-if="invitations.error.value" class="error-text" role="alert">邀请记录暂时不可用，请刷新重试。</div>
-          <div v-else-if="!visibleInvitations.length" class="muted-text">当前筛选下没有邀请记录。</div>
-          <div v-else class="data-table"><div v-for="invitation in visibleInvitations" :key="invitation.id" class="data-row"><div><strong>{{ invitation.email }}</strong><small>{{ roleLabel(invitation.role) }} · 截止 {{ new Date(invitation.expires_at).toLocaleDateString() }} · {{ invitation.delivery_error || "" }}</small></div><span :class="invitationClass(invitation)">{{ invitationStatus(invitation) }}</span><template v-if="!invitation.accepted_at && !invitation.revoked_at"><button v-if="invitation.delivery_status === 'failed' || new Date(invitation.expires_at) < new Date()" class="text-button" type="button" :disabled="resendInviteMutation.isPending.value" @click="resendInviteMutation.mutate(invitation.id)"><RefreshCw :size="14" aria-hidden="true" />重发</button><button class="text-button danger" type="button" :disabled="revokeInviteMutation.isPending.value" @click="revokeInviteMutation.mutate(invitation.id)">撤销</button></template></div></div>
+          <header class="section-heading"><div><span class="eyebrow">{{ ui('invitationSection') }}</span><h2>{{ ui('invitationHistory') }}</h2></div><label class="compact-filter"><span class="sr-only">{{ ui('invitationStatus') }}</span><select v-model="invitationFilter" :aria-label="ui('invitationStatus')"><option value="all">{{ ui('allStatuses') }}</option><option value="active">{{ ui('awaitingAcceptance') }}</option><option value="failed">{{ ui('deliveryFailed') }}</option><option value="expired">{{ ui('expired') }}</option><option value="accepted">{{ ui('accepted') }}</option><option value="revoked">{{ ui('revoked') }}</option></select></label></header>
+          <div v-if="invitations.isLoading.value" class="muted-text">{{ ui('loadingInvitations') }}</div>
+          <div v-else-if="invitations.error.value" class="error-text" role="alert">{{ ui('invitationsLoadError') }}</div>
+          <div v-else-if="!visibleInvitations.length" class="muted-text">{{ ui('noMatchingInvitations') }}</div>
+          <div v-else class="data-table"><div v-for="invitation in visibleInvitations" :key="invitation.id" class="data-row"><div><strong>{{ invitation.email }}</strong><small>{{ ui('invitationSummary', roleLabel(invitation.role), new Date(invitation.expires_at).toLocaleDateString(currentLocale()), invitation.delivery_error || "") }}</small></div><span :class="invitationClass(invitation)">{{ invitationStatus(invitation) }}</span><template v-if="!invitation.accepted_at && !invitation.revoked_at"><button v-if="invitation.delivery_status === 'failed' || new Date(invitation.expires_at) < new Date()" class="text-button" type="button" :disabled="resendInviteMutation.isPending.value" @click="resendInviteMutation.mutate(invitation.id)"><RefreshCw :size="14" aria-hidden="true" />{{ ui('resend') }}</button><button class="text-button danger" type="button" :disabled="revokeInviteMutation.isPending.value" @click="revokeInviteMutation.mutate(invitation.id)">{{ ui('revoke') }}</button></template></div></div>
         </section>
-        <section class="management-section"><header class="section-heading"><div><span class="eyebrow">Audit</span><h2>项目审计</h2></div><span>{{ audit.data.value?.length ?? "—" }} 条记录</span></header><div v-if="audit.isLoading.value" class="muted-text">正在加载审计记录…</div><div v-else-if="!(audit.data.value ?? []).length" class="muted-text">暂无项目审计记录。</div><div v-else class="audit-list"><div v-for="event in audit.data.value" :key="event.id"><div><strong>{{ auditLabel(event.action) }}</strong><small>{{ auditDetail(event) }}</small></div><span>{{ event.created_at ? new Date(event.created_at).toLocaleString() : "" }}</span></div></div></section>
+        <section class="management-section"><header class="section-heading"><div><span class="eyebrow">{{ ui('auditSection') }}</span><h2>{{ ui('projectActivity') }}</h2></div><span>{{ ui('records', audit.data.value?.length ?? "—") }}</span></header><div v-if="audit.isLoading.value" class="muted-text">{{ ui('loadingActivity') }}</div><div v-else-if="!(audit.data.value ?? []).length" class="muted-text">{{ ui('noProjectActivityYet') }}</div><div v-else class="audit-list"><div v-for="event in audit.data.value" :key="event.id"><div><strong>{{ auditLabel(event.action) }}</strong><small>{{ auditDetail(event) }}</small></div><span>{{ event.created_at ? new Date(event.created_at).toLocaleString(currentLocale()) : "" }}</span></div></div></section>
       </template>
     </template>
   </main>

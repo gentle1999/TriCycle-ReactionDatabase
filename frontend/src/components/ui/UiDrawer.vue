@@ -13,7 +13,6 @@ const props = withDefaults(defineProps<{
   closeLabel?: string;
   widthClass?: string;
 }>(), {
-  eyebrow: "Details",
   titleId: "ui-drawer-title",
   closeLabel: undefined,
   widthClass: "",
@@ -47,7 +46,7 @@ onBeforeUnmount(() => {
     <Transition name="drawer-panel">
       <aside v-if="open" class="detail-drawer" :class="widthClass" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="drawer-header">
-          <div><span class="eyebrow">{{ eyebrow }}</span><h2 :id="titleId">{{ title }}</h2></div>
+          <div><span class="eyebrow">{{ eyebrow ?? t("ui.details") }}</span><h2 :id="titleId">{{ title }}</h2></div>
           <div class="drawer-actions">
             <slot name="actions" />
             <UiIconButton :label="resolvedCloseLabel" @click="emit('close')">

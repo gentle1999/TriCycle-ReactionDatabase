@@ -1,8 +1,9 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from "vue";
 
 import { getGeometryMolfile } from "@/api";
-import { loadChemRenderer } from "@/chem/useChemRenderer";
+import { loadChemRenderer, RendererError } from "@/chem/useChemRenderer";
 
 const props = withDefaults(
   defineProps<{
@@ -12,7 +13,6 @@ const props = withDefaults(
     height?: number;
   }>(),
   {
-    label: "三维分子构象",
     height: 240,
   },
 );
@@ -21,7 +21,7 @@ const host = ref<HTMLElement | null>(null);
 const canvasId = `chemdoodle-geometry-${useId()}`;
 const canvasGeneration = ref(0);
 const loading = ref(true);
-const error = ref("");
+const error = useMessage("");
 const recovering = ref(false);
 const recoveryCount = ref(0);
 const style = computed(() => ({ height: `${props.height}px` }));
@@ -127,10 +127,10 @@ async function ensureViewer(): Promise<void> {
     );
     viewer = nextViewer;
     const canvas = currentCanvas();
-    if (!canvas) throw new Error("WebGL canvas 创建失败");
+    if (!canvas) throw new RendererError("couldNotCreateTheWebglCanvas");
     const gl = canvas.getContext("webgl")
       ?? canvas.getContext("experimental-webgl") as WebGLRenderingContext | null;
-    if (!gl || gl.isContextLost()) throw new Error("WebGL context 不可用");
+    if (!gl || gl.isContextLost()) throw new RendererError("webglContextUnavailable");
 
     contextCanvas = canvas;
     contextCanvas.addEventListener("webglcontextlost", handleContextLost);
@@ -142,10 +142,10 @@ async function ensureViewer(): Promise<void> {
     error.value = "";
   } catch (caught) {
     discardViewer(true);
-    if (caught instanceof Error && caught.message === "ChemDoodle 未加载") {
+    if (caught instanceof RendererError && caught.key === "rendererInitFailed") {
       recovering.value = false;
       loading.value = false;
-      error.value = caught.message;
+      error.value = () => caught.message;
     } else {
       scheduleRecovery();
     }
@@ -171,7 +171,7 @@ async function renderGeometry(): Promise<void> {
     const molfile = await getGeometryMolfile(props.geometryId, props.projectId, requestController.signal);
     // ChemDoodle otherwise applies its 20 px 2D bond-length multiplier to MOL coordinates.
     const molecule = ChemDoodle.readMOL(molfile, 1);
-    if (!molecule) throw new Error("MOL 无法解析");
+    if (!molecule) throw new RendererError("couldNotParseMolData");
     currentMolecule = molecule;
     if (viewer) {
       resizeViewer();
@@ -183,7 +183,7 @@ async function renderGeometry(): Promise<void> {
     if (caught instanceof DOMException && caught.name === "AbortError") return;
     recovering.value = false;
     loading.value = false;
-    error.value = caught instanceof Error ? caught.message : "三维构象绘制失败";
+    error.value = () => caught instanceof Error ? caught.message : ui("couldNotRenderTheDGeometry");
   }
 }
 
@@ -228,8 +228,8 @@ onBeforeUnmount(() => {
     :data-webgl-recovery-count="recoveryCount"
     :style="style"
   >
-    <canvas :id="canvasElementId" :key="canvasElementId" :aria-label="label" role="img"></canvas>
-    <div v-if="loading" class="molecule-state">{{ recovering ? "正在恢复三维构象" : "正在绘制三维构象" }}</div>
+    <canvas :id="canvasElementId" :key="canvasElementId" :aria-label="label ?? ui('molecularGeometry3D')" role="img"></canvas>
+    <div v-if="loading" class="molecule-state">{{ recovering ? ui('restoringDGeometry') : ui('renderingDGeometry') }}</div>
     <div v-else-if="error" class="molecule-state is-error">{{ error }}</div>
   </div>
 </template>

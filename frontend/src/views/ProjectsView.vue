@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui, currentLocale, useMessage } from "@/i18n";
 import { ArchiveRestore, Building2, FolderPlus, Search, X } from "@lucide/vue";
 import { computed, ref } from "vue";
 import { RouterLink, useRoute } from "vue-router";
@@ -16,7 +17,7 @@ const includeArchived = ref(false);
 const searchQuery = ref("");
 const selectedOrganizationId = ref(typeof route.query.organization_id === "string" ? route.query.organization_id : "all");
 const showCreate = ref(route.query.create === "true");
-const formError = ref<string | null>(null);
+const formError = useMessage(null);
 const createForm = ref({ organization_id: selectedOrganizationId.value === "all" ? "" : selectedOrganizationId.value, slug: "", name: "", is_public: false });
 const editingId = ref<string | null>(null);
 const editForm = ref({ slug: "", name: "", is_public: false });
@@ -95,13 +96,13 @@ const createMutation = useMutation({
     formError.value = null;
     await invalidate();
   },
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "项目创建失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotCreateProject"); },
 });
 
 const updateMutation = useMutation({
   mutationFn: ({ id, body }: { id: string; body: { slug?: string; name?: string; status?: string; is_public?: boolean } }) => api.updateProject(id, body),
   onSuccess: async () => { editingId.value = null; formError.value = null; await invalidate(); },
-  onError: (error) => { formError.value = error instanceof ApiError ? error.message : "项目更新失败。"; },
+  onError: (error) => { formError.value = () => error instanceof ApiError ? error.message : ui("couldNotUpdateProject"); },
 });
 
 function beginEdit(project: ProjectView): void {
@@ -115,7 +116,7 @@ function canManage(project: ProjectView): boolean {
 }
 
 async function archive(project: ProjectView): Promise<void> {
-  if (!window.confirm(`确定归档项目“${project.name}”？归档后默认不会出现在工作区。`)) return;
+  if (!window.confirm(ui("archiveProjectPrompt", project.name))) return;
   await updateMutation.mutateAsync({ id: project.id, body: { status: "archived" } });
 }
 
@@ -150,103 +151,103 @@ function clearFilters(): void {
 
 function projectRoleLabel(project: ProjectView): string {
   const role = project.role || project.organization_role;
-  return role === "owner" ? "组织所有者" : role === "admin" ? "组织管理员" : role === "manager" ? "项目管理员" : role === "contributor" ? "贡献者" : "查看者";
+  return role === "owner" ? ui("organizationOwner") : role === "admin" ? ui("organizationAdministrator") : role === "manager" ? ui("projectManager") : role === "contributor" ? ui("contributor") : ui("viewer");
 }
 </script>
 
 <template>
   <main class="projects-page" aria-labelledby="projects-page-title">
     <header class="page-heading">
-      <span class="eyebrow">Projects</span>
-      <h1 id="projects-page-title">项目</h1>
-      <p>项目是数据访问和成员权限的边界。所有写操作都会在服务端再次校验权限。</p>
+      <span class="eyebrow">{{ ui('projectsSection') }}</span>
+      <h1 id="projects-page-title">{{ ui('projects') }}</h1>
+      <p>{{ ui('projectsIntro') }}</p>
     </header>
 
     <section v-if="accessStatus" class="state-page access-state" role="alert">
       <span class="eyebrow">HTTP {{ accessStatus }}</span>
-      <h2>{{ accessStatus === 401 ? "登录状态已失效" : "没有项目访问权限" }}</h2>
-      <p>{{ accessStatus === 401 ? "请重新登录后继续访问项目管理。" : "当前账户没有访问该项目或执行该操作的权限。" }}</p>
-      <RouterLink v-if="accessStatus === 401" class="command-button" :to="{ name: 'login', query: { redirect: route.fullPath } }">重新登录</RouterLink>
-      <RouterLink v-else class="command-button" :to="{ name: 'projects' }">返回项目列表</RouterLink>
+      <h2>{{ accessStatus === 401 ? ui('sessionExpired') : ui('noProjectAccess') }}</h2>
+      <p>{{ accessStatus === 401 ? ui('signInAgainToManageProjects') : ui('projectAccessDenied') }}</p>
+      <RouterLink v-if="accessStatus === 401" class="command-button" :to="{ name: 'login', query: { redirect: route.fullPath } }">{{ ui('signInAgain') }}</RouterLink>
+      <RouterLink v-else class="command-button" :to="{ name: 'projects' }">{{ ui('backToProjectsLabel') }}</RouterLink>
     </section>
 
-    <section v-if="!accessStatus" class="management-toolbar" aria-label="项目操作">
+    <section v-if="!accessStatus" class="management-toolbar" :aria-label="ui('projectActions')">
       <div class="management-toolbar-main">
         <label class="management-search">
           <Search :size="15" aria-hidden="true" />
-          <span class="sr-only">筛选项目</span>
-          <input v-model="searchQuery" type="search" placeholder="搜索项目、标识或组织" />
+          <span class="sr-only">{{ ui('filterProjects') }}</span>
+          <input v-model="searchQuery" type="search" :placeholder="ui('searchProjectsIdsOrOrganizations')" />
         </label>
         <label class="management-filter">
           <Building2 :size="15" aria-hidden="true" />
-          <span class="sr-only">按组织筛选</span>
-          <select v-model="selectedOrganizationId" aria-label="按组织筛选">
-            <option value="all">全部组织</option>
+          <span class="sr-only">{{ ui('filterByOrganization') }}</span>
+          <select v-model="selectedOrganizationId" :aria-label="ui('filterByOrganization')">
+            <option value="all">{{ ui('allOrganizations') }}</option>
             <option v-for="organization in allOrganizations" :key="organization.id" :value="organization.id">{{ organization.name }}</option>
           </select>
         </label>
       </div>
       <div class="management-toolbar-actions">
-        <label class="toggle-field"><input v-model="includeArchived" type="checkbox" /> 显示已归档</label>
-        <button v-if="canCreate" class="command-button" type="button" @click="toggleProjectForm"><FolderPlus :size="15" aria-hidden="true" />{{ showCreate ? "取消创建项目" : "新建项目" }}</button>
-        <span v-else-if="organizationQuery.isLoading.value" class="muted-text">正在加载组织…</span>
-        <span v-else-if="allOrganizations.length" class="muted-text">只有组织 owner/admin 可以创建项目</span>
+        <label class="toggle-field"><input v-model="includeArchived" type="checkbox" /> {{ ui('showArchived') }}</label>
+        <button v-if="canCreate" class="command-button" type="button" @click="toggleProjectForm"><FolderPlus :size="15" aria-hidden="true" />{{ showCreate ? ui('cancelProjectCreation') : ui('newProject') }}</button>
+        <span v-else-if="organizationQuery.isLoading.value" class="muted-text">{{ ui('loadingOrganizations') }}</span>
+        <span v-else-if="allOrganizations.length" class="muted-text">{{ ui('projectCreationPermission') }}</span>
       </div>
     </section>
 
-    <section v-if="!accessStatus" class="management-summary" aria-label="项目管理摘要">
-      <div><span>组织</span><strong>{{ allOrganizations.length }}</strong></div>
-      <div><span>活跃项目</span><strong>{{ activeProjectCount }}</strong></div>
-      <div><span>已归档</span><strong>{{ archivedProjectCount }}</strong></div>
-      <p v-if="hasFilters">当前显示 {{ filteredProjects.length }} 个项目<span v-if="searchQuery">，匹配“{{ searchQuery }}”</span></p>
-      <button v-if="hasFilters" class="text-button" type="button" @click="clearFilters"><X :size="14" aria-hidden="true" />清除筛选</button>
+    <section v-if="!accessStatus" class="management-summary" :aria-label="ui('projectSummary')">
+      <div><span>{{ ui('organizations') }}</span><strong>{{ allOrganizations.length }}</strong></div>
+      <div><span>{{ ui('activeProjects') }}</span><strong>{{ activeProjectCount }}</strong></div>
+      <div><span>{{ ui('archived') }}</span><strong>{{ archivedProjectCount }}</strong></div>
+      <p v-if="hasFilters">{{ ui('showingProjects', filteredProjects.length) }}<span v-if="searchQuery">{{ ui('matching', searchQuery) }}</span></p>
+      <button v-if="hasFilters" class="text-button" type="button" @click="clearFilters"><X :size="14" aria-hidden="true" />{{ ui('clearFilters') }}</button>
     </section>
 
     <form v-if="!accessStatus && showCreate" class="management-form" @submit.prevent="submitCreate">
-      <h2>新建项目</h2>
+      <h2>{{ ui('newProject') }}</h2>
       <div class="form-grid">
-        <label>组织<select v-model="createForm.organization_id" required><option value="" disabled>选择组织</option><option v-for="organization in organizations" :key="organization.id" :value="organization.id">{{ organization.name }}</option></select></label>
-        <label>项目标识<input v-model="createForm.slug" required pattern="[a-z0-9]+(?:-[a-z0-9]+)*" placeholder="project-name" /></label>
-        <label>项目名称<input v-model="createForm.name" required placeholder="项目名称" /></label>
+        <label>{{ ui('organizations') }}<select v-model="createForm.organization_id" required><option value="" disabled>{{ ui('selectOrganization') }}</option><option v-for="organization in organizations" :key="organization.id" :value="organization.id">{{ organization.name }}</option></select></label>
+        <label>{{ ui('projectIdentifier') }}<input v-model="createForm.slug" required pattern="[a-z0-9]+(?:-[a-z0-9]+)*" placeholder="project-name" /></label>
+        <label>{{ ui('projectName') }}<input v-model="createForm.name" required :placeholder="ui('projectName')" /></label>
       </div>
-      <label class="toggle-field"><input v-model="createForm.is_public" type="checkbox" /> 公开项目</label>
-      <small>公开后，任何人都可查看项目记录和文件预览。上传、下载和删除仍需相应权限。</small>
-      <button class="command-button" type="submit" :disabled="createMutation.isPending.value">创建</button>
+      <label class="toggle-field"><input v-model="createForm.is_public" type="checkbox" /> {{ ui('publicProject') }}</label>
+      <small>{{ ui('publicProjectHelp') }}</small>
+      <button class="command-button" type="submit" :disabled="createMutation.isPending.value">{{ ui('create') }}</button>
     </form>
 
     <p v-if="!accessStatus && formError" class="error-text" role="alert">{{ formError }}</p>
-    <section v-if="query.isLoading.value" class="state-page"><p>正在加载项目…</p></section>
-    <section v-else-if="query.error.value" class="state-page" role="alert"><h2>项目列表不可用</h2><p>{{ query.error.value }}</p></section>
-    <section v-else-if="!projects.length" class="state-page"><h2>{{ allOrganizations.length ? "没有可访问项目" : "还没有组织" }}</h2><p>{{ allOrganizations.length ? "请让项目管理员邀请你加入，或在有管理权限的组织中创建项目。" : "创建组织后即可建立第一个项目，也可以通过邀请加入已有项目。" }}</p></section>
+    <section v-if="query.isLoading.value" class="state-page"><p>{{ ui('loadingProjects') }}</p></section>
+    <section v-else-if="query.error.value" class="state-page" role="alert"><h2>{{ ui('projectListUnavailable') }}</h2><p>{{ query.error.value }}</p></section>
+    <section v-else-if="!projects.length" class="state-page"><h2>{{ allOrganizations.length ? ui('noAccessibleProjects') : ui('noOrganizationsYet') }}</h2><p>{{ allOrganizations.length ? ui('projectInvitationHint') : ui('firstProjectHint') }}</p></section>
     <section v-else-if="!filteredProjects.length" class="state-page filtered-empty">
-      <h2>没有匹配的项目</h2>
-      <p>调整搜索词或组织筛选，或者清除筛选查看全部项目。</p>
-      <button class="command-button" type="button" @click="clearFilters">清除筛选</button>
+      <h2>{{ ui('noMatchingProjects') }}</h2>
+      <p>{{ ui('noMatchingProjectsHint') }}</p>
+      <button class="command-button" type="button" @click="clearFilters">{{ ui('clearFilters') }}</button>
     </section>
     <section v-else class="organization-groups">
       <section v-for="organization in organizationGroups" :key="organization.id" class="organization-group">
         <header class="organization-heading">
           <div>
-            <span class="eyebrow">Organization</span>
+            <span class="eyebrow">{{ ui('organizationSection') }}</span>
             <h2>{{ organization.name }}</h2>
             <code>{{ organization.slug }}</code>
           </div>
-          <div class="organization-counts"><span>{{ organization.activeCount }} 个活跃项目</span><span v-if="organization.archivedCount">{{ organization.archivedCount }} 个已归档</span></div>
+          <div class="organization-counts"><span>{{ ui('activeProjectsLabel', organization.activeCount) }}</span><span v-if="organization.archivedCount">{{ ui('archivedLabel', organization.archivedCount) }}</span></div>
         </header>
         <div class="project-grid">
           <article v-for="project in organization.projects" :key="project.id" class="project-card" :class="{ 'is-archived': project.status === 'archived' }">
             <template v-if="editingId === project.id">
-              <label>标识<input v-model="editForm.slug" required /></label>
-              <label>名称<input v-model="editForm.name" required /></label>
-              <label class="toggle-field"><input v-model="editForm.is_public" type="checkbox" /> 公开项目</label>
-              <small>公开后，访客可查看所有记录和文件预览，无法上传、下载或删除。</small>
-              <div class="inline-actions"><button class="command-button" type="button" :disabled="updateMutation.isPending.value" @click="submitEdit(project.id)">保存</button><button class="text-button" type="button" @click="editingId = null">取消</button></div>
+              <label>{{ ui('identifier') }}<input v-model="editForm.slug" required /></label>
+              <label>{{ ui('name') }}<input v-model="editForm.name" required /></label>
+              <label class="toggle-field"><input v-model="editForm.is_public" type="checkbox" /> {{ ui('publicProject') }}</label>
+              <small>{{ ui('visitorAccess') }}</small>
+              <div class="inline-actions"><button class="command-button" type="button" :disabled="updateMutation.isPending.value" @click="submitEdit(project.id)">{{ ui('save') }}</button><button class="text-button" type="button" @click="editingId = null">{{ ui('cancel') }}</button></div>
             </template>
             <template v-else>
               <RouterLink :to="{ name: 'project', params: { projectId: project.id }, query: { project_id: project.id } }"><strong>{{ project.name }}</strong><span>{{ project.slug }}</span></RouterLink>
-              <div class="project-card-meta"><span :class="project.is_public ? 'status-pill' : 'status-pill muted'">{{ project.is_public ? "公开" : "私有" }}</span><span class="role-pill">{{ projectRoleLabel(project) }}</span><span :class="project.status === 'archived' ? 'status-pill archived' : 'status-pill'">{{ project.status === "archived" ? "已归档" : "活跃" }}</span></div>
-              <small>创建于 {{ project.created_at ? new Date(project.created_at).toLocaleDateString() : "—" }}</small>
-              <div v-if="canManage(project)" class="inline-actions"><button class="text-button" type="button" @click="beginEdit(project)">编辑</button><button v-if="project.status !== 'archived'" class="text-button danger" type="button" @click="archive(project)">归档</button><button v-else class="text-button" type="button" :disabled="updateMutation.isPending.value" @click="restore(project)"><ArchiveRestore :size="14" aria-hidden="true" />恢复</button><RouterLink class="text-button" :to="{ name: 'project-members', params: { projectId: project.id }, query: { project_id: project.id } }">成员</RouterLink></div>
+              <div class="project-card-meta"><span :class="project.is_public ? 'status-pill' : 'status-pill muted'">{{ project.is_public ? ui('public') : ui('private') }}</span><span class="role-pill">{{ projectRoleLabel(project) }}</span><span :class="project.status === 'archived' ? 'status-pill archived' : 'status-pill'">{{ project.status === "archived" ? ui('archived') : ui('activeLabel') }}</span></div>
+              <small>{{ ui('createdLabel', project.created_at ? new Date(project.created_at).toLocaleDateString(currentLocale()) : "—") }}</small>
+              <div v-if="canManage(project)" class="inline-actions"><button class="text-button" type="button" @click="beginEdit(project)">{{ ui('edit') }}</button><button v-if="project.status !== 'archived'" class="text-button danger" type="button" @click="archive(project)">{{ ui('archive') }}</button><button v-else class="text-button" type="button" :disabled="updateMutation.isPending.value" @click="restore(project)"><ArchiveRestore :size="14" aria-hidden="true" />{{ ui('restore') }}</button><RouterLink class="text-button" :to="{ name: 'project-members', params: { projectId: project.id }, query: { project_id: project.id } }">{{ ui('member') }}</RouterLink></div>
             </template>
           </article>
         </div>
