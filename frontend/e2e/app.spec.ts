@@ -1233,6 +1233,19 @@ test("catalog page size settings enforce view-specific maximums", async ({ page 
 });
 
 test("mapped reaction shows every partial thermodynamic profile and level", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1920, height: 960 });
+  // The fallback diagram needs a TS edge even when the first catalog record has none.
+  const edge = {
+    id: "00000000-0000-7000-8000-000000000104",
+    edge_key: "elementary-step",
+    source_node_id: "00000000-0000-7000-8000-000000000101",
+    target_node_id: "00000000-0000-7000-8000-000000000103",
+    transition_state_node_id: "00000000-0000-7000-8000-000000000102",
+  };
+  await page.route(/\/api\/mapped-reactions\/[^/?]+(?:\?.*)?$/, async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), edges: [edge] } });
+  });
   const state = {
     topologies: [],
     enthalpy_hartree: -10,
@@ -1250,7 +1263,7 @@ test("mapped reaction shows every partial thermodynamic profile and level", asyn
             policy_version: "mapped-reaction-thermodynamics-v1",
             electronic_level: ["DFT", "DFT", null, "wB97M-V", "Def2TZVPP"],
             thermochemistry_level: ["DFT", "DFT", null, "B3LYP-D3BJ", "Def2SVP"],
-            level_of_theory: "B3LYP-D3BJ/Def2SVP//wB97M-V/Def2TZVPP",
+            level_of_theory: "wB97M-V/Def2TZVPP//B3LYP-D3BJ/Def2SVP",
             temperature_kelvin: 298.15,
             pressure_atm: 1,
             reactants: state,
@@ -1314,11 +1327,8 @@ test("mapped reaction shows every partial thermodynamic profile and level", asyn
           },
         ],
         edges: [{
-          edge_id: "00000000-0000-7000-8000-000000000104",
-          edge_key: "elementary-step",
-          source_node_id: "00000000-0000-7000-8000-000000000101",
-          target_node_id: "00000000-0000-7000-8000-000000000103",
-          transition_state_node_id: "00000000-0000-7000-8000-000000000102",
+          ...edge,
+          edge_id: edge.id,
           reaction_energy_kcal_mol: -3.765057,
           forward_barrier_kcal_mol: 18.825284,
           reverse_barrier_kcal_mol: 22.590341,
@@ -1330,12 +1340,14 @@ test("mapped reaction shows every partial thermodynamic profile and level", asyn
   await page.goto("/");
   await page.locator(".reaction-path-card").first().locator(".reaction-card-direct-link").click();
   await expect(page).toHaveURL(/\/reactions\/[0-9a-f-]+/);
+  await expect(page.locator(".logical-reaction-page-body")).toHaveCSS("width", "1744px");
   const mappingCard = page.locator(".mapped-summary-card").first();
   await mappingCard.locator("summary").click();
   await mappingCard.getByRole("link", { name: "打开映射反应详情" }).click();
+  await expect(page.locator(".mapped-reaction-page-body")).toHaveCSS("width", "1744px");
   const expansion = page.locator(".mapped-reaction-expansion");
   await expect(expansion.locator(".thermo-profile")).toHaveCount(2);
-  await expect(expansion.locator(".thermo-level").nth(0)).toHaveText("B3LYP-D3BJ/Def2SVP//wB97M-V/Def2TZVPP");
+  await expect(expansion.locator(".thermo-level").nth(0)).toHaveText("wB97M-V/Def2TZVPP//B3LYP-D3BJ/Def2SVP");
   await expect(expansion.locator(".thermo-level").nth(1)).toHaveText("B3LYP/Def2SVP");
   await expect(expansion.locator(".thermo-profile").nth(0).locator(".thermo-metrics > div")).toHaveCount(3);
   await expect(expansion.locator(".thermo-profile").nth(1).locator(".thermo-metrics > div")).toHaveCount(6);
@@ -1350,7 +1362,7 @@ test("mapped reaction shows every partial thermodynamic profile and level", asyn
   await expect(potentialEnergy).toBeVisible();
   await expect(potentialEnergy.locator(".potential-stage-label")).toHaveText(["前体", "TS", "后体"]);
   await expect(potentialEnergy.locator(".potential-relative-label")).toHaveText(["+0.00 kcal/mol", "+18.83 kcal/mol", "-3.77 kcal/mol"]);
-  await expect(potentialEnergy.locator(".potential-absolute-label")).toHaveText(["G -100.0000 Eh", "G -99.9700 Eh", "G -100.0060 Eh"]);
+  await expect(potentialEnergy.locator(".potential-absolute-label")).toHaveText(["G -100.00 Eh", "G -99.97 Eh", "G -100.01 Eh"]);
   await expect(potentialEnergy.locator(".reaction-potential-energy-metrics")).toContainText("18.83");
   await expect(potentialEnergy.locator(".reaction-potential-energy-metrics")).toContainText("22.59");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
@@ -2049,7 +2061,8 @@ test("authenticated artifact upload controls fit desktop, tablet, and mobile", a
 test("locale selector switches and persists the application shell", async ({ page }) => {
   await page.goto("/");
   const locale = page.getByRole("combobox", { name: "界面语言" });
-  await expect(locale).toHaveValue("zh-CN");
+  await expect(locale).toHaveValue("auto");
+  await expect(page.locator("html")).toHaveAttribute("lang", "zh-CN");
   await expect(page.getByRole("button", { name: "几何构象", exact: true })).toBeVisible();
 
   await locale.selectOption("en-US");
@@ -2719,8 +2732,13 @@ test("calculation catalog redirects while frame and topology IDs open stable det
   await expect(page).toHaveURL(new RegExp(`/topologies/${frame.topology_id}`));
   await expect(page.getByRole("heading", { name: "分子拓扑" })).toBeVisible();
   await expect(page.locator(".topology-structure-panel .molecule-state")).toHaveCount(0);
-  await expect(page.locator(".entity-count-band")).toContainText("几何构象");
-  await expect(page.locator(".topology-geometry-grid .geometry-card").first()).toBeVisible();
+  await expect(page.locator(".entity-count-band")).toContainText("几何结构总数");
+  const related = page.getByRole("region", { name: "关联几何结构" });
+  const thermo = related.getByRole("checkbox", { name: "仅显示含有热力学属性的几何" });
+  await expect(thermo).toBeChecked();
+  // An arbitrary frame may belong to a topology without thermochemistry.
+  await thermo.uncheck();
+  await expect(related.locator(".geometry-card-shell").first()).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   await page.screenshot({ path: testInfo.outputPath("desktop-topology-detail.png"), fullPage: true });
 

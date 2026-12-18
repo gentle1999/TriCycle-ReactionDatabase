@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
-test("organization scope follows file evidence to its owning project and across tabs", async ({ page }) => {
+async function mockWorkspace(page: Page) {
   const org = "11689a64-8616-4412-bb27-40fe88712123";
   const projects = ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000002"];
   const sources = projects.map((project_id, index) => ({
@@ -38,6 +38,12 @@ test("organization scope follows file evidence to its owning project and across 
         imaginary_frequency_status: "absent", atom_count: 9, calculation_count: 1, reaction_binding_count: 1}],
       page: pagination,
     }});
+    if (url.pathname === "/api/workspace/topologies") return r.fulfill({json: {
+      items: [{...sources[1], canonical_isomeric_smiles: "CCO", hill_formula: "C2H6O",
+        molecular_weight: 46.07, heavy_atom_count: 3, formal_charge: 0, radical_electron_count: 0,
+        geometry_count: 2, thermodynamic_geometry_count: 1, conformer_count: 1}],
+      page: pagination,
+    }});
     if (url.pathname === "/api/workspace/uploads") return r.fulfill({json: {
       items: [], total: 0, limit: 8, offset: 0,
     }});
@@ -52,6 +58,31 @@ test("organization scope follows file evidence to its owning project and across 
     return r.fulfill({status: 404, json: {detail: "empty fixture"}});
   });
   await page.route("**/health/ready", r => r.fulfill({json: {postgresql_version: "test"}}));
+  return { org, projects, sources };
+}
+
+test("catalogs leave the same space between the header divider and the first result", async ({ page }) => {
+  await mockWorkspace(page);
+  const gaps = new Map<number, number>();
+  for (const [path, firstResult] of [
+    ["reactions", ".reaction-path-card"], ["topologies", ".topology-card"],
+    ["geometries", ".geometry-card-shell"], ["artifacts", ".data-table-wrap"],
+  ]) {
+    await page.goto(`/${path}?scope=all`);
+    const first = page.locator(firstResult).first();
+    await expect(first).toBeVisible();
+    for (const width of [1800, 1090, 390]) {
+      await page.setViewportSize({ width, height: 900 });
+      const gap = await first.evaluate(el => el.getBoundingClientRect().top
+        - document.querySelector(".catalog-results-header")!.getBoundingClientRect().bottom);
+      if (!gaps.has(width)) gaps.set(width, gap);
+      expect(gap, path + " at " + width).toBeCloseTo(gaps.get(width)!, 1);
+    }
+  }
+});
+
+test("organization scope follows file evidence to its owning project and across tabs", async ({ page }) => {
+  const { org, projects, sources } = await mockWorkspace(page);
   await page.goto("/artifacts?scope=all");
   await expect(page.locator(".artifact-browser .artifact-filter-form")).toBeVisible();
   await expect(page.locator(".metrics-band strong")).toHaveText(["1", "1", "1", "1", "2"]);
@@ -71,9 +102,10 @@ test("organization scope follows file evidence to its owning project and across 
   const reaction = page.locator(".reaction-browser .reaction-path-card");
   await expect(reaction).toContainText("12.3");
   await expect(reaction.locator(".reaction-card-detail-link")).toHaveAttribute("href", new RegExp("project_id=" + projects[1]));
-  const filtered = page.waitForRequest(req => req.url().includes("/api/workspace/reactions") && req.postDataJSON().da_reaction_center);
-  await page.getByRole("checkbox", {name: /DA 反应中心/}).check();
-  await filtered;
+  await expect(page.getByRole("checkbox", { name: /DA 反应中心/ })).toHaveCount(0);
+  const filtered = page.waitForRequest(req => req.url().includes("/api/workspace/reactions") && req.postDataJSON().has_activation_gibbs_free_energy);
+  await page.getByRole("checkbox", { name: "仅显示含有活化自由能的反应路径" }).check();
+  expect((await filtered).postDataJSON()).not.toHaveProperty("da_reaction_center");
   await page.locator(".view-tab").filter({hasText: "几何"}).click();
   const card = page.locator(".geometry-browser .geometry-card-shell");
   await expect(card).toContainText("CCO");
@@ -139,4 +171,34 @@ test("project counts stay scoped, show zero and can retry without fetching a fra
   await page.goto("/projects/" + first + "?project_id=" + first);
   await expect(page.locator(".project-facts strong")).toHaveText(["0", "454188", "3"]);
   expect(frameRequests).toEqual([]);
+});
+
+test("project file lists fetch only the requested page and poll while parsing", async ({ page }) => {
+  await page.clock.install();
+  const { projects, sources } = await mockWorkspace(page);
+  const offsets: number[] = [];
+  await page.route("**/api/artifacts?*", async route => {
+    const url = new URL(route.request().url());
+    const offset = Number(url.searchParams.get("offset"));
+    offsets.push(offset);
+    return route.fulfill({ json: {
+      items: [{
+        ...sources[0], original_filename: "progress.log", size_bytes: 42,
+        media_type: "text/plain", artifact_kind: "calculation_output", content_sha256: "same",
+        visibility: "project", storage_status: "available",
+        ingestion_status: offsets.length === 1 ? "processing" : "succeeded",
+        running_time_seconds: offsets.length === 1 ? null : 123, latest_parse_at: null,
+      }],
+      page: { limit: 50, offset, total: 1000 },
+    } });
+  });
+  await page.goto("/artifacts?scope=project&project_id=" + projects[0]);
+  const row = page.locator(".artifact-row").filter({ hasText: "progress.log" });
+  await expect(row).toBeVisible();
+  expect(offsets).toEqual([0]);
+  await page.clock.fastForward(5_100);
+  await expect.poll(() => offsets.length).toBe(2);
+  await expect(row).toContainText("成功");
+  await page.clock.fastForward(10_000);
+  expect(offsets).toEqual([0, 0]);
 });
