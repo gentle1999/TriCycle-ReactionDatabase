@@ -32,6 +32,7 @@ from tricycle_reaction_db.application.services.reaction_geometry_reconciliation 
     _geometry_maps_from_creation_witness,
     _mapped_reaction_matches_participant_projection,
     _reaction_components_from_source_endpoints,
+    _ts_transfer_matches_endpoints,
 )
 from tricycle_reaction_db.application.services.reactions import (
     _mapped_smiles_for_molecule,
@@ -61,6 +62,7 @@ from tricycle_reaction_db.domain.enums import (
     TransitionStateInferenceStatus,
 )
 from tricycle_reaction_db.domain.reaction_frames import is_transition_state_frame_eligible
+from tricycle_reaction_db.ingestion.normalization import assign_rigid_center_stereo
 
 
 @dataclass(slots=True)
@@ -69,6 +71,7 @@ class FrameEndpoint:
     topology_id: UUID
     atom_count: int
     source_to_topology: list[int]
+    source_coordinates: object
 
 
 @dataclass(slots=True)
@@ -328,20 +331,6 @@ def _reaction_translation_exists(source: ReactionEvidence, target: ReactionEvide
     return source.canonical_mapped_smiles == target.canonical_mapped_smiles
 
 
-def _cached_reaction_evidence(
-    components: ReactionComponents,
-    cache: dict[bool, ReactionEvidence | None],
-    *,
-    include_stereochemistry: bool,
-) -> ReactionEvidence | None:
-    if include_stereochemistry not in cache:
-        cache[include_stereochemistry] = _reaction_evidence(
-            components,
-            include_stereochemistry=include_stereochemistry,
-        )
-    return cache[include_stereochemistry]
-
-
 def _mapping_matches_source_frame(
     *,
     frame: FrameSource,
@@ -423,6 +412,7 @@ def _source_components_from_frame(
             return None, frame.source_error
         try:
             molecule = Chem.RenumberAtoms(Chem.Mol(topology.mol), permutation)
+            assign_rigid_center_stereo(molecule, endpoint.source_coordinates)
         except (RuntimeError, ValueError):
             frame.source_error = "source-endpoint-molecule-could-not-be-reconstructed"
             return None, frame.source_error
@@ -555,6 +545,7 @@ def _load_source_frames(
             col(TransitionStateEndpoint.topology_id),
             col(TransitionStateEndpoint.atom_count),
             col(TransitionStateEndpoint.source_to_topology_atom_indices),
+            col(TransitionStateEndpoint.source_coordinates),
         )
         .join(
             CalculationFrame,
@@ -585,6 +576,7 @@ def _load_source_frames(
             topology_id,
             atom_count,
             source_to_topology,
+            source_coordinates,
         ) = row
         if any(
             value is None
@@ -615,6 +607,7 @@ def _load_source_frames(
                     topology_id=topology_id,
                     atom_count=int(atom_count),
                     source_to_topology=list(source_to_topology or []),
+                    source_coordinates=source_coordinates,
                 )
             )
     grouped: dict[tuple[UUID, UUID], list[FrameSource]] = defaultdict(list)
@@ -875,7 +868,9 @@ def _validate_direct_ts_row(
 def _sibling_transfer_proof(
     source_row: GeometryMappingRow,
     target_row: GeometryMappingRow,
+    sources: list[FrameSource],
 ) -> tuple[bool, str]:
+    """Prove the target vector using the verified sibling's own signed endpoints."""
     if (
         source_row.mapping is None
         or source_row.context is None
@@ -883,37 +878,22 @@ def _sibling_transfer_proof(
         or target_row.mapping is None
         or target_row.context is None
         or target_row.context.components is None
+        or target_row.context.errors
     ):
-        return False, "source-or-target-reaction-context-invalid"
-    source_evidence = _cached_reaction_evidence(
-        source_row.context.components,
-        source_row.context.reaction_evidence,
-        include_stereochemistry=False,
-    )
-    target_evidence = _cached_reaction_evidence(
-        target_row.context.components,
-        target_row.context.reaction_evidence,
-        include_stereochemistry=False,
-    )
-    if (
-        source_evidence is None
-        or target_evidence is None
-        or not _reaction_translation_exists(source_evidence, target_evidence)
-    ):
-        return False, "stereo-abstracted-whole-reaction-map-transform-failed"
-    source_maps = list(source_row.mapping.geometry_atom_map_numbers)
-    observed_maps = list(target_row.mapping.geometry_atom_map_numbers)
-    if len(source_maps) != len(observed_maps):
-        return False, "source-and-target-geometry-map-vector-lengths-differ"
-    for source_map, observed_map in zip(source_maps, observed_maps, strict=True):
-        if (
-            source_map not in source_evidence.source_map_to_canonical
-            or observed_map not in target_evidence.source_map_to_canonical
-            or source_evidence.source_map_to_canonical[source_map]
-            != target_evidence.source_map_to_canonical[observed_map]
+        return False, "target-reaction-context-invalid"
+    for source in sources:
+        # Direct validation already checked the source snapshot, atom order,
+        # isotope inventory and both endpoints for this same geometry.
+        if source.source_components is not None and _ts_transfer_matches_endpoints(
+            source.source_components,
+            source_row.context.components,
+            target_row.context.components,
+            source.observed_to_geometry,
+            list(source_row.mapping.geometry_atom_map_numbers),
+            list(target_row.mapping.geometry_atom_map_numbers),
         ):
-            return False, "sibling-map-changes-a-non-equivalent-reaction-atom"
-    return True, "transferred-from-source-verified-sibling-mapping"
+            return True, "verified-against-source-endpoints"
+    return False, "sibling-map-does-not-preserve-labelled-source-endpoints"
 
 
 def _check_ts_geometry_mappings(
@@ -1010,7 +990,13 @@ def _check_ts_geometry_mappings(
             for sibling in siblings_by_identity[(row.logical_reaction_id, row.binding.geometry_id)]:
                 if sibling.reaction_id == row.reaction_id or sibling.direct_state != "verified":
                     continue
-                okay, detail = _sibling_transfer_proof(sibling, row)
+                if sibling.local_errors:
+                    continue
+                okay, detail = _sibling_transfer_proof(
+                    sibling,
+                    row,
+                    source_frames.get((sibling.reaction_id, row.binding.geometry_id), []),
+                )
                 if okay:
                     sibling_proofs.append(f"{sibling.reaction_id}:{detail}")
             if sibling_proofs:

@@ -266,3 +266,55 @@ def test_legacy_symmetric_ez_topologies_normalize_to_one_identity():
     assert len(records) == 2
     assert records[0].graph_hash == records[1].graph_hash
     assert records[0].canonical_isomeric_smiles == records[1].canonical_isomeric_smiles
+
+
+def test_joint_ranking_preserves_bridgehead_nitrogen_and_sulfinyl_stereo():
+    from tricycle_reaction_db.application.services.canonical_reaction_identity import (
+        serialize_reaction_components,
+    )
+    from tricycle_reaction_db.application.services.mapped_geometry_atom_order import (
+        parse_mapped_reaction_smiles,
+    )
+
+    # Two traversals of the same symmetric adduct. The bridgehead tags and
+    # sulfur tag reverse together when both halves of the skeleton exchange.
+    reaction = (
+        "[H:1]/[C:2]([F:3])=[C:4](/[H:5])[F:6]."
+        "[H:7][C:8]([H:9])([H:10])[O:11][c:12]1[n:13][s+:14]([O-:15])[n:16][c:17]1"
+        "[O:18][C:19]([H:20])([H:21])[H:22]>>"
+        "[H:1][C@:2]1([F:3])[C@:4]([H:5])([F:6])[N@@:16]2[S@@+:14]([O-:15])[N@:13]1"
+        "[C:12]([O:11][C:8]([H:7])([H:9])[H:10])=[C:17]2[O:18][C:19]([H:20])([H:21])[H:22]"
+    )
+    equivalent = (
+        reaction.replace("N@@:16", "N@:16").replace("N@:13", "N@@:13").replace("S@@+", "S@+")
+    )
+    rng = random.Random(45)
+
+    def shuffled_identity(smiles):
+        parsed = parse_mapped_reaction_smiles(smiles)
+        components = {Side.REACTANT: [], Side.PRODUCT: []}
+        for side, templates in (
+            (Side.REACTANT, parsed.GetReactants()),
+            (Side.PRODUCT, parsed.GetProducts()),
+        ):
+            for mol in templates:
+                order = list(range(mol.GetNumAtoms()))
+                rng.shuffle(order)
+                shuffled = Chem.RenumberAtoms(mol, order)
+                components[side].append(
+                    (shuffled, [a.GetAtomMapNum() for a in shuffled.GetAtoms()])
+                )
+            rng.shuffle(components[side])
+        result = canonical_reaction_identity(components)
+        translated = {
+            side: [(mol, [result.source_map_to_canonical[n] for n in maps]) for mol, maps in parts]
+            for side, parts in components.items()
+        }
+        assert serialize_reaction_components(translated) == result.smiles
+        return result.smiles
+
+    expected = shuffled_identity(reaction)
+    for _ in range(10):
+        assert shuffled_identity(reaction) == shuffled_identity(equivalent) == expected
+    assert shuffled_identity(reaction.replace("S@@+", "S@+")) != expected
+    assert shuffled_identity(reaction.replace("N@@:16", "N@:16")) != expected

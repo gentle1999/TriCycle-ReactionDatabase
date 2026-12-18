@@ -9,12 +9,16 @@ import pytest
 from sqlmodel import Session, select
 from test_parse_replacement_collection import _ingested_connection
 
+from tricycle_reaction_db.application.services.reaction_geometry_reconciliation import (
+    ts_geometry_has_endpoint_evidence,
+)
 from tricycle_reaction_db.db.models import (
     LogicalReactionParticipant,
     MappedReaction,
     MappedReactionParticipant,
     MolecularTopology,
     ParseRevision,
+    TransitionStateEndpoint,
     TransitionStateInference,
 )
 
@@ -71,6 +75,26 @@ def test_audit_validates_ingested_ts_and_detects_corrupted_map():
         row = next(
             row for row in rows if row.mapping is not None and row.role.value == "transition_state"
         )
+
+        def has_own_endpoints():
+            return ts_geometry_has_endpoint_evidence(
+                session,
+                geometry_id=row.geometry.id,
+                mapped_reaction=reaction,
+                geometry_atom_maps=row.mapping.geometry_atom_map_numbers,
+                source_reaction_id=reaction.id,
+            )
+
+        assert has_own_endpoints()
+        # A verified mapping and a successful inference cannot replace a missing side.
+        endpoint = session.exec(
+            select(TransitionStateEndpoint).where(
+                TransitionStateEndpoint.calculation_frame_id == inference.calculation_frame_id
+            )
+        ).first()
+        session.delete(endpoint)
+        session.flush()
+        assert not has_own_endpoints()
         row.mapping.geometry_atom_map_numbers = [1] * row.geometry.atom_count
         corrupted = module.Audit(progress=False)
         module._check_ts_geometry_mappings(corrupted, rows, sources, contexts, topologies)

@@ -2599,10 +2599,8 @@ def _resolve_and_bind_transition_state_reaction(
     cache_key: str | None
     cached_reaction_ids: tuple[UUID, UUID] | None
     if topology_context is not None and legacy_bulk_import:
-        # The previous importer keyed repeated TS inferences by their mapped
-        # reaction string. Preserve that cache, while reusing the per-inference
-        # normalized records prepared by batch preload when available.
-        cache_key = inferred.reaction_smiles
+        # Bulk preload and binding must agree on both strict endpoint graphs.
+        cache_key = _inference_reaction_cache_key(inferred)
         cached_reaction_ids = topology_context.inferred_reaction_ids_by_key.get(cache_key)
         cached_participant_records = topology_context.inferred_reaction_topology_records_by_key.get(
             cache_key
@@ -6408,7 +6406,7 @@ class ArtifactUploadService:
                         cached: tuple[Any, ...] | None = None
                         try:
                             if legacy_bulk_import:
-                                cache_key = inferred.reaction_smiles
+                                cache_key = _inference_reaction_cache_key(inferred)
                                 cached = (
                                     geometry_context.inferred_reaction_topology_records_by_key.get(
                                         cache_key

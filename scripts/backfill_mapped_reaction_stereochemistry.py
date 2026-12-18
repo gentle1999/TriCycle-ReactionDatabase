@@ -25,10 +25,6 @@ from tricycle_reaction_db.application.services.reactions import (
     mapped_smiles_for_geometry,
     mapped_smiles_for_topology,
 )
-from tricycle_reaction_db.core.chemistry_config import (
-    REACTION_TS_GEOMETRY_LINK_METHOD,
-    REACTION_TS_GEOMETRY_LINK_POLICY_VERSION,
-)
 from tricycle_reaction_db.db.models import (
     Geometry,
     LogicalReactionParticipant,
@@ -44,9 +40,7 @@ from tricycle_reaction_db.domain.enums import MappedReactionNodeRole
 @dataclass(slots=True)
 class RepairPlan:
     participant_updates: list[tuple[MappedReactionParticipant, str]]
-    node_mapping_updates: list[
-        tuple[MappedReactionNodeGeometryMapping, str, str | None, str | None]
-    ]
+    node_mapping_updates: list[tuple[MappedReactionNodeGeometryMapping, str]]
     reaction_updates: list[tuple[MappedReaction, str, str, str | None]]
     errors: list[str]
     collisions: list[str]
@@ -77,9 +71,7 @@ def _expected_reaction_smiles(
 
 async def _build_plan() -> RepairPlan:
     participant_updates: list[tuple[MappedReactionParticipant, str]] = []
-    node_mapping_updates: list[
-        tuple[MappedReactionNodeGeometryMapping, str, str | None, str | None]
-    ] = []
+    node_mapping_updates: list[tuple[MappedReactionNodeGeometryMapping, str]] = []
     reaction_updates: list[tuple[MappedReaction, str, str, str | None]] = []
     errors: list[str] = []
 
@@ -141,25 +133,14 @@ async def _build_plan() -> RepairPlan:
                         mapping.geometry_atom_map_numbers,
                         include_stereochemistry=False,
                     )
-                    mapping_method = REACTION_TS_GEOMETRY_LINK_METHOD
-                    mapping_version = REACTION_TS_GEOMETRY_LINK_POLICY_VERSION
                 else:
                     expected = mapped_smiles_for_topology(
                         node_geometry.geometry.topology,
                         mapping.geometry_atom_map_numbers,
                     )
-                    mapping_method = None
-                    mapping_version = None
-                if (
-                    expected != mapping.mapped_smiles
-                    or mapping_version is not None
-                    and mapping.mapping_version != mapping_version
-                    or mapping_method is not None
-                    and mapping.mapping_method != mapping_method
-                ):
-                    node_mapping_updates.append(
-                        (mapping, expected, mapping_method, mapping_version)
-                    )
+                # Re-rendering SMILES cannot upgrade the endpoint evidence policy.
+                if expected != mapping.mapped_smiles:
+                    node_mapping_updates.append((mapping, expected))
             except Exception as exc:
                 errors.append(f"node mapping {mapping.id}: {type(exc).__name__}: {exc}")
 
@@ -253,13 +234,9 @@ async def _apply(plan: RepairPlan) -> None:
         for participant, expected in plan.participant_updates:
             session.add(participant)
             participant.mapped_smiles = expected
-        for mapping, expected, mapping_method, mapping_version in plan.node_mapping_updates:
+        for mapping, expected in plan.node_mapping_updates:
             session.add(mapping)
             mapping.mapped_smiles = expected
-            if mapping_method is not None:
-                mapping.mapping_method = mapping_method
-            if mapping_version is not None:
-                mapping.mapping_version = mapping_version
         for mapped_reaction, expected_smiles, expected_hash, expected_key in plan.reaction_updates:
             session.add(mapped_reaction)
             mapped_reaction.mapped_reaction_smiles = expected_smiles

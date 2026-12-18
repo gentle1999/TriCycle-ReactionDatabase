@@ -917,3 +917,47 @@ def test_later_converged_frame_links_to_preexisting_reaction(tmp_path) -> None:
         transaction.rollback()
         connection.close()
         engine.dispose()
+
+
+def test_reimport_reuses_a_previous_map_numbering_and_translates_source_witness() -> None:
+    engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
+    try:
+        with Session(engine) as session:
+            command = CreateReactionCommand(
+                reaction="[O:1]=[C:2]=[C:3]=[S:4]>>[O:1]=[C:2]=[C:3]=[S:4]"
+            )
+            first = _create_reaction(session, command)
+            mapped = session.get(MappedReaction, first.mapped_reaction_id)
+            assert mapped
+            previous = {}
+            for part in session.exec(
+                select(MappedReactionParticipant).where(
+                    MappedReactionParticipant.mapped_reaction_id == mapped.id
+                )
+            ):
+                topology = session.get(MolecularTopology, part.concrete_topology_id)
+                assert topology
+                part.atom_map_numbers = [5 - number for number in part.atom_map_numbers]
+                part.mapped_smiles = reactions_module.mapped_smiles_for_topology(
+                    topology, list(part.atom_map_numbers)
+                )
+                previous[part.side] = part.mapped_smiles
+            stored = (
+                previous[LogicalReactionParticipantSide.REACTANT]
+                + ">>"
+                + previous[LogicalReactionParticipantSide.PRODUCT]
+            )
+            assert stored != mapped.mapped_reaction_smiles
+            mapped.mapped_reaction_smiles = stored
+            mapped.mapping_hash = sha256(stored.encode()).hexdigest()
+            mapped.normalization_metadata = None
+            session.flush()
+            repeated = _create_reaction(session, command)
+            assert repeated.mapped_reaction_id == first.mapped_reaction_id
+            assert not repeated.mapped_reaction_created
+            assert repeated._source_map_to_canonical == {
+                n: 5 - old for n, old in first._source_map_to_canonical.items()
+            }
+            session.rollback()
+    finally:
+        engine.dispose()

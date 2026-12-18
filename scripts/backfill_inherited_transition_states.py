@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from sqlalchemy import create_engine, func
+from sqlalchemy import create_engine
 from sqlalchemy.orm import aliased
 from sqlmodel import Session, col, select
 
@@ -27,17 +27,19 @@ from tricycle_reaction_db.application.services.reaction_geometry_reconciliation 
 )
 from tricycle_reaction_db.core.chemistry_config import (
     REACTION_TS_GEOMETRY_LINK_METHOD,
-    REACTION_TS_GEOMETRY_LINK_POLICY_VERSION,
 )
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.db.models import (
+    CalculationFrame,
     Geometry,
     MappedReaction,
     MappedReactionNode,
     MappedReactionNodeGeometry,
     MappedReactionNodeGeometryMapping,
     MappedReactionParticipant,
+    TransitionStateInference,
 )
+from tricycle_reaction_db.domain.enums import TransitionStateInferenceStatus
 
 
 def candidates(project_id: UUID | None, logical_reaction_id: UUID | None = None) -> Any:
@@ -48,6 +50,21 @@ def candidates(project_id: UUID | None, logical_reaction_id: UUID | None = None)
         MappedReactionNode,
         MappedReactionNodeGeometry,
         MappedReactionNodeGeometryMapping,
+    )
+    # A copied binding cannot itself serve as the source of another copy.
+    source_has_inference = (
+        select(CalculationFrame.id)
+        .join(
+            TransitionStateInference,
+            col(TransitionStateInference.calculation_frame_id) == col(CalculationFrame.id),
+        )
+        .where(
+            col(CalculationFrame.geometry_id) == col(binding.geometry_id),
+            col(TransitionStateInference.mapped_reaction_id) == col(MappedReaction.id),
+            TransitionStateInference.status == TransitionStateInferenceStatus.SUCCEEDED,
+        )
+        .correlate(MappedReaction, binding)
+        .exists()
     )
     target_has_geometry = (
         select(col(target_binding.id))
@@ -78,7 +95,7 @@ def candidates(project_id: UUID | None, logical_reaction_id: UUID | None = None)
             col(node.role) == "transition_state",
             col(mapping.verified).is_(True),
             col(mapping.mapping_method) == REACTION_TS_GEOMETRY_LINK_METHOD,
-            col(mapping.mapping_version) == REACTION_TS_GEOMETRY_LINK_POLICY_VERSION,
+            source_has_inference,
             ~target_has_geometry,
         )
         .distinct()
@@ -177,6 +194,7 @@ def main() -> None:
     affected: set[UUID] = set()
     affected_projects: set[UUID] = set()
     skipped = 0
+    remaining = 0
     try:
         with Session(engine) as session:
             pairs = session.exec(candidates(args.project_id, args.logical_reaction_id)).all()
@@ -207,7 +225,11 @@ def main() -> None:
                         skipped += 1
                     continue
                 planned.update((target_id, geometry_id) for geometry_id in missing)
-                if args.apply:
+                # Only pairs with independently proven missing geometries count
+                # as outstanding. Incompatible siblings stay unlinked by design.
+                if not args.apply:
+                    remaining += 1
+                else:
                     share_mapped_reaction_evidence(
                         session,
                         source_mapped_reaction=source,
@@ -231,12 +253,6 @@ def main() -> None:
                         ),
                         flush=True,
                     )
-        with Session(engine) as session:
-            remaining = session.exec(
-                select(func.count()).select_from(
-                    candidates(args.project_id, args.logical_reaction_id).subquery()
-                )
-            ).one()
         print(
             json.dumps(
                 {
@@ -253,8 +269,6 @@ def main() -> None:
         )
     finally:
         engine.dispose()
-    if args.apply and remaining:
-        raise SystemExit(1)
 
 
 if __name__ == "__main__":

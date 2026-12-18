@@ -381,15 +381,11 @@ def merge_group(
         relevant = [f for f in own_frames if f.geometry_id == key[1]] if key[2] is None else []
         if key[2] is None:
             inherited = not relevant
-            witness_target = target_components
             if inherited:
-                # Match the existing inheritance policy: concrete stereo variants
-                # share a TS through the COMPLETE connectivity correspondence.
-                # This never relaxes the stereo identity used to merge reactions.
+                # Even a transferred binding needs its own complete, strict source pair.
                 relevant = [
                     f for values in frames.values() for f in values if f.geometry_id == key[1]
                 ]
-                witness_target = without_stereo(target_components)
                 inherited_bindings += 1
             sources = []
             for frame in relevant:
@@ -398,14 +394,13 @@ def merge_group(
                     raise ValueError(error)
                 if inherited:
                     translation = canonical_reaction_atom_map_translation(
-                        components, target_components, include_stereochemistry=False
+                        components, target_components, include_stereochemistry=True
                     )
                     if translation is None:
-                        raise ValueError("shared TS source changes complete reaction connectivity")
+                        raise ValueError("shared TS source changes the strict mapped reaction")
                     source_maps = [
                         translation.source_to_target[i + 1] for i in range(keep.geometry.atom_count)
                     ]
-                    components = without_stereo(components)
                 else:
                     identity = canonical_reaction_identity(components)
                     if identity.smiles != group["canonical_smiles"]:
@@ -429,19 +424,13 @@ def merge_group(
                 sources.append((frame, components))
             selected = None
             for candidate in candidates:
-                if (
-                    sources
-                    or all(
-                        equivalent_geometry_labels(candidate, other, target_components)
-                        for other in candidates
-                    )
-                ) and all(
+                if sources and all(
                     _mapping_matches_source_frame(
                         frame=replace(frame, source_atom_maps=None),
                         geometry=keep.geometry,
                         geometry_maps=candidate,
                         source_components=components,
-                        target_components=witness_target,
+                        target_components=target_components,
                     )[0]
                     for frame, components in sources
                 ):
@@ -495,7 +484,13 @@ def merge_group(
         p.mapped_smiles = participant_smiles[p.id]
         session.add(p)
     target.mapped_reaction_smiles = group["canonical_smiles"]
+    previous_hash = target.mapping_hash
     target.mapping_hash = sha256(target.mapped_reaction_smiles.encode()).hexdigest()
+    if target.mapped_reaction_key == f"mapping:{previous_hash}":
+        target.mapped_reaction_key = f"mapping:{target.mapping_hash}"
+        suffix = f" [{previous_hash[:8]}]"
+        if target.label and target.label.endswith(suffix):
+            target.label = target.label.removesuffix(suffix) + f" [{target.mapping_hash[:8]}]"
     target.normalization_metadata = identities[target_id].normalization_metadata()
     session.add(target)
     used_coordinates: defaultdict[tuple[Any, Any], set[int]] = defaultdict(set)

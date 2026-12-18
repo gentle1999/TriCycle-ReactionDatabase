@@ -146,3 +146,47 @@ def test_geometry_reconciliation_rejects_invalid_existing_transform():
     existing = SimpleNamespace(geometry_atom_map_numbers=[3, 2, 1], verified=True)
     with pytest.raises(ValueError, match="fails stereo graph validation"):
         _participant_geometry_atom_maps(participant, geometry, existing_mapping=existing)
+
+
+def test_inferred_expansion_requires_observed_inputs_and_signed_ts(monkeypatch):
+    from unittest.mock import Mock
+
+    source = SimpleNamespace(project_id=uuid4(), logical_reaction_id=uuid4(), id=uuid4())
+    first, second = uuid4(), uuid4()
+    session = Mock()
+    components = {Side.REACTANT: [], Side.PRODUCT: []}
+
+    def allowed():
+        return resolution._can_expand_inferred_variant(
+            session, source, (), components, {first, second}
+        )
+
+    explicit = Mock()
+    explicit.first.return_value = None
+    session.exec.side_effect = [explicit]
+    assert allowed()
+    inferred = Mock()
+    inferred.first.return_value = uuid4()
+    session.exec.side_effect = [inferred, [first]]
+    assert not allowed()
+    monkeypatch.setattr(resolution, "_reaction_components_from_participants", lambda *_: components)
+    monkeypatch.setattr(
+        resolution,
+        "ts_atom_map_translation",
+        lambda *_: SimpleNamespace(source_to_target={1: 2, 2: 1}),
+    )
+    monkeypatch.setattr(resolution, "is_transition_state_frame_eligible", lambda _: True)
+    frame = SimpleNamespace(frame_role="ts", observed_to_geometry_atom_indices=[1, 0])
+    session.exec.side_effect = [inferred, [first, second], []]
+    assert not allowed()
+    endpoints = Mock(return_value=None)
+    monkeypatch.setattr(resolution, "_reaction_components_from_persisted_endpoints", endpoints)
+    witness = [(frame, [1, 2])]
+    session.exec.side_effect = [inferred, [first, second], witness]
+    assert not allowed()
+    endpoints.return_value = components
+    verify = Mock(side_effect=[False, True])
+    monkeypatch.setattr(resolution, "_ts_transfer_matches_endpoints", verify)
+    session.exec.side_effect = [inferred, [first, second], witness * 2]
+    assert allowed()
+    verify.assert_called_with(components, components, components, [1, 0], [1, 2], [2, 1])

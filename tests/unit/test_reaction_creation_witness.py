@@ -116,3 +116,62 @@ def test_ring_stereo_writer_cache_does_not_change_labelled_graph_after_renumberi
         generator.shuffle(order)
         changed = Chem.RenumberAtoms(molecule, order)
         assert serialize_molecule_smiles(changed, preserve_atom_maps=True) == expected
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_ts_transfer_relaxes_only_the_imine_controlled_by_nonbridgehead_n(reverse):
+    # The N is trivalent only on the opposite side. The carbon centre must
+    # still agree, even when the same component contains a labile C=N.
+    reactant, product = (Side.PRODUCT, Side.REACTANT) if reverse else (Side.REACTANT, Side.PRODUCT)
+    maps = [1, 2, 3, 4, 5, 6, 7]
+    translated = [2, 7, 1, 4, 3, 6, 5]
+    order = [3, 6, 1, 2, 4, 0, 5]
+
+    def reaction(imine, amine, labels):
+        return {
+            reactant: [(Chem.MolFromSmiles(imine), labels)],
+            product: [(Chem.MolFromSmiles(amine), labels)],
+        }
+
+    amine = "ONC(Cl)[C@H](F)Br"
+    source = reaction("O/N=C(/Cl)[C@H](F)Br", amine, maps)
+    changed = r"O/N=C(\Cl)[C@H](F)Br"
+    target = reaction(changed, amine, translated)
+    source_maps = [maps[order.index(i)] for i in range(len(maps))]
+    target_maps = [translated[order.index(i)] for i in range(len(maps))]
+
+    def matches(candidate, endpoints=source):
+        return module._ts_transfer_matches_endpoints(
+            endpoints, source, candidate, order, source_maps, target_maps
+        )
+
+    assert matches(target)
+    assert not matches(reaction(changed.replace("@", "@@"), amine, translated))
+    assert not matches(reaction(changed, amine.replace("@", "@@"), translated))
+    assert not matches(reaction(changed, amine.replace("Br", "[81Br]"), translated))
+    assert not matches(target, endpoints=reaction(changed, amine, maps))
+    assert not matches(target, endpoints={reactant: source[reactant]})
+    assert not module._ts_transfer_matches_endpoints(
+        source, source, target, order, source_maps, target_maps[::-1]
+    )
+    assert (
+        source[reactant][0][0].GetBondBetweenAtoms(1, 2).GetStereo() != Chem.BondStereo.STEREONONE
+    )
+
+
+def test_ts_transfer_preserves_bridgehead_nitrogen_stereo():
+    parser = Chem.SmilesParserParams()
+    parser.sanitize = False
+    parser.removeHs = False
+    mol = Chem.MolFromSmiles("O=CC1=C[N@]2N=C[N@@]1N2", parser)
+    mol.UpdatePropertyCache(strict=False)
+    mirror = Chem.Mol(mol)
+    for i in (4, 7):
+        mirror.GetAtomWithIdx(i).InvertChirality()
+    maps = list(range(1, 10))
+    source = {side: [(mol, maps)] for side in Side}
+    target = {**source, Side.PRODUCT: [(mirror, maps)]}
+    assert module._ts_transfer_matches_endpoints(source, source, source, list(range(9)), maps, maps)
+    assert not module._ts_transfer_matches_endpoints(
+        source, source, target, list(range(9)), maps, maps
+    )

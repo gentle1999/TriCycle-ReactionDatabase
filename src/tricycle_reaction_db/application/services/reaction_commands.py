@@ -9,7 +9,7 @@ from uuid import UUID
 from nexusx import UseCaseService, mutation  # type: ignore[import-untyped]
 from rdkit import __version__ as rdkit_version
 from rdkit.Chem import rdChemReactions
-from sqlmodel import Session, select
+from sqlmodel import Session, col, select
 
 from tricycle_reaction_db.application.dtos import (
     CreateReactionCommand,
@@ -36,7 +36,9 @@ from tricycle_reaction_db.application.services.canonical_atom_mapping import (
     canonical_atom_index_mapping,
 )
 from tricycle_reaction_db.application.services.canonical_reaction_identity import (
+    CanonicalReactionIdentity,
     canonical_reaction_identity,
+    serialize_reaction_components,
 )
 from tricycle_reaction_db.application.services.molecular_geometry import (
     GeometryPersistenceContext,
@@ -65,6 +67,7 @@ from tricycle_reaction_db.db.models import (
     LogicalReaction,
     LogicalReactionParticipant,
     MappedReaction,
+    MappedReactionParticipant,
     MolecularFormula,
     MolecularTopology,
 )
@@ -583,6 +586,73 @@ def _automatic_reaction_label(
     )
 
 
+def _existing_mapping_labels(
+    session: Session,
+    reaction: LogicalReaction,
+    components: list[_ResolvedComponent],
+    identity: CanonicalReactionIdentity,
+) -> tuple[CanonicalReactionIdentity, list[_ResolvedComponent], MappedReaction | None]:
+    """Keep historical labels only after proving a single bijection on both sides.
+
+    The logical identity lock is held by persist_logical_reaction. An earlier
+    traversal can legitimately number a symmetric pair in the opposite order.
+    Project its saved maps onto the very same concrete participant slots and
+    compose the incoming source witness with the inverse of that numbering.
+    """
+    candidates = session.exec(
+        select(MappedReaction, MappedReactionParticipant)
+        .join(
+            MappedReactionParticipant,
+            col(MappedReactionParticipant.mapped_reaction_id) == col(MappedReaction.id),
+        )
+        .where(
+            MappedReaction.logical_reaction_id == reaction.id,
+            MappedReaction.project_id == reaction.project_id,
+        )
+        .order_by(col(MappedReaction.id))
+    ).all()
+    by_id: dict[UUID, list[MappedReactionParticipant]] = {}
+    records: dict[UUID, MappedReaction] = {}
+    for record, participant in candidates:
+        if record.mapped_reaction_smiles == identity.smiles:
+            return identity, components, record
+        key = participant.mapped_reaction_id
+        records[key] = record
+        by_id.setdefault(key, []).append(participant)
+    for key, participants in by_id.items():
+        slots = {(p.side, p.template_index, p.concrete_topology_id): p for p in participants}
+        if len(slots) != len(components) or len(participants) != len(components):
+            continue
+        previous = [
+            replace(c, topology_atom_map_numbers=list(p.atom_map_numbers))
+            for c in components
+            if (p := slots.get((c.side, c.template_index, c.topology.id))) is not None
+        ]
+        if len(previous) != len(components):
+            continue
+        saved = {
+            side: [
+                (c.topology.mol, c.topology_atom_map_numbers) for c in previous if c.side == side
+            ]
+            for side in (
+                LogicalReactionParticipantSide.REACTANT,
+                LogicalReactionParticipantSide.PRODUCT,
+            )
+        }
+        prior = canonical_reaction_identity(saved)
+        if prior.smiles != identity.smiles:
+            continue
+        stored = records[key].mapped_reaction_smiles
+        if serialize_reaction_components(saved) != stored:
+            raise ValueError("equivalent reaction has inconsistent stored participant maps")
+        inverse = {value: label for label, value in prior.source_map_to_canonical.items()}
+        witness = {
+            label: inverse[value] for label, value in identity.source_map_to_canonical.items()
+        }
+        return CanonicalReactionIdentity(stored, witness), previous, records[key]
+    return identity, components, None
+
+
 def _create_reaction(
     session: Session,
     command: CreateReactionCommand,
@@ -724,6 +794,12 @@ def _create_reaction(
             mapped_reaction_created=False,
         )
 
+    assert identity is not None
+    existing_mapped = None
+    if existing_logical is not None:
+        identity, components, existing_mapped = _existing_mapping_labels(
+            session, logical_reaction, components, identity
+        )
     precomputed_mapped_smiles_by_template = {
         (component.side, component.template_index): mapped_smiles_for_topology(
             component.topology,
@@ -735,7 +811,6 @@ def _create_reaction(
         (component.side, component.template_index): component.topology_atom_map_numbers
         for component in components
     }
-    assert identity is not None
     canonical_smiles = identity.smiles
     mapping_hash = sha256(canonical_smiles.encode("utf-8")).hexdigest()
     topology_ids_by_template = {
@@ -752,18 +827,6 @@ def _create_reaction(
         )
         for component in components
     }
-    existing_mapped = (
-        session.exec(
-            select(MappedReaction).where(
-                MappedReaction.logical_reaction_id
-                == _require_id(logical_reaction, label="LogicalReaction"),
-                MappedReaction.mapping_hash == mapping_hash,
-                _project_owner_predicate(MappedReaction.project_id, project_id),
-            )
-        ).first()
-        if include_creation_metadata
-        else None
-    )
     mapped_reaction = persist_mapped_reaction(
         session,
         logical_reaction,

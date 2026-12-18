@@ -16,6 +16,9 @@ from sqlalchemy.orm import selectinload
 from sqlmodel import Session, col, select
 
 from tricycle_reaction_db.application.dtos import MappedReactionNodeGeometryMappingRecord
+from tricycle_reaction_db.application.services.reaction_geometry_reconciliation import (
+    ts_geometry_has_endpoint_evidence,
+)
 from tricycle_reaction_db.application.services.reactions import (
     atom_maps_from_source_order,
     mapped_smiles_for_geometry,
@@ -190,6 +193,10 @@ def _backfill_in_transaction(sync_session: SQLAlchemySession) -> BackfillSummary
                     "in its mapped-reaction participants"
                 )
 
+        if not ts_geometry_has_endpoint_evidence(
+            session, geometry_id=geometry.id, mapped_reaction=reaction, geometry_atom_maps=vector
+        ):
+            raise ValueError(f"binding {binding.id} lacks matching TS endpoints")
         record = MappedReactionNodeGeometryMappingRecord(
             geometry_atom_map_numbers=vector,
             mapped_smiles=mapped_smiles_for_geometry(

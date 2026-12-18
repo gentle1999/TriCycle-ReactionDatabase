@@ -491,7 +491,7 @@ def test_source_order_import_materializes_three_observed_imine_configurations(
 
 @pytest.mark.parametrize("source_authoritative", [False, True])
 @pytest.mark.parametrize("trusted_source_mapping", [False, True])
-def test_derived_stereoisomer_inherits_verified_source_ts_and_unchanged_endpoints(
+def test_derived_stereoisomer_shares_only_unchanged_endpoints(
     trusted_source_mapping: bool,
     source_authoritative: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -640,10 +640,7 @@ def test_derived_stereoisomer_inherits_verified_source_ts_and_unchanged_endpoint
                     source_mapping
                 )
                 reconcile_molop_geometry_context(session, context, refresh_thermodynamics=False)
-                # A new source TS can arrive after the concrete siblings exist.
-                # Removing one inherited binding simulates that deferred source
-                # evidence and verifies that a barrier with no expansion work
-                # still restores it without changing the source atom maps.
+                # Deferred reconciliation must enforce the same stereo constraints.
                 inherited_binding = session.exec(
                     select(MappedReactionNodeGeometry)
                     .join(MappedReactionNode)
@@ -653,15 +650,7 @@ def test_derived_stereoisomer_inherits_verified_source_ts_and_unchanged_endpoint
                         MappedReactionNode.role == MappedReactionNodeRole.TRANSITION_STATE,
                     )
                 ).first()
-                if trusted_source_mapping:
-                    assert inherited_binding is not None
-                    session.delete(inherited_binding)
-                    session.flush()
-                    context.reconciliation_cache = ReconciliationBatchCache()
-                    context.reconciliation_cache.transition_state_sources_by_id[
-                        source_mapping.id
-                    ] = source_mapping
-                    reconcile_molop_geometry_context(session, context, refresh_thermodynamics=False)
+                assert inherited_binding is None
                 preserved = session.exec(
                     select(MappedReactionNodeGeometryMapping).where(
                         MappedReactionNodeGeometryMapping.mapped_reaction_node_geometry_id
@@ -698,11 +687,7 @@ def test_derived_stereoisomer_inherits_verified_source_ts_and_unchanged_endpoint
                     )
                 ).all()
                 assert len(edges) == 1
-                expected = (
-                    {ts_geometry.id}
-                    if trusted_source_mapping or mapping.id == source_mapping.id
-                    else set()
-                )
+                expected = {ts_geometry.id} if mapping.id == source_mapping.id else set()
                 assert {binding.geometry_id for binding in ts_bindings} == expected
                 if trusted_source_mapping and mapping.id != source_mapping.id:
                     original_binding_ids = {binding.id for binding in ts_bindings}
@@ -720,15 +705,6 @@ def test_derived_stereoisomer_inherits_verified_source_ts_and_unchanged_endpoint
                         )
                     ).all()
                     assert {binding.id for binding in repeated_bindings} == original_binding_ids
-                    for binding in repeated_bindings:
-                        inherited = session.exec(
-                            select(MappedReactionNodeGeometryMapping).where(
-                                MappedReactionNodeGeometryMapping.mapped_reaction_node_geometry_id
-                                == binding.id
-                            )
-                        ).one()
-                        assert inherited.verified
-                        assert inherited.mapping_version == REACTION_TS_GEOMETRY_LINK_POLICY_VERSION
 
             reactant_variant = next(
                 mapping
@@ -1012,7 +988,7 @@ def test_source_authoritative_reaction_uses_product_flip_centres_for_precursor()
         engine.dispose()
 
 
-def test_inversion_projection_clears_sulfur_chirality() -> None:
+def test_inversion_projection_preserves_sulfinyl_chirality() -> None:
     engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
     connection = engine.connect()
     transaction = connection.begin()
@@ -1067,9 +1043,9 @@ def test_inversion_projection_clears_sulfur_chirality() -> None:
             assert reactant.logical_topology is not None
             assert product.logical_topology is not None
             assert assigned_stereo_features(reactant.topology.mol)
-            assert assigned_stereo_features(reactant.logical_topology.mol) == ()
+            assert assigned_stereo_features(reactant.logical_topology.mol)
             assert product.logical_topology.id == product.topology.id
-            assert reactant.logical_topology.id != reactant.topology.id
+            assert reactant.logical_topology.id == reactant.topology.id
     finally:
         transaction.rollback()
         connection.close()

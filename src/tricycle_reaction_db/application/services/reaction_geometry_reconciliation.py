@@ -10,7 +10,7 @@ from uuid import UUID
 
 from rdkit import Chem
 from sqlalchemy import and_, func, or_
-from sqlalchemy.orm import aliased, selectinload
+from sqlalchemy.orm import aliased, selectinload, undefer
 from sqlmodel import Session, col, select
 
 from tricycle_reaction_db.application.dtos import (
@@ -25,6 +25,7 @@ from tricycle_reaction_db.application.services._persistence import (
     source_atom_mapping_is_authoritative,
 )
 from tricycle_reaction_db.application.services.canonical_atom_mapping import (
+    ReactionAtomMapTranslation,
     ReactionComponents,
     canonical_atom_index_mapping,
     canonical_reaction_atom_map_translation,
@@ -78,15 +79,19 @@ from tricycle_reaction_db.db.models import (
     MappedReactionParticipant,
     MolecularTopology,
     TransitionStateEndpoint,
+    TransitionStateInference,
 )
 from tricycle_reaction_db.domain.enums import (
     LogicalReactionParticipantSide,
     MappedReactionEdgeKind,
     MappedReactionNodeRole,
     OptimizationStatus,
+    TransitionStateEndpointDirection,
+    TransitionStateInferenceStatus,
 )
 from tricycle_reaction_db.domain.reaction_frames import is_transition_state_frame_eligible
 from tricycle_reaction_db.ingestion.normalization import (
+    assign_rigid_center_stereo,
     recover_smiles_double_bond_stereochemistry,
     serialize_molecule_smiles,
 )
@@ -598,32 +603,44 @@ def _bind_participant_geometry(
             cache=cache,
             thermodynamic_property_verified=thermodynamic_property_verified,
         )
-        node_geometry_id = node_geometry.id
-        existing_mapping = (
-            cache.mappings_by_node_geometry_id.get(node_geometry_id)
-            if cache is not None
-            and node_geometry_id is not None
-            and node_geometry_id in cache.loaded_mappings
-            else session.exec(
-                select(MappedReactionNodeGeometryMapping).where(
-                    MappedReactionNodeGeometryMapping.mapped_reaction_node_geometry_id
-                    == node_geometry.id
-                )
-            ).first()
-        )
-        coordinate_maps = _participant_geometry_atom_maps(
-            participant, geometry, existing_mapping=existing_mapping
-        )
-        _ensure_mapping(
-            session,
-            node_geometry=node_geometry,
-            coordinate_atom_maps=coordinate_maps,
-            mapped_smiles=participant.mapped_smiles,
-            cache=cache,
-            existing_mapping=existing_mapping,
-        )
+        _ensure_participant_mapping(session, node_geometry, participant, geometry, cache=cache)
         node_geometries.append(node_geometry)
     return node_geometries
+
+
+def _ensure_participant_mapping(
+    session: Session,
+    node_geometry: MappedReactionNodeGeometry,
+    participant: MappedReactionParticipant,
+    geometry: Geometry,
+    *,
+    cache: ReconciliationBatchCache | None,
+) -> None:
+    """Check the coordinate order both on direct binding and when sharing endpoints."""
+    node_geometry_id = node_geometry.id
+    existing_mapping = (
+        cache.mappings_by_node_geometry_id.get(node_geometry_id)
+        if cache is not None
+        and node_geometry_id is not None
+        and node_geometry_id in cache.loaded_mappings
+        else session.exec(
+            select(MappedReactionNodeGeometryMapping).where(
+                MappedReactionNodeGeometryMapping.mapped_reaction_node_geometry_id
+                == node_geometry.id
+            )
+        ).first()
+    )
+    coordinate_maps = _participant_geometry_atom_maps(
+        participant, geometry, existing_mapping=existing_mapping
+    )
+    _ensure_mapping(
+        session,
+        node_geometry=node_geometry,
+        coordinate_atom_maps=coordinate_maps,
+        mapped_smiles=participant.mapped_smiles,
+        cache=cache,
+        existing_mapping=existing_mapping,
+    )
 
 
 def _participant_geometry_atom_maps(
@@ -898,11 +915,15 @@ def _reaction_components_from_persisted_endpoints(
     calculation_frame: CalculationFrame,
 ) -> ReactionComponents | None:
     endpoints = session.exec(
-        select(TransitionStateEndpoint).where(
+        select(TransitionStateEndpoint)
+        .options(undefer(cast(Any, TransitionStateEndpoint.source_coordinates)))
+        .where(
             TransitionStateEndpoint.calculation_frame_id == calculation_frame.id,
         )
     ).all()
-    if len(endpoints) != 2:
+    if len(endpoints) != 2 or {e.direction for e in endpoints} != set(
+        TransitionStateEndpointDirection
+    ):
         return None
     source_molecules: list[tuple[Any, Chem.Mol]] = []
     for endpoint in endpoints:
@@ -916,6 +937,8 @@ def _reaction_components_from_persisted_endpoints(
             return None
         try:
             source_molecule = Chem.RenumberAtoms(Chem.Mol(topology.mol), permutation)
+            # Older stored topologies discarded bridgehead N and sulfinyl S stereo.
+            assign_rigid_center_stereo(source_molecule, endpoint.source_coordinates)
         except (RuntimeError, ValueError):
             return None
         source_molecules.append((endpoint.direction, source_molecule))
@@ -929,6 +952,24 @@ def _reaction_components_from_persisted_endpoints(
     return _reaction_components_from_source_endpoints(reactant, product)
 
 
+def _ts_matching_components(components: ReactionComponents) -> ReactionComponents:
+    # Topology persistence also imports geometry reconciliation at startup.
+    from .reaction_stereo_projection import ts_matching_components
+
+    return ts_matching_components(components)
+
+
+def ts_atom_map_translation(
+    source: ReactionComponents, target: ReactionComponents
+) -> ReactionAtomMapTranslation | None:
+    """Use one correspondence for both sides, keeping strict symmetry choices first."""
+    return canonical_reaction_atom_map_translation(
+        source, target
+    ) or canonical_reaction_atom_map_translation(
+        _ts_matching_components(source), _ts_matching_components(target)
+    )
+
+
 def _target_ts_geometry_atom_maps(
     session: Session,
     *,
@@ -936,22 +977,12 @@ def _target_ts_geometry_atom_maps(
     target_participants: Iterable[MappedReactionParticipant],
     source_geometry_atom_maps: Iterable[int],
 ) -> list[int] | None:
-    """Translate TS maps through the complete abstract reaction correspondence.
-
-    Concrete stereochemical variants inherit the template's TS relationship.
-    Endpoint stereo therefore does not constrain this inheritance; both
-    labelled reaction graphs must still agree on connectivity and atom links.
-    """
-
+    """Require a single stereo-preserving correspondence across both sides."""
     source_components = _reaction_components_from_participants(session, source_participants)
     target_components = _reaction_components_from_participants(session, target_participants)
     if source_components is None or target_components is None:
         return None
-    translation = canonical_reaction_atom_map_translation(
-        source_components,
-        target_components,
-        include_stereochemistry=False,
-    )
+    translation = ts_atom_map_translation(source_components, target_components)
     if translation is None:
         return None
     try:
@@ -982,10 +1013,9 @@ def _validated_target_ts_geometry_atom_maps(
     if (
         not source_mapping.verified
         or source_mapping.mapping_method != REACTION_TS_GEOMETRY_LINK_METHOD
-        or source_mapping.mapping_version != REACTION_TS_GEOMETRY_LINK_POLICY_VERSION
     ):
         logger.info(
-            "Not sharing legacy or unverified TS atom mapping for Geometry %s from mapped "
+            "Not sharing unverified or incompatible TS atom mapping for Geometry %s from mapped "
             "reaction %s",
             geometry.id,
             source_mapped_reaction.id,
@@ -1047,7 +1077,91 @@ def _validated_target_ts_geometry_atom_maps(
             error,
         )
         return None
+    if not ts_geometry_has_endpoint_evidence(
+        session,
+        geometry_id=_require_id(geometry, label="Geometry"),
+        mapped_reaction=target_mapped_reaction,
+        geometry_atom_maps=target_geometry_atom_maps,
+        source_reaction_id=source_mapped_reaction.id,
+        source_participants=source_participants,
+        source_geometry_maps=list(source_mapping.geometry_atom_map_numbers),
+        participants=target_participants,
+    ):
+        return None
     return target_geometry_atom_maps
+
+
+def ts_geometry_has_endpoint_evidence(
+    session: Session,
+    *,
+    geometry_id: UUID,
+    mapped_reaction: MappedReaction,
+    geometry_atom_maps: list[int],
+    source_reaction_id: UUID | None = None,
+    source_participants: tuple[MappedReactionParticipant, ...] | None = None,
+    source_geometry_maps: list[int] | None = None,
+    participants: tuple[MappedReactionParticipant, ...] | None = None,
+) -> bool:
+    """Verify a proposed transfer or repair from this Geometry's own endpoints."""
+    if participants is None:
+        participants = tuple(
+            session.exec(
+                select(MappedReactionParticipant).where(
+                    MappedReactionParticipant.mapped_reaction_id == mapped_reaction.id,
+                )
+            ).all()
+        )
+        if not _mapped_reaction_matches_participant_projection(
+            mapped_reaction.mapped_reaction_smiles, participants
+        ):
+            return False
+    target_components = _reaction_components_from_participants(session, participants)
+    if target_components is None:
+        return False
+    template = None
+    if source_participants is not None:
+        template = _reaction_components_from_participants(session, source_participants)
+        if template is None or source_geometry_maps is None:
+            return False
+    statement = (
+        select(CalculationFrame)
+        .join(
+            TransitionStateInference,
+            col(TransitionStateInference.calculation_frame_id) == col(CalculationFrame.id),
+        )
+        .where(
+            CalculationFrame.geometry_id == geometry_id,
+            TransitionStateInference.status == TransitionStateInferenceStatus.SUCCEEDED,
+            TransitionStateInference.logical_reaction_id == mapped_reaction.logical_reaction_id,
+        )
+    )
+    if source_reaction_id is not None:
+        statement = statement.where(
+            TransitionStateInference.mapped_reaction_id == source_reaction_id
+        )
+    frames = session.exec(statement)
+    for frame in frames:
+        if not is_transition_state_frame_eligible(frame.frame_role):
+            continue
+        components = _reaction_components_from_persisted_endpoints(session, frame)
+        if components is None:
+            continue
+        order = list(frame.observed_to_geometry_atom_indices)
+        if template is not None and source_geometry_maps is not None:
+            if _ts_transfer_matches_endpoints(
+                components,
+                template,
+                target_components,
+                order,
+                source_geometry_maps,
+                geometry_atom_maps,
+            ):
+                return True
+        elif _geometry_maps_match_endpoints(
+            components, target_components, order, geometry_atom_maps
+        ):
+            return True
+    return False
 
 
 def share_mapped_reaction_evidence(
@@ -1060,10 +1174,8 @@ def share_mapped_reaction_evidence(
 ) -> tuple[UUID, ...]:
     """Copy reusable source evidence to a concrete mapping instance.
 
-    A concrete mapping changes only the participant topology selected during
-    transfer.  Its transition-state geometry and every endpoint geometry whose
-    concrete topology is unchanged are therefore facts about the same physical
-    calculation and must be reused, not rediscovered from the target topology.
+    Unchanged participants can share endpoint geometries. Each TS Geometry
+    must independently reproduce the target from its own two signed endpoints.
     Geometry rows are project-local derived data; only the physical raw
     ArtifactFile object may be reused across projects. The mapping-specific
     node and node-geometry bindings are created inside the target project.
@@ -1209,12 +1321,8 @@ def share_mapped_reaction_evidence(
                 # The source binding has already passed endpoint eligibility.
                 thermodynamic_property_verified=True,
             )
-            _ensure_mapping(
-                session,
-                node_geometry=node_geometry,
-                coordinate_atom_maps=list(target_participant.atom_map_numbers),
-                mapped_smiles=target_participant.mapped_smiles,
-                cache=cache,
+            _ensure_participant_mapping(
+                session, node_geometry, target_participant, geometry, cache=cache
             )
             copied_geometry_ids.add(geometry_id)
             continue
@@ -1242,7 +1350,7 @@ def share_mapped_reaction_evidence(
         if target_geometry_atom_maps is None:
             logger.info(
                 "Not sharing TS Geometry %s between mapped reactions %s and %s: "
-                "participant atom correspondence is not unique",
+                "its own endpoints do not establish this mapped reaction",
                 geometry.id,
                 source_id,
                 target_id,
@@ -1261,7 +1369,7 @@ def share_mapped_reaction_evidence(
             component_key=source_binding.component_key,
             component_index=source_binding.component_index,
             participant=None,
-            prefer_primary=source_binding.is_primary,
+            prefer_primary=True,
             cache=cache,
             # The source TS binding already passed thermodynamic eligibility.
             thermodynamic_property_verified=True,
@@ -2118,6 +2226,63 @@ def _geometry_maps_from_creation_witness(
     return geometry_atom_maps
 
 
+def _geometry_maps_match_endpoints(
+    source_components: ReactionComponents,
+    target_components: ReactionComponents,
+    frame_to_geometry: list[int],
+    geometry_atom_maps: list[int],
+) -> bool:
+    """Prove the actual coordinate vector, including symmetric atom choices."""
+    if len(frame_to_geometry) != len(geometry_atom_maps):
+        return False
+    try:
+        witness = {
+            index + 1: geometry_atom_maps[geometry_index]
+            for index, geometry_index in enumerate(frame_to_geometry)
+        }
+        return (
+            _geometry_maps_from_creation_witness(
+                source_components, target_components, frame_to_geometry, witness
+            )
+            == geometry_atom_maps
+        )
+    except (IndexError, KeyError, ValueError, RuntimeError):
+        return False
+
+
+def _ts_transfer_matches_endpoints(
+    endpoints: ReactionComponents,
+    template: ReactionComponents,
+    target: ReactionComponents,
+    frame_to_geometry: list[int],
+    source_maps: list[int],
+    target_maps: list[int],
+) -> bool:
+    """Prove both signed endpoints, then compare the same labelled atom pairs.
+
+    The exact witness lets us use the template's stereo reference atoms. RDKit
+    can encode the same E/Z bond with different reference substituents on the
+    displaced graph and on its separately persisted participant fragments.
+    """
+    if not _geometry_maps_match_endpoints(endpoints, template, frame_to_geometry, source_maps):
+        return False
+    if len(target_maps) != len(source_maps) or set(target_maps) != set(source_maps):
+        return False
+    translation = dict(zip(source_maps, target_maps, strict=True))
+    try:
+        labelled = {
+            side: [(mol, [translation[number] for number in maps]) for mol, maps in entries]
+            for side, entries in template.items()
+        }
+        if serialize_reaction_components(labelled) == serialize_reaction_components(target):
+            return True
+        return serialize_reaction_components(
+            _ts_matching_components(labelled)
+        ) == serialize_reaction_components(_ts_matching_components(target))
+    except (KeyError, RuntimeError, ValueError):
+        return False
+
+
 def bind_transition_state_frame(
     session: Session,
     *,
@@ -2210,7 +2375,12 @@ def bind_transition_state_frame(
                 target_components,
                 frame_to_geometry,
             )
-    if geometry_atom_maps is None:
+    if geometry_atom_maps is None or (
+        creation_source_maps is None
+        and not _geometry_maps_match_endpoints(
+            source_components, target_components, frame_to_geometry, geometry_atom_maps
+        )
+    ):
         raise ValueError(
             "TS source reaction does not map bijectively to the persisted Geometry and reaction"
         )
@@ -2251,26 +2421,15 @@ def bind_transition_state_frame(
         ).first()
     if (
         existing_mapping is not None
-        and len(existing_mapping.geometry_atom_map_numbers) == geometry.atom_count
+        and existing_mapping.geometry_atom_map_numbers != geometry_atom_maps
+        and _geometry_maps_match_endpoints(
+            source_components,
+            target_components,
+            frame_to_geometry,
+            list(existing_mapping.geometry_atom_map_numbers),
+        )
     ):
-        existing_source_maps = [
-            existing_mapping.geometry_atom_map_numbers[index] for index in frame_to_geometry
-        ]
-        candidate_components = {
-            side: [
-                (mol, [existing_source_maps[number - 1] for number in maps])
-                for mol, maps in entries
-            ]
-            for side, entries in source_components.items()
-        }
-        try:
-            same_labelled_reaction = serialize_reaction_components(
-                candidate_components
-            ) == serialize_reaction_components(target_components)
-        except (ValueError, RuntimeError):
-            same_labelled_reaction = False
-        if same_labelled_reaction:
-            geometry_atom_maps = list(existing_mapping.geometry_atom_map_numbers)
+        geometry_atom_maps = list(existing_mapping.geometry_atom_map_numbers)
     mapping = _ensure_mapping(
         session,
         node_geometry=node_geometry,
@@ -2328,4 +2487,6 @@ __all__ = [
     "reconcile_mapped_reaction_with_geometries",
     "resolve_endpoint_node",
     "share_mapped_reaction_evidence",
+    "ts_atom_map_translation",
+    "ts_geometry_has_endpoint_evidence",
 ]

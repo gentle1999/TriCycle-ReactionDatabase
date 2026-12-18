@@ -20,6 +20,9 @@ from tricycle_reaction_db.application.services.mapped_geometry_atom_order import
 from tricycle_reaction_db.application.services.reaction_commands import (
     _atom_maps_in_persisted_topology_order,
 )
+from tricycle_reaction_db.application.services.reaction_geometry_reconciliation import (
+    ts_geometry_has_endpoint_evidence,
+)
 from tricycle_reaction_db.application.services.reactions import (
     atom_maps_from_source_order,
     mapped_smiles_for_geometry,
@@ -315,7 +318,14 @@ async def _repair_candidates(
                 )
             except ValueError:
                 continue
-            candidates.add(tuple(candidate))
+            if await session.run_sync(
+                ts_geometry_has_endpoint_evidence,
+                geometry_id=geometry.id,
+                mapped_reaction=target_reaction,
+                geometry_atom_maps=candidate,
+                source_reaction_id=source_reaction_id,
+            ):
+                candidates.add(tuple(candidate))
 
         if len(candidates) == 1:
             repairs.append(
@@ -338,7 +348,7 @@ async def _repair_candidates(
                     unresolved_reason=(
                         "no unique source-to-reaction map transfer"
                         if candidates
-                        else "no source-derived vector conserves the target reaction elements"
+                        else "no source-derived vector reproduces both mapped endpoints"
                     ),
                 )
             )

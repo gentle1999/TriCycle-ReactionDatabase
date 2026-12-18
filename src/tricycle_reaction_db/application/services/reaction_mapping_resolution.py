@@ -18,6 +18,7 @@ from tricycle_reaction_db.application.services._persistence import (
     _require_id,
 )
 from tricycle_reaction_db.application.services.canonical_atom_mapping import (
+    ReactionComponents,
     canonical_atom_index_mapping,
 )
 from tricycle_reaction_db.application.services.canonical_reaction_identity import (
@@ -29,9 +30,13 @@ from tricycle_reaction_db.application.services.mapped_geometry_atom_order import
 )
 from tricycle_reaction_db.application.services.reaction_geometry_reconciliation import (
     ReconciliationBatchCache,
+    _reaction_components_from_participants,
+    _reaction_components_from_persisted_endpoints,
+    _ts_transfer_matches_endpoints,
     reconcile_mapped_reaction_with_geometries,
     resolve_endpoint_node,
     share_mapped_reaction_evidence,
+    ts_atom_map_translation,
 )
 from tricycle_reaction_db.application.services.reaction_topology_membership import (
     ensure_concrete_topology_memberships,
@@ -47,6 +52,7 @@ from tricycle_reaction_db.application.services.topology_abstraction import (
     backfill_stereo_abstraction_downstreams,
     ensure_topology_upstreams,
 )
+from tricycle_reaction_db.core.chemistry_config import REACTION_TS_GEOMETRY_LINK_METHOD
 from tricycle_reaction_db.db.models import (
     CalculationFrame,
     Geometry,
@@ -54,10 +60,19 @@ from tricycle_reaction_db.db.models import (
     LogicalReaction,
     LogicalReactionParticipant,
     MappedReaction,
+    MappedReactionNode,
+    MappedReactionNodeGeometry,
+    MappedReactionNodeGeometryMapping,
     MappedReactionParticipant,
     MolecularTopology,
+    TransitionStateInference,
 )
-from tricycle_reaction_db.domain.enums import LogicalReactionParticipantSide
+from tricycle_reaction_db.domain.enums import (
+    LogicalReactionParticipantSide,
+    MappedReactionNodeRole,
+    TransitionStateInferenceStatus,
+)
+from tricycle_reaction_db.domain.reaction_frames import is_transition_state_frame_eligible
 
 
 def _require_project_owner(entity: Any, *, label: str) -> UUID:
@@ -684,6 +699,83 @@ def _strict_topology_representatives(
     return tuple(representatives)
 
 
+def _can_expand_inferred_variant(
+    session: Session,
+    source: MappedReaction,
+    participants: tuple[MappedReactionParticipant, ...],
+    candidate: ReactionComponents,
+    required_topologies: set[UUID],
+) -> bool:
+    """Require observed inputs and a transferable TS before creating an inferred branch."""
+    inferred = session.exec(
+        select(TransitionStateInference.id)
+        .where(
+            TransitionStateInference.logical_reaction_id == source.logical_reaction_id,
+            TransitionStateInference.status == TransitionStateInferenceStatus.SUCCEEDED,
+        )
+        .limit(1)
+    ).first()
+    if inferred is None:
+        # Explicit templates can be defined before any calculations arrive.
+        return True
+    observed = session.exec(
+        select(col(Geometry.topology_id))
+        .join(CalculationFrame, col(CalculationFrame.geometry_id) == col(Geometry.id))
+        .where(
+            Geometry.project_id == source.project_id,
+            col(Geometry.topology_id).in_(required_topologies),
+        )
+        .distinct()
+    )
+    if not required_topologies.issubset(observed):
+        return False
+    template = _reaction_components_from_participants(session, participants)
+    if template is None:
+        return False
+    translation = ts_atom_map_translation(template, candidate)
+    if translation is None:
+        return False
+    binding = MappedReactionNodeGeometry
+    mapping = MappedReactionNodeGeometryMapping
+    witnesses = session.exec(
+        select(CalculationFrame, mapping.geometry_atom_map_numbers)
+        .select_from(CalculationFrame)
+        .join(
+            TransitionStateInference,
+            col(TransitionStateInference.calculation_frame_id) == col(CalculationFrame.id),
+        )
+        .join(binding, col(binding.geometry_id) == col(CalculationFrame.geometry_id))
+        .join(
+            MappedReactionNode, col(MappedReactionNode.id) == col(binding.mapped_reaction_node_id)
+        )
+        .join(mapping, col(mapping.mapped_reaction_node_geometry_id) == col(binding.id))
+        .where(
+            TransitionStateInference.mapped_reaction_id == source.id,
+            TransitionStateInference.status == TransitionStateInferenceStatus.SUCCEEDED,
+            MappedReactionNode.mapped_reaction_id == source.id,
+            MappedReactionNode.role == MappedReactionNodeRole.TRANSITION_STATE,
+            mapping.verified,
+            mapping.mapping_method == REACTION_TS_GEOMETRY_LINK_METHOD,
+        )
+    )
+    for frame, source_maps in witnesses:
+        if not is_transition_state_frame_eligible(frame.frame_role):
+            continue
+        if not set(source_maps).issubset(translation.source_to_target):
+            continue
+        endpoints = _reaction_components_from_persisted_endpoints(session, frame)
+        if endpoints is not None and _ts_transfer_matches_endpoints(
+            endpoints,
+            template,
+            candidate,
+            list(frame.observed_to_geometry_atom_indices),
+            list(source_maps),
+            [translation.source_to_target[number] for number in source_maps],
+        ):
+            return True
+    return False
+
+
 def ensure_mapped_reactions_for_concrete_topology(
     session: Session,
     concrete_topology: MolecularTopology,
@@ -792,19 +884,18 @@ def ensure_mapped_reactions_for_concrete_topology(
                 source_mapped_reaction,
                 target_topologies,
             )
-            identity = canonical_reaction_identity(
-                {
-                    side: [
-                        (topology.mol, transferred.atom_maps_by_template[key])
-                        for key, topology in transferred.concrete_topologies_by_template.items()
-                        if key[0] == side
-                    ]
-                    for side in (
-                        LogicalReactionParticipantSide.REACTANT,
-                        LogicalReactionParticipantSide.PRODUCT,
-                    )
-                }
-            )
+            candidate_components = {
+                side: [
+                    (topology.mol, transferred.atom_maps_by_template[key])
+                    for key, topology in transferred.concrete_topologies_by_template.items()
+                    if key[0] == side
+                ]
+                for side in (
+                    LogicalReactionParticipantSide.REACTANT,
+                    LogicalReactionParticipantSide.PRODUCT,
+                )
+            }
+            identity = canonical_reaction_identity(candidate_components)
             canonical_maps = {
                 key: tuple(identity.source_map_to_canonical[number] for number in numbers)
                 for key, numbers in transferred.atom_maps_by_template.items()
@@ -835,6 +926,21 @@ def ensure_mapped_reactions_for_concrete_topology(
                 topology_context=topology_context,
             )
             if mapped_reaction is None:
+                # Endpoint fragments alone are not observations. An unchanged
+                # product may still be waiting for its own calculation.
+                required = {
+                    _require_id(topology, label="MolecularTopology")
+                    for (side, _), topology in target_topologies.items()
+                    if side == LogicalReactionParticipantSide.REACTANT
+                }
+                if not _can_expand_inferred_variant(
+                    session,
+                    source_mapped_reaction,
+                    source_participants,
+                    candidate_components,
+                    required | {concrete_topology_id},
+                ):
+                    continue
                 mapped_reaction = persist_mapped_reaction(
                     session,
                     logical_reaction,

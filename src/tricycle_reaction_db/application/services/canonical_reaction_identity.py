@@ -1,6 +1,7 @@
 """Reactant traversal defines reaction maps; source labels are provenance only."""
 
-from collections.abc import Mapping, Sequence
+from collections import Counter
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from rdkit import Chem, rdBase
@@ -14,7 +15,7 @@ from tricycle_reaction_db.application.services.canonical_atom_mapping import (
 from tricycle_reaction_db.domain.enums import LogicalReactionParticipantSide as Side
 from tricycle_reaction_db.ingestion.normalization import serialize_molecule_smiles
 
-REACTION_INDEX_POLICY = "canonical-reactant-joint-correspondence-v2"
+REACTION_INDEX_POLICY = "canonical-reactant-joint-correspondence-v3"
 
 
 def derived_reaction_variant_key(
@@ -114,7 +115,9 @@ def _ranking_projection(molecule: Chem.Mol) -> Chem.Mol:
     return projected
 
 
-def _joint_order(reactant: Chem.Mol, product: Chem.Mol) -> list[int]:
+def _joint_orders(
+    reactant: Chem.Mol, product: Chem.Mol, stereo_atoms: set[int]
+) -> Iterator[list[int]]:
     """Resolve precursor symmetries with the complete atom-correspondence graph.
 
     Two coloured layers retain both endpoint graphs and correspondence edges.
@@ -126,9 +129,11 @@ def _joint_order(reactant: Chem.Mol, product: Chem.Mol) -> list[int]:
     for side, molecule in enumerate((reactant, product)):
         molecule.UpdatePropertyCache(strict=False)
         Chem.FastFindRings(molecule)
+        # Rank connectivity here. Using local CW/CCW tags for these colours
+        # can split equivalent centres before a shared traversal is known.
         endpoint_classes = list(
             Chem.CanonicalRankAtoms(
-                molecule, breakTies=False, includeChirality=True, includeIsotopes=True
+                molecule, breakTies=False, includeChirality=False, includeIsotopes=True
             )
         )
         for atom in molecule.GetAtoms():  # type: ignore[no-untyped-call]
@@ -166,8 +171,36 @@ def _joint_order(reactant: Chem.Mol, product: Chem.Mol) -> list[int]:
         atom.SetIsotope(palette[colour])
         atom.SetNoImplicit(True)
     graph.UpdatePropertyCache(strict=False)
-    ranks = list(Chem.CanonicalRankAtoms(graph, breakTies=True))
-    return sorted(range(count), key=ranks.__getitem__)
+    # The cleaned ranking projection can lose assigned bridgehead N and
+    # sulfinyl S stereo. Symmetric atoms in that projection need not be
+    # interchangeable in the actual labelled graphs. Individualize the
+    # unresolved stereo neighbourhoods only, never every equivalent methyl H.
+    visited = 0
+
+    def orders(marker: int) -> Iterator[list[int]]:
+        nonlocal visited
+        visited += 1
+        if visited > 4096:
+            raise ValueError("reaction stereo symmetry exceeds the canonicalization budget")
+        if stereo_atoms:
+            classes = list(Chem.CanonicalRankAtoms(graph, breakTies=False))[:count]
+            sizes = Counter(classes)
+            tied = {classes[i] for i in stereo_atoms if sizes[classes[i]] > 1}
+            if tied:
+                selected = min(tied)
+                for index, rank in enumerate(classes):
+                    if rank != selected:
+                        continue
+                    vertex = graph.GetAtomWithIdx(index)
+                    original = vertex.GetIsotope()
+                    vertex.SetIsotope(marker)
+                    yield from orders(marker + 1)
+                    vertex.SetIsotope(original)
+                return
+        ranks = list(Chem.CanonicalRankAtoms(graph, breakTies=True))
+        yield sorted(range(count), key=ranks.__getitem__)
+
+    yield from orders(len(palette) + 1)
 
 
 def canonical_reaction_identity(components: ReactionComponents) -> CanonicalReactionIdentity:
@@ -193,21 +226,36 @@ def canonical_reaction_identity(components: ReactionComponents) -> CanonicalReac
 
     ranking_reactant = _ranking_projection(reactant)
     ranking_product = _ranking_projection(product)
-    joint_order = _joint_order(ranking_reactant, ranking_product)
-    precursor = Chem.RenumberAtoms(ranking_reactant, joint_order)
-    canonical = _canonical_smiles(precursor, include_stereochemistry=True)
-    if canonical is None:
-        raise ValueError("reactant cannot establish a lossless canonical atom traversal")
-    source_order = [joint_order[index] for index in canonical[1]]
-    source_to_map = {reactant_maps[index]: number for number, index in enumerate(source_order, 1)}
-    rendered: list[str] = []
-    for molecule in (reactant, product):
-        mapped = _map_free(molecule)
-        for atom, source_map in zip(mapped.GetAtoms(), reactant_maps, strict=True):  # type: ignore[no-untyped-call]
-            atom.SetAtomMapNum(source_to_map[source_map])
-        rendered.append(
-            serialize_molecule_smiles(mapped, preserve_atom_maps=True, all_hs_explicit=True)
+    stereo_atoms = {
+        index
+        for molecule in (reactant, product)
+        for atom in molecule.GetAtoms()  # type: ignore[no-untyped-call]
+        if atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
+        for index in (atom.GetIdx(), *(n.GetIdx() for n in atom.GetNeighbors()))
+    }
+
+    def render(joint_order: list[int]) -> CanonicalReactionIdentity:
+        precursor = Chem.RenumberAtoms(ranking_reactant, joint_order)
+        canonical = _canonical_smiles(precursor, include_stereochemistry=True)
+        if canonical is None:
+            raise ValueError("reactant cannot establish a lossless canonical atom traversal")
+        source_order = [joint_order[index] for index in canonical[1]]
+        source_to_map = {
+            reactant_maps[index]: number for number, index in enumerate(source_order, 1)
+        }
+        rendered: list[str] = []
+        for molecule in (reactant, product):
+            mapped = _map_free(molecule)
+            for atom, source_map in zip(mapped.GetAtoms(), reactant_maps, strict=True):  # type: ignore[no-untyped-call]
+                atom.SetAtomMapNum(source_to_map[source_map])
+            rendered.append(
+                serialize_molecule_smiles(mapped, preserve_atom_maps=True, all_hs_explicit=True)
+            )
+        return CanonicalReactionIdentity(
+            smiles=f"{rendered[0]}>>{rendered[1]}", source_map_to_canonical=source_to_map
         )
-    return CanonicalReactionIdentity(
-        smiles=f"{rendered[0]}>>{rendered[1]}", source_map_to_canonical=source_to_map
-    )
+
+    # Always compare and return the two original stereochemical graphs with
+    # the same permutation, including the witness needed for TS coordinates.
+    orders = _joint_orders(ranking_reactant, ranking_product, stereo_atoms)
+    return min(map(render, orders), key=lambda item: item.smiles)

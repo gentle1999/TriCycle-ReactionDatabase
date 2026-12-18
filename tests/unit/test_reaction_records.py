@@ -859,10 +859,12 @@ def test_shared_ts_geometry_maps_are_rebased_between_mapping_variants(
     ("source_smiles", "target_smiles"),
     [("F/C=C/Cl", "F/C=C\\Cl"), ("F[C@H](Cl)Br", "F[C@@H](Cl)Br")],
 )
-def test_concrete_stereo_variant_inherits_ts_with_rebased_atom_maps(
+@pytest.mark.parametrize("changed_side", list(LogicalReactionParticipantSide))
+def test_concrete_stereo_variant_rejects_ts_even_with_rebased_atom_maps(
     monkeypatch: pytest.MonkeyPatch,
     source_smiles: str,
     target_smiles: str,
+    changed_side: LogicalReactionParticipantSide,
 ) -> None:
     source_molecule = Chem.MolFromSmiles(source_smiles)
     target_molecule = Chem.MolFromSmiles(target_smiles)
@@ -895,10 +897,10 @@ def test_concrete_stereo_variant_inherits_ts_with_rebased_atom_maps(
         )
     ]
     target_participants = [
-        participant(
-            LogicalReactionParticipantSide.REACTANT, target_topology_id, translated_maps[::-1]
-        ),
-        participant(LogicalReactionParticipantSide.PRODUCT, source_topology_id, translated_maps),
+        participant(side, target_topology_id, translated_maps[::-1])
+        if side is changed_side
+        else participant(side, source_topology_id, translated_maps)
+        for side in LogicalReactionParticipantSide
     ]
     source_reaction = ">>".join(participant.mapped_smiles for participant in source_participants)
     target_reaction = ">>".join(participant.mapped_smiles for participant in target_participants)
@@ -920,7 +922,7 @@ def test_concrete_stereo_variant_inherits_ts_with_rebased_atom_maps(
         ),
         geometry=geometry,
     )
-    assert inherited_maps == [2, 1, 3, 4]
+    assert inherited_maps is None
 
 
 @pytest.mark.parametrize("cross_project", [False, True])
