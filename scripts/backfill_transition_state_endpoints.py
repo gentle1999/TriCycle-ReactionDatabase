@@ -14,6 +14,10 @@ from sqlmodel import col, select
 from tricycle_reaction_db.application.services.mapped_geometry_atom_order import (
     mapped_reaction_atom_signatures,
 )
+from tricycle_reaction_db.application.services.verified_irc import (
+    IRCInference,
+    restore_verified_irc,
+)
 from tricycle_reaction_db.db.models import (
     ArtifactFile,
     ArtifactIngestion,
@@ -142,7 +146,26 @@ def _reinference_settings(inferred: _SuccessfulInference | _FailedInference) -> 
                 "imaginary_mode_index": inferred.imaginary_mode_index,
             }
         )
+    if isinstance(inferred, IRCInference):
+        settings.update(inferred.settings())
     return settings
+
+
+def _check_reviewed_binding(
+    frame: CalculationFrame, geometry: Geometry, inferred: _SuccessfulInference
+) -> None:
+    if not isinstance(inferred, IRCInference):
+        return
+    proof = inferred.evidence
+    if (
+        geometry.project_id != proof.project_id
+        or frame.file_frame_index != proof.file_frame_index
+        or frame.observed_coordinate_hash != proof.observed_coordinate_hash
+        or frame.charge != proof.charge
+        or frame.multiplicity != proof.multiplicity
+        or frame.negative_frequency_count != 1
+    ):
+        raise ValueError("Verified IRC does not match the persisted TS frame")
 
 
 def _source_inference_for(
@@ -252,6 +275,7 @@ def _mark_reinference_succeeded(
     geometry = session.get(Geometry, frame.geometry_id)
     if geometry is None or geometry.project_id is None:
         raise RuntimeError("TS re-inference frame is missing its project-owned Geometry")
+    _check_reviewed_binding(frame, geometry, inferred)
     topology_context = GeometryPersistenceContext(project_id=geometry.project_id)
     old_logical_reaction_id = inference.logical_reaction_id
     old_mapped_reaction_id = inference.mapped_reaction_id
@@ -288,7 +312,11 @@ def _mark_reinference_succeeded(
     inference.imaginary_mode_index = inferred.imaginary_mode_index
     inference.imaginary_frequency_cm1 = inferred.imaginary_frequency_cm1
     inference.status = TransitionStateInferenceStatus.SUCCEEDED
-    inference.inference_method = "molop/possible_pre_post_ts"
+    inference.inference_method = (
+        inferred.evidence.method
+        if isinstance(inferred, IRCInference)
+        else "molop/possible_pre_post_ts"
+    )
     inference.inference_settings = {
         **_reinference_settings(inferred),
         **reaction_index_snapshot,
@@ -417,6 +445,7 @@ async def _reinfer_all(
         _SuccessfulInference,
     )
     from tricycle_reaction_db.application.services.artifact_uploads import (
+        _parse_calculation_output,
         infer_transition_states_from_calculation_output,
     )
 
@@ -439,7 +468,11 @@ async def _reinfer_all(
                     f"{len(unlinked_reaction_ids)}"
                 )
     statement = (
-        select(TransitionStateInference, ArtifactFile)
+        select(TransitionStateInference, ArtifactFile, ArtifactIngestion)
+        .join(
+            ArtifactIngestion,
+            col(TransitionStateInference.artifact_ingestion_id) == col(ArtifactIngestion.id),
+        )
         .join(
             ParseRevision,
             col(TransitionStateInference.parse_revision_id) == col(ParseRevision.id),
@@ -461,16 +494,19 @@ async def _reinfer_all(
 
     stores: dict[str, RustFSObjectStore] = {}
     settings = RustFSSettings()
-    cached_key: tuple[str, str] | None = None
+    cached_key: UUID | None = None
     parsed: Any | None = None
     touched_ingestions: set[tuple[UUID, UUID]] = set()
     try:
         inference_rows = (await session.exec(statement)).all()
-        for inference, artifact in inference_rows:
+        for inference, artifact, ingestion in inference_rows:
             result.scanned += 1
             inference_id_value = inference.id
-            cache_key = (artifact.bucket, artifact.object_key)
+            # Equal object bytes can be shared across projects. Reviewed endpoints cannot.
+            cache_key = ingestion.artifact_file_id
             try:
+                if cache_key != artifact.id:
+                    raise ValueError("TS inference and parse revision have different source files")
                 if cache_key != cached_key:
                     if invalid_mappings_only:
                         print(
@@ -484,11 +520,18 @@ async def _reinfer_all(
                         RustFSObjectStore(settings.model_copy(update={"bucket": artifact.bucket})),
                     )
                     payload = await asyncio.to_thread(store.get_bytes, artifact.object_key)
-                    parsed = await asyncio.to_thread(
-                        infer_transition_states_from_calculation_output,
-                        payload,
-                        artifact.original_filename,
-                    )
+                    if ingestion.verified_irc_evidence is not None:
+                        raw = await asyncio.to_thread(
+                            _parse_calculation_output, payload, artifact.original_filename
+                        )
+                        restored = await session.run_sync(restore_verified_irc, ingestion, raw)
+                        parsed = restored.inferences
+                    else:
+                        parsed = await asyncio.to_thread(
+                            infer_transition_states_from_calculation_output,
+                            payload,
+                            artifact.original_filename,
+                        )
                     cached_key = cache_key
                 if parsed is None:
                     raise RuntimeError("TS re-inference source cache was not initialized")
@@ -600,7 +643,11 @@ def _backfill(
     result = BackfillResult()
     session.exec(text(f"SET LOCAL statement_timeout = {statement_timeout_ms}"))
     statement = (
-        select(TransitionStateInference, ArtifactFile)
+        select(TransitionStateInference, ArtifactFile, ArtifactIngestion)
+        .join(
+            ArtifactIngestion,
+            col(TransitionStateInference.artifact_ingestion_id) == col(ArtifactIngestion.id),
+        )
         .join(
             ParseRevision,
             col(TransitionStateInference.parse_revision_id) == col(ParseRevision.id),
@@ -615,11 +662,11 @@ def _backfill(
     if limit is not None:
         statement = statement.limit(limit)
 
-    parsed_cache: dict[tuple[str, str], Any] = {}
+    parsed_cache: dict[UUID, Any] = {}
     stores: dict[str, RustFSObjectStore] = {}
     settings = RustFSSettings()
     try:
-        for inference, artifact in session.exec(statement).all():
+        for inference, artifact, ingestion in session.exec(statement).all():
             result.scanned += 1
             frame_id = inference.calculation_frame_id
             if frame_id is None:
@@ -628,8 +675,11 @@ def _backfill(
             if not replace and _has_both_endpoints(session, frame_id):
                 result.skipped += 1
                 continue
-            cache_key = (artifact.bucket, artifact.object_key)
+            # Equal object bytes can be shared across projects. Reviewed endpoints cannot.
+            cache_key = ingestion.artifact_file_id
             try:
+                if cache_key != artifact.id:
+                    raise ValueError("TS inference and parse revision have different source files")
                 parsed = parsed_cache.get(cache_key)
                 if parsed is None:
                     store = stores.setdefault(
@@ -640,6 +690,7 @@ def _backfill(
                         store.get_bytes(artifact.object_key),
                         artifact.original_filename,
                     )
+                    parsed = restore_verified_irc(session, ingestion, parsed)
                     parsed_cache[cache_key] = parsed
                 inferred = next(
                     (
@@ -660,6 +711,7 @@ def _backfill(
                 geometry = session.get(Geometry, frame.geometry_id)
                 if geometry is None or geometry.project_id is None:
                     raise RuntimeError("TS inference frame is missing its project-owned Geometry")
+                _check_reviewed_binding(frame, geometry, inferred)
                 topology_context = GeometryPersistenceContext(project_id=geometry.project_id)
                 if not dry_run:
                     with session.begin_nested():
@@ -691,14 +743,17 @@ def _backfill(
                         )
                         inference.logical_reaction_id = logical_reaction_id
                         inference.mapped_reaction_id = mapped_reaction_id
+                        if isinstance(inferred, IRCInference):
+                            inference.inference_method = inferred.evidence.method
                         inference_settings = {
                             **inference.inference_settings,
+                            "endpoint_selection": "molop.possible_pre_post_ts",
+                            **(inferred.settings() if isinstance(inferred, IRCInference) else {}),
                             **_reaction_index_snapshot(
                                 session,
                                 mapped_reaction_id=mapped_reaction_id,
                                 source_atom_maps=source_atom_maps,
                             ),
-                            "endpoint_selection": "molop.possible_pre_post_ts",
                         }
                         for key in ("sampling_min_ratio", "sampling_max_ratio", "sampling_steps"):
                             inference_settings.pop(key, None)

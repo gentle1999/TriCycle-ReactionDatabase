@@ -77,8 +77,9 @@ docker compose -f compose.yaml -f compose.compute.yaml \
 ## 补齐具体化反应继承的 TS 关联
 
 `scripts/backfill_inherited_transition_states.py` 按同一项目和逻辑反应查找缺失的 TS
-关联，仅继承当前策略下已验证的 TS 原子映射，并校验完整反应图的跨侧原子对应。
-具体端点的立体标记差异不会阻止继承；原始 Geometry、计算帧和端点拓扑保持原样。
+关联。每个 TS 都用同一计算帧的两个位移端点严格重建源映射，再用同一组原子对应
+核验目标反应的两侧。仅允许非桥头可翻转规则覆盖的立体差异。桥头氮、其他稳定立体
+中心及同位素必须匹配。原始 Geometry、计算帧和端点拓扑保持原样。
 每个反应对独立事务提交，受影响的热力学 profile 入队刷新，重复执行跳过已有绑定。
 
 ```bash

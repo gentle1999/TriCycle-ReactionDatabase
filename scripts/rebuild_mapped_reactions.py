@@ -30,6 +30,7 @@ from scripts.backfill_transition_state_endpoints import (  # noqa: E402
 )
 from tricycle_reaction_db.application.services.artifact_upload_types import _SuccessfulInference
 from tricycle_reaction_db.application.services.artifact_uploads import (
+    _parse_calculation_output,
     infer_transition_states_from_calculation_output,
 )
 from tricycle_reaction_db.application.services.canonical_reaction_identity import (
@@ -38,9 +39,11 @@ from tricycle_reaction_db.application.services.canonical_reaction_identity impor
 from tricycle_reaction_db.application.services.reactions import (
     reindex_mapped_reaction_endpoint_geometry_components,
 )
+from tricycle_reaction_db.application.services.verified_irc import restore_verified_irc
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.db.models import (
     ArtifactFile,
+    ArtifactIngestion,
     CalculationFrame,
     LogicalReaction,
     LogicalReactionParticipant,
@@ -1101,12 +1104,20 @@ def run(args: argparse.Namespace) -> int:
                             inference = session.get(TransitionStateInference, UUID(entry["id"]))
                             if inference is None:
                                 raise RebuildBlocked("planned source inference no longer exists")
-                            artifact = session.get(ArtifactFile, UUID(entry["artifact_id"]))
-                            if (
-                                artifact is None
-                                or artifact.content_sha256 != entry["content_sha256"]
-                                or str(artifact.project_id) != str(entry["project_id"])
-                            ):
+                            artifact, ingestion = session.exec(
+                                select(ArtifactFile, ArtifactIngestion)
+                                .join(
+                                    ArtifactIngestion,
+                                    col(ArtifactIngestion.artifact_file_id) == col(ArtifactFile.id),
+                                )
+                                .where(
+                                    col(ArtifactFile.id) == UUID(entry["artifact_id"]),
+                                    col(ArtifactIngestion.id) == inference.artifact_ingestion_id,
+                                )
+                            ).one()
+                            if artifact.content_sha256 != entry["content_sha256"] or str(
+                                artifact.project_id
+                            ) != str(entry["project_id"]):
                                 raise RebuildBlocked("source artifact changed or is missing")
                             if _resume_complete(session, inference, entry, state):
                                 result = {"status": "already_updated"}
@@ -1116,6 +1127,7 @@ def run(args: argparse.Namespace) -> int:
                                     artifact.object_key,
                                     artifact.original_filename,
                                 )
+                                reviewed = ingestion.verified_irc_evidence is not None
                                 session.rollback()
                                 if cached_artifact != entry["artifact_id"]:
                                     print(
@@ -1138,12 +1150,16 @@ def run(args: argparse.Namespace) -> int:
                                         raise RebuildBlocked(
                                             "raw artifact SHA256 verification failed"
                                         )
-                                    parsed = {
-                                        item.file_frame_index: item
-                                        for item in infer_transition_states_from_calculation_output(
+                                    if reviewed:
+                                        raw = _parse_calculation_output(payload, filename)
+                                        outcomes = restore_verified_irc(
+                                            session, ingestion, raw
+                                        ).inferences
+                                    else:
+                                        outcomes = infer_transition_states_from_calculation_output(
                                             payload, filename
                                         )
-                                    }
+                                    parsed = {item.file_frame_index: item for item in outcomes}
                                     cached_artifact = entry["artifact_id"]
                                 inferred = parsed.get(entry["file_frame_index"])
                                 if not isinstance(inferred, _SuccessfulInference):

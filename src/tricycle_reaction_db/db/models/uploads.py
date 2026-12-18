@@ -396,6 +396,12 @@ class ArtifactIngestion(SQLModel, table=True):
         default_factory=dict,
         sa_column=Column(JSONB, nullable=False),
     )
+    # Reviewed evidence belongs to the project file, not to one parse revision
+    # or the (content-addressed, cross-project) parser cache.
+    verified_irc_evidence: dict[str, Any] | None = Field(
+        default=None,
+        sa_column=Column(JSONB(none_as_null=True), nullable=True),
+    )
     artifact_file: "ArtifactFile" = Relationship(back_populates="ingestion")
     transition_state_inferences: list["TransitionStateInference"] = Relationship(
         back_populates="artifact_ingestion",

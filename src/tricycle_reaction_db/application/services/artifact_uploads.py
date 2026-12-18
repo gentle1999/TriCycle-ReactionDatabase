@@ -166,6 +166,11 @@ from tricycle_reaction_db.application.services.reaction_geometry_reconciliation 
 )
 from tricycle_reaction_db.application.services.shared_parse import input_key, reuse_parse
 from tricycle_reaction_db.application.services.ts_endpoint_fallback import endpoint_provenance
+from tricycle_reaction_db.application.services.verified_irc import (
+    IRCInference,
+    restore_verified_irc,
+    verified_irc_frames,
+)
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.core.units import CM_INVERSE, magnitude_in
 from tricycle_reaction_db.db.models import (
@@ -1677,6 +1682,7 @@ def _parse_calculation_output(payload: bytes, filename: str) -> _ParsedArtifact:
         return _parsed_artifact_from_chem_file(
             chem_file,
             source_compression=source_compression,
+            artifact_sha256=sha256(payload).hexdigest(),
         )
 
 
@@ -2463,7 +2469,7 @@ def _normalize_transition_state_endpoint_topology(
         preserve_source_atom_order=True,
         reconstruction_method=(
             validation["method"]
-            if validation["validation_status"] == "unverified"
+            if validation["validation_status"] == "unverified" or "irc_log_sha256" in validation
             else "molop/possible_pre_post_ts"
         ),
         reconstruction_version=validation.get("openbabel_version", MOLOP_VERSION),
@@ -2649,7 +2655,11 @@ def _resolve_and_bind_transition_state_reaction(
             session,
             CreateReactionCommand(
                 reaction=inferred.reaction_smiles,
-                mapped_reaction_kind=MappedReactionKind.OTHER,
+                mapped_reaction_kind=(
+                    MappedReactionKind.IRC_SUPPORTED
+                    if isinstance(inferred, IRCInference)
+                    else MappedReactionKind.OTHER
+                ),
             ),
             defer_thermodynamic_refresh=is_transition_state_frame_eligible(
                 calculation_frame.frame_role
@@ -2823,6 +2833,24 @@ def _persist_successful_inference(
         "positive": endpoint_provenance(inferred.positive_endpoint),
     }
     strictly_validated = all(v["strict_validation_passed"] for v in endpoint_validation.values())
+    method = (
+        "molop/possible_pre_post_ts"
+        if strictly_validated
+        else "molop/possible_pre_post_ts+openbabel-fallback"
+    )
+    settings = {
+        "endpoint_selection": (
+            "molop.possible_pre_post_ts"
+            if strictly_validated
+            else "strict-per-side-with-openbabel-fallback"
+        ),
+        "endpoint_validation": endpoint_validation,
+        "strict_validation_passed": strictly_validated,
+        "side_topology": "MolOP side topology vote; missing sides optionally use Open Babel",
+    }
+    if isinstance(inferred, IRCInference):
+        method = inferred.evidence.method
+        settings = inferred.settings()
     inference_values = {
         "artifact_ingestion_id": _require_id(ingestion, label="ArtifactIngestion"),
         "artifact_ingestion": ingestion,
@@ -2832,23 +2860,12 @@ def _persist_successful_inference(
         "imaginary_mode_index": inferred.imaginary_mode_index,
         "imaginary_frequency_cm1": inferred.imaginary_frequency_cm1,
         "status": TransitionStateInferenceStatus.SUCCEEDED,
-        "inference_method": (
-            "molop/possible_pre_post_ts"
-            if strictly_validated
-            else "molop/possible_pre_post_ts+openbabel-fallback"
-        ),
+        "inference_method": method,
         "inference_settings": {
+            **settings,
             **_reaction_index_snapshot(
                 session, mapped_reaction_id=mapped_reaction_id, source_atom_maps=source_atom_maps
             ),
-            "endpoint_selection": (
-                "molop.possible_pre_post_ts"
-                if strictly_validated
-                else "strict-per-side-with-openbabel-fallback"
-            ),
-            "endpoint_validation": endpoint_validation,
-            "strict_validation_passed": strictly_validated,
-            "side_topology": "MolOP side topology vote; missing sides optionally use Open Babel",
             "reaction_side_semantics": "fragment-rich endpoint first",
             "direction_semantics": (
                 "measured signed displacement along the imaginary mode; "
@@ -3356,6 +3373,9 @@ def _persist_parsed_artifact(
     # ``persist_parsed_files`` before calling us.
     if not parsed.frame_records and parsed.source_frame_count:
         parsed = _materialize_parsed_artifacts([parsed])[0]
+    # The durable source reservation is project-specific. Do not replace
+    # endpoints in an upstream parse result shared by other projects.
+    parsed = restore_verified_irc(session, ingestion, parsed)
     has_parser_diagnostics = bool(parsed.parse_diagnostics) or any(
         record.frame.parse_completeness is ParseCompleteness.PARTIAL
         or bool(record.frame.parse_diagnostics)
@@ -3500,6 +3520,11 @@ def _persist_parsed_artifact(
         "latest_parse_revision_id": str(parse_revision_id),
         "latest_parse_revision_created": revision_created,
         "ts_selection": "frame.is_TS is True",
+        **(
+            {"verified_irc_frames": sorted(int(k) for k in ingestion.verified_irc_evidence)}
+            if ingestion.verified_irc_evidence
+            else {}
+        ),
         "inferred_reaction_identity": "shared topology-and-atom-mapping identity",
         "parse_completeness": (
             ParseCompleteness.PARTIAL.value
@@ -3844,6 +3869,11 @@ def _finalize_batch_ingestions(
             "latest_parse_revision_id": str(completion.parse_revision_id),
             "latest_parse_revision_created": completion.parse_revision_created,
             "ts_selection": "frame.is_TS is True",
+            **(
+                {"verified_irc_frames": sorted(int(k) for k in ingestion.verified_irc_evidence)}
+                if ingestion.verified_irc_evidence
+                else {}
+            ),
             "inferred_reaction_identity": "shared topology-and-atom-mapping identity",
             "parse_completeness": completion.parse_completeness.value,
             "parse_diagnostics": list(completion.parse_diagnostics),
@@ -4194,6 +4224,9 @@ def _run_clear_and_reset_parse_state(
         .with_for_update()
     ).all()
     for ingestion in ingestions:
+        # Still inside the cleanup transaction. A stale or missing review
+        # attachment must roll the deletion back before we reset the reservation.
+        verified_irc_frames(typed_session, ingestion)
         lease = (
             worker_lease_by_artifact_id.get(ingestion.artifact_file_id)
             if worker_lease_by_artifact_id is not None
@@ -4361,7 +4394,11 @@ def _prepare_inference_topology_records(
                         fragment,
                         add_hydrogens=False,
                         preserve_source_atom_order=False,
-                        reconstruction_method="molgr/possible_pre_post_ts",
+                        reconstruction_method=(
+                            inferred.evidence.method
+                            if isinstance(inferred, IRCInference)
+                            else "molgr/possible_pre_post_ts"
+                        ),
                         reconstruction_version=MOLOP_VERSION,
                         reconstruction_metadata={
                             "coordinate_frame": "calculation_frame.observed_coordinates",
@@ -4501,6 +4538,11 @@ def _inference_reaction_cache_key(
 
     payload = {
         "schema_version": "molop-inference-reaction-cache-v2",
+        **(
+            {"verified_irc": str(inferred.evidence.evidence_id)}
+            if isinstance(inferred, IRCInference)
+            else {}
+        ),
         "reaction_smiles": inferred.reaction_smiles,
         "negative_endpoint": _inference_molecule_cache_signature(inferred.negative_endpoint),
         "positive_endpoint": _inference_molecule_cache_signature(inferred.positive_endpoint),

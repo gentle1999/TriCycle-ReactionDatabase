@@ -36,6 +36,7 @@ from tricycle_reaction_db.application.services.artifact_upload_types import (
     _SuccessfulInference,
 )
 from tricycle_reaction_db.application.services.artifact_upload_validation import safe_parser_suffix
+from tricycle_reaction_db.application.services.verified_irc import IRCInference
 from tricycle_reaction_db.core.chemistry_config import (
     CALCULATION_PROTOCOL_VERSION,
     FORMULA_COMPOSITION_VERSION,
@@ -139,6 +140,8 @@ _EVIDENCE = TypeAdapter(FileEvidence)
 
 
 def encode_snapshot(parsed: _ParsedArtifact) -> tuple[bytes, dict[bytes, bytes]]:
+    if any(isinstance(i, IRCInference) for i in parsed.inferences):
+        raise ValueError("Project-local IRC evidence cannot enter the shared parse cache")
     arrays: dict[bytes, bytes] = {}
     chem_file = parsed.chem_file
     evidence = FileEvidence(
