@@ -85,6 +85,45 @@ function csrfHeaders(): Record<string, string> {
   return token ? { [csrfHeaderName]: decodeURIComponent(token) } : {};
 }
 
+type CalculationExportOptions = {
+  projectId?: string;
+  organizationId?: string;
+} & (
+  | { dataset: "files" | "frames"; selection: "scope" }
+  | { dataset: "files" | "frames"; selection: "files"; ids: string[] }
+  | { dataset: "frames"; selection: "frames"; ids: string[] }
+);
+
+// A native attachment response streams directly to disk, including for large projects.
+export function downloadCalculationInfo(options: CalculationExportOptions): void {
+  if (options.selection !== "scope" && !options.ids.length) return;
+  const form = document.createElement("form");
+  form.method = "post";
+  form.action = apiUrl("/api/workspace/calculations.jsonl");
+  form.hidden = true;
+  function add(name: string, value: string) {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = value;
+    form.append(input);
+  }
+  for (const [name, value] of Object.entries(csrfHeaders())) add(name, value);
+  add("dataset", options.dataset);
+  add("selection", options.selection);
+  if (options.projectId) add("project_id", options.projectId);
+  if (options.organizationId) add("organization_id", options.organizationId);
+  if (options.selection !== "scope") {
+    for (const id of new Set(options.ids)) add("record_ids", id);
+  }
+  document.body.append(form);
+  try {
+    form.submit();
+  } finally {
+    form.remove();
+  }
+}
+
 export type ArtifactBatchDownloadPhase = "preparing" | "downloading" | "complete";
 
 export interface ArtifactBatchDownloadProgress {
@@ -871,6 +910,8 @@ export const api = {
     artifactFileId?: string;
     status?: string;
     sourceFormat?: string;
+    newestFirst?: boolean;
+    includeProtocols?: boolean;
     limit?: number;
     offset?: number;
   } = {}, signal?: AbortSignal) =>
@@ -881,6 +922,8 @@ export const api = {
         artifact_file_id: options.artifactFileId ?? null,
         status: options.status ?? null,
         source_format: options.sourceFormat ?? null,
+        newest_first: options.newestFirst ?? false,
+        include_protocols: options.includeProtocols ?? false,
         limit: options.limit ?? 50,
         offset: options.offset ?? 0,
       },

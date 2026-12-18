@@ -1,14 +1,16 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { ChevronDown, Download, FileText, GitBranch, Network, Shapes } from "@lucide/vue";
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
-import { api, scientificArrayDownloadUrl } from "@/api";
+import { api, downloadCalculationInfo, scientificArrayDownloadUrl } from "@/api";
 import { useSession } from "@/composables/useSession";
-import { formatBytes, formatDurationSeconds, formatEnergy, formatNumber, labelFor, shortId, statusTone } from "@/format";
+import { formatBytes, formatEnergy, formatNumber, labelFor, shortId, statusTone } from "@/format";
 import { withoutAccessState } from "@/routeAccessState";
 import type { CalculationFrameDetail, ParsedComment, ScientificArrayPreview } from "@/types";
 
+import CalculationTimes from "./CalculationTimes.vue";
 import ChemDoodleGeometry3D from "./ChemDoodleGeometry3D.vue";
 import ChemDoodleTransitionStateMode3D from "./ChemDoodleTransitionStateMode3D.vue";
 import TransitionStateModeDofPreview from "./TransitionStateModeDofPreview.vue";
@@ -23,7 +25,11 @@ const emit = defineEmits<{ navigate: [] }>();
 
 const route = useRoute();
 
-const navigationQuery = computed(() => withoutAccessState(route.query));
+const navigationQuery = computed(() => {
+  const query = withoutAccessState(route.query);
+  if (props.projectId) query.project_id = props.projectId;
+  return query;
+});
 const mappedReactionIds = computed(() => props.frame.transition_state_mapped_reaction_ids ?? []);
 const protocolEntries = computed(() => displayEntries(props.frame.protocol));
 const energyEntries = computed(() => displayEntries(props.frame.energy));
@@ -43,35 +49,35 @@ const optimizationMetrics = computed<OptimizationMetric[]>(() => {
   if (!optimization) return [];
   return [
     {
-      label: "能量变化 ΔE",
+      label: ui("energyChange"),
       unit: "Eh",
       actual: optimization.energy_change_hartree,
       reference: optimization.energy_change_threshold_hartree,
       converged: optimization.energy_change_converged,
     },
     {
-      label: "RMS 力",
+      label: ui("rmsForce"),
       unit: "Eh Bohr⁻¹",
       actual: optimization.rms_force_hartree_per_bohr,
       reference: optimization.rms_force_threshold_hartree_per_bohr,
       converged: optimization.rms_force_converged,
     },
     {
-      label: "最大力",
+      label: ui("maximumForce"),
       unit: "Eh Bohr⁻¹",
       actual: optimization.max_force_hartree_per_bohr,
       reference: optimization.max_force_threshold_hartree_per_bohr,
       converged: optimization.max_force_converged,
     },
     {
-      label: "RMS 位移",
+      label: ui("rmsDisplacement"),
       unit: "Bohr",
       actual: optimization.rms_displacement_bohr,
       reference: optimization.rms_displacement_threshold_bohr,
       converged: optimization.rms_displacement_converged,
     },
     {
-      label: "最大位移",
+      label: ui("maximumDisplacement"),
       unit: "Bohr",
       actual: optimization.max_displacement_bohr,
       reference: optimization.max_displacement_threshold_bohr,
@@ -178,7 +184,7 @@ async function toggleArray(arrayId: string): Promise<void> {
     arrayPreviewStates.value[arrayId] = {
       loading: false,
       data: null,
-      error: caught instanceof Error ? caught.message : "科学数组读取失败",
+      error: caught instanceof Error ? caught.message : ui("couldNotLoadArrayData"),
     };
   }
 }
@@ -206,9 +212,9 @@ function formatOptimizationValue(value: number | null): string {
 }
 
 function convergenceLabel(value: boolean | null): string {
-  if (value === true) return "已满足";
-  if (value === false) return "未满足";
-  return "未判定";
+  if (value === true) return ui("met");
+  if (value === false) return ui("unmet");
+  return ui("undetermined");
 }
 
 function convergenceTone(value: boolean | null): string {
@@ -237,33 +243,36 @@ onBeforeUnmount(() => previewController?.abort());
   <div class="frame-detail-content">
     <section class="drawer-identity">
       <strong>{{ frame.original_filename }}</strong>
-      <span>segment {{ frame.segment_index + 1 }} · file frame {{ frame.file_frame_index + 1 }}</span>
+      <span>{{ ui('fileFramePosition', frame.segment_index + 1, frame.file_frame_index + 1) }}</span>
       <code :title="frame.id">{{ frame.id }}</code>
     </section>
 
-    <nav class="frame-resource-links" aria-label="计算帧关联资源">
-      <RouterLink :to="{ name: 'artifact-detail', params: { artifactId: frame.artifact_file_id }, query: navigationQuery }" :title="`查看原始文件 ${frame.original_filename}`">
+    <nav class="frame-resource-links" :aria-label="ui('relatedCalculationFrameResources')">
+      <button v-if="canDownload" type="button" @click="downloadCalculationInfo({ dataset: 'frames', selection: 'frames', ids: [frame.id], projectId })">
+        <Download :size="15" aria-hidden="true" />{{ ui("exportFrameInfo") }}
+      </button>
+      <RouterLink :to="{ name: 'artifact-detail', params: { artifactId: frame.artifact_file_id }, query: navigationQuery }" :title="ui('viewSourceFile', frame.original_filename)">
         <FileText :size="15" aria-hidden="true" />
-        <span>查看原始文件</span>
+        <span>{{ ui('viewSourceFileLabel') }}</span>
       </RouterLink>
-      <RouterLink :to="{ name: 'topology-detail', params: { topologyId: frame.topology_id }, query: navigationQuery }" title="查看分子拓扑" aria-label="查看分子拓扑">
+      <RouterLink :to="{ name: 'topology-detail', params: { topologyId: frame.topology_id }, query: navigationQuery }" :title="ui('viewMolecularTopology')" :aria-label="ui('viewMolecularTopology')">
         <Network :size="15" aria-hidden="true" />
-        <span>分子拓扑</span>
+        <span>{{ ui('molecularTopology') }}</span>
       </RouterLink>
-      <RouterLink :to="{ name: 'geometry-detail', params: { geometryId: frame.geometry_id }, query: navigationQuery }" title="查看几何构象" aria-label="查看几何构象">
+      <RouterLink :to="{ name: 'geometry-detail', params: { geometryId: frame.geometry_id }, query: navigationQuery }" :title="ui('viewGeometry')" :aria-label="ui('viewGeometry')">
         <Shapes :size="15" aria-hidden="true" />
-        <span>几何构象</span>
+        <span>{{ ui('geometries') }}</span>
       </RouterLink>
       <RouterLink
         v-for="mappedReactionId in mappedReactionIds"
         :key="mappedReactionId"
-        :to="{ name: 'mapped-reaction-detail', params: { mappedReactionId }, query: { ...navigationQuery, ...(projectId ? { project_id: projectId } : {}) } }"
-        :title="`查看 TS 所属映射反应 ${mappedReactionId}`"
-        :aria-label="`查看 TS 所属映射反应 ${mappedReactionId}`"
+        :to="{ name: 'mapped-reaction-detail', params: { mappedReactionId }, query: navigationQuery }"
+        :title="ui('viewMappedReactionForThisTs', mappedReactionId)"
+        :aria-label="ui('viewMappedReactionForThisTs', mappedReactionId)"
         @click="emit('navigate')"
       >
         <GitBranch :size="15" aria-hidden="true" />
-        <span>所属映射反应<span v-if="mappedReactionIds.length > 1"> · {{ shortId(mappedReactionId) }}</span></span>
+        <span>{{ ui('mappedReaction') }}<span v-if="mappedReactionIds.length > 1"> · {{ shortId(mappedReactionId) }}</span></span>
       </RouterLink>
     </nav>
 
@@ -273,11 +282,11 @@ onBeforeUnmount(() => previewController?.abort());
       :label="frame.canonical_isomeric_smiles ?? undefined"
       :height="280"
     />
-    <section v-if="frame.transition_state_endpoints.length === 2" class="transition-state-mode-views" aria-label="虚频模式插值视图">
+    <section v-if="frame.transition_state_endpoints.length === 2" class="transition-state-mode-views" :aria-label="ui('imaginaryModeInterpolationView')">
       <p v-if="frame.transition_state_endpoints.some((item) => item.validation_status === 'unverified')" role="alert">
-        注意：
+        {{ ui('noteLabel') }}
         <span v-for="endpoint in frame.transition_state_endpoints.filter((item) => item.validation_status === 'unverified')" :key="endpoint.direction">
-          {{ endpoint.direction === 'negative' ? '负向' : '正向' }}端点使用 Open Babel 兼容回退（mode ratio=1），未经严格检验。
+          {{ endpoint.direction === 'negative' ? ui('negative') : ui('positive') }}{{ ui('endpointWarning') }}
         </span>
       </p>
       <ChemDoodleTransitionStateMode3D
@@ -289,36 +298,36 @@ onBeforeUnmount(() => previewController?.abort());
       />
       <TransitionStateModeDofPreview :frame-id="frame.id" :project-id="projectId" :height="340" />
     </section>
-    <code class="drawer-smiles">{{ frame.canonical_isomeric_smiles ?? "SMILES 不可用" }}</code>
+    <code class="drawer-smiles">{{ frame.canonical_isomeric_smiles ?? ui('smilesUnavailable') }}</code>
 
     <dl class="drawer-metrics">
-      <div><dt>角色</dt><dd>{{ labelFor(frame.frame_role) }}</dd></div>
-      <div><dt>电荷 / 多重度</dt><dd>{{ frame.charge }} / {{ frame.multiplicity }}</dd></div>
-      <div><dt>能量 / Eh</dt><dd>{{ formatEnergy(frame.selected_energy_hartree) }}</dd></div>
-      <div><dt title="该计算帧记录的运行时间">逐帧计算用时</dt><dd>{{ formatDurationSeconds(frame.running_time_seconds) }}</dd></div>
-      <div><dt>负频数</dt><dd>{{ frame.negative_frequency_count ?? "—" }}</dd></div>
+      <div><dt>{{ ui('role') }}</dt><dd>{{ labelFor(frame.frame_role) }}</dd></div>
+      <div><dt>{{ ui('chargeMultiplicity') }}</dt><dd>{{ frame.charge }} / {{ frame.multiplicity }}</dd></div>
+      <div><dt>{{ ui('energyEh') }}</dt><dd>{{ formatEnergy(frame.selected_energy_hartree) }}</dd></div>
+      <CalculationTimes :timing="frame" :legacy-seconds="frame.running_time_seconds" :legacy-label="ui('frameRuntimeLabel')" />
+      <div v-if="(frame.frequency_count ?? 0) > 0"><dt>{{ ui('imaginaryFrequencies') }}</dt><dd>{{ frame.negative_frequency_count ?? "—" }}</dd></div>
     </dl>
 
     <section class="drawer-section">
-      <h3>计算状态</h3>
+      <h3>{{ ui('calculationStatus') }}</h3>
       <div class="status-row">
         <span class="status-dot" :class="statusTone(frame.scf_status)">SCF {{ frame.scf_status }}</span>
-        <span class="status-dot" :class="statusTone(frame.optimization_status)">优化 {{ frame.optimization_status }}</span>
+        <span class="status-dot" :class="statusTone(frame.optimization_status)">{{ ui('optimization', frame.optimization_status) }}</span>
         <span class="role-pill">{{ frame.parse_completeness }}</span>
       </div>
     </section>
 
     <section v-if="frameComments.length" class="drawer-section parsed-comments-section" aria-labelledby="frame-comments-title">
       <header class="parsed-comments-header">
-        <h3 id="frame-comments-title">源文件 comments</h3>
-        <span>{{ frameComments.length }} 条</span>
+        <h3 id="frame-comments-title">{{ ui('sourceFileComments') }}</h3>
+        <span>{{ ui('entriesLabel', frameComments.length) }}</span>
       </header>
       <ol class="parsed-comments-list">
         <li v-for="(comment, index) in frameComments" :key="index" class="parsed-comment">
           <div class="parsed-comment-meta">
             <span class="role-pill">{{ comment.kind }}</span>
             <span v-if="comment.source_format">{{ comment.source_format }}</span>
-            <span v-if="comment.source_line !== null">line {{ comment.source_line + 1 }}</span>
+            <span v-if="comment.source_line !== null">{{ ui('lineNumber', comment.source_line + 1) }}</span>
           </div>
           <p>{{ comment.text }}</p>
           <code v-if="comment.raw && comment.raw !== comment.text">{{ comment.raw }}</code>
@@ -329,18 +338,18 @@ onBeforeUnmount(() => previewController?.abort());
 
     <section v-if="frame.optimization" class="drawer-section">
       <header class="optimization-convergence-header">
-        <h3>优化收敛性</h3>
+        <h3>{{ ui('optimizationConvergence') }}</h3>
         <span>
-          几何优化：{{ frame.optimization.geometry_optimized === null ? "未判定" : frame.optimization.geometry_optimized ? "是" : "否" }}
-          · 判定倍率 ×{{ formatNumber(frame.optimization.convergence_multiplier, 2) }}
+          {{ ui('geometryOptimized') }}{{ frame.optimization.geometry_optimized === null ? ui('undetermined') : frame.optimization.geometry_optimized ? ui('yes') : ui('no') }}
+          {{ ui('thresholdMultiplier') }}{{ formatNumber(frame.optimization.convergence_multiplier, 2) }}
         </span>
       </header>
-      <div class="optimization-convergence-table" role="table" aria-label="优化收敛性指标">
+      <div class="optimization-convergence-table" role="table" :aria-label="ui('optimizationConvergenceCriteria')">
         <div class="optimization-convergence-row is-header" role="row">
-          <span role="columnheader">指标</span>
-          <span role="columnheader">实际值</span>
-          <span role="columnheader">参考值</span>
-          <span role="columnheader">判定</span>
+          <span role="columnheader">{{ ui('metric') }}</span>
+          <span role="columnheader">{{ ui('actual') }}</span>
+          <span role="columnheader">{{ ui('reference') }}</span>
+          <span role="columnheader">{{ ui('result') }}</span>
         </div>
         <div v-for="metric in optimizationMetrics" :key="metric.label" class="optimization-convergence-row" role="row">
           <span role="cell"><strong>{{ metric.label }}</strong><small>{{ metric.unit }}</small></span>
@@ -352,40 +361,40 @@ onBeforeUnmount(() => previewController?.abort());
     </section>
 
     <section v-if="protocolEntries.length" class="drawer-section">
-      <h3>计算协议</h3>
+      <h3>{{ ui('calculationProtocol') }}</h3>
       <dl class="detail-list"><div v-for="([key, value]) in protocolEntries" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div></dl>
     </section>
     <section v-if="energyEntries.length" class="drawer-section">
-      <h3>能量分量</h3>
+      <h3>{{ ui('energyComponents') }}</h3>
       <dl class="detail-list"><div v-for="([key, value]) in energyEntries" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div></dl>
     </section>
     <section v-if="thermochemistryEntries.length" class="drawer-section">
-      <h3>热化学</h3>
+      <h3>{{ ui('thermochemistry') }}</h3>
       <dl class="detail-list"><div v-for="([key, value]) in thermochemistryEntries" :key="key"><dt>{{ key }}</dt><dd>{{ value }}</dd></div></dl>
     </section>
 
     <section v-if="frame.vibration" class="drawer-section">
-      <h3>振动分析</h3>
+      <h3>{{ ui('vibrationalAnalysis') }}</h3>
       <dl class="detail-list">
-        <div><dt>mode count</dt><dd>{{ frame.vibration.mode_count }}</dd></div>
-        <div><dt>imaginary modes</dt><dd>{{ frame.vibration.imaginary_mode_count }}</dd></div>
-        <div><dt>lowest frequency / cm-1</dt><dd>{{ frame.vibration.lowest_frequency_cm1 ?? "—" }}</dd></div>
+        <div><dt>{{ ui('modeCount') }}</dt><dd>{{ frame.vibration.mode_count }}</dd></div>
+        <div><dt>{{ ui('imaginaryModes') }}</dt><dd>{{ frame.vibration.imaginary_mode_count }}</dd></div>
+        <div><dt>{{ ui('lowestFrequency') }}</dt><dd>{{ frame.vibration.lowest_frequency_cm1 ?? "—" }}</dd></div>
       </dl>
     </section>
 
     <section class="drawer-section">
-      <h3>来源与拓扑重建</h3>
+      <h3>{{ ui('provenanceAndTopology') }}</h3>
       <dl class="detail-list">
-        <div><dt>source lines</dt><dd>{{ frame.source_span ? `${frame.source_span.start_line ?? "?"}-${frame.source_span.end_line ?? "?"}` : "未记录" }}</dd></div>
-        <div><dt>source hash</dt><dd :title="frame.source_span?.block_sha256 ?? undefined">{{ frame.source_span?.block_sha256 ? shortId(frame.source_span.block_sha256) : "未记录" }}</dd></div>
-        <div><dt>method</dt><dd>{{ frame.topology_derivation.reconstruction_method }}</dd></div>
-        <div><dt>version</dt><dd>{{ frame.topology_derivation.reconstruction_version }}</dd></div>
-        <div><dt>provenance</dt><dd :title="frame.topology_derivation.provenance_hash">{{ shortId(frame.topology_derivation.provenance_hash) }}</dd></div>
+        <div><dt>{{ ui('sourceLines') }}</dt><dd>{{ frame.source_span ? `${frame.source_span.start_line ?? "?"}-${frame.source_span.end_line ?? "?"}` : ui('notRecorded') }}</dd></div>
+        <div><dt>{{ ui('sourceHash') }}</dt><dd :title="frame.source_span?.block_sha256 ?? undefined">{{ frame.source_span?.block_sha256 ? shortId(frame.source_span.block_sha256) : ui('notRecorded') }}</dd></div>
+        <div><dt>{{ ui('method') }}</dt><dd>{{ frame.topology_derivation.reconstruction_method }}</dd></div>
+        <div><dt>{{ ui('version') }}</dt><dd>{{ frame.topology_derivation.reconstruction_version }}</dd></div>
+        <div><dt>{{ ui('provenance') }}</dt><dd :title="frame.topology_derivation.provenance_hash">{{ shortId(frame.topology_derivation.provenance_hash) }}</dd></div>
       </dl>
     </section>
 
     <section v-if="frame.scientific_arrays.length" class="drawer-section">
-      <h3>科学数组</h3>
+      <h3>{{ ui('scientificArrays') }}</h3>
       <div class="array-list">
         <article v-for="array in frame.scientific_arrays" :key="array.id" class="array-list-item">
           <div class="array-list-row">
@@ -393,14 +402,14 @@ onBeforeUnmount(() => previewController?.abort());
               <span><strong>{{ arrayDisplayLabel(array) }}</strong><small>{{ arrayDisplaySource(array) }} · {{ arrayDisplayDetails(array) }} · {{ formatBytes(array.array_nbytes) }}</small></span>
               <ChevronDown :size="16" :class="{ 'is-rotated': expandedArrayId === array.id }" aria-hidden="true" />
             </button>
-            <a v-if="canDownload" class="array-download" :href="arrayDownloadUrl(array.id)" download :title="`下载 ${array.kind} NPY`" :aria-label="`下载 ${array.kind} NPY`" @click.stop><Download :size="15" aria-hidden="true" /></a>
+            <a v-if="canDownload" class="array-download" :href="arrayDownloadUrl(array.id)" download :title="ui('downloadAsNpy', array.kind)" :aria-label="ui('downloadAsNpy', array.kind)" @click.stop><Download :size="15" aria-hidden="true" /></a>
           </div>
           <div v-if="expandedArrayId === array.id" class="array-preview">
-            <div v-if="arrayPreviewState(array.id)?.loading" class="array-preview-state">正在读取数组预览</div>
+            <div v-if="arrayPreviewState(array.id)?.loading" class="array-preview-state">{{ ui('loadingArrayPreview') }}</div>
             <div v-else-if="arrayPreviewState(array.id)?.error" class="array-preview-state is-error">{{ arrayPreviewState(array.id)?.error }}</div>
             <template v-else-if="arrayPreviewData(array.id)">
               <pre class="array-preview-values"><code>{{ formatArrayPreview(arrayPreviewData(array.id)) }}</code></pre>
-              <p v-if="arrayPreviewData(array.id)?.truncated" class="array-preview-note">当前显示前 {{ arrayPreviewData(array.id)?.values.length }} / {{ arrayPreviewData(array.id)?.total_elements }} 个元素<span v-if="canDownload">，下载 NPY 可查看完整数组</span>。</p>
+              <p v-if="arrayPreviewData(array.id)?.truncated" class="array-preview-note">{{ ui('arrayPreviewCount', arrayPreviewData(array.id)?.values.length, arrayPreviewData(array.id)?.total_elements) }}<span v-if="canDownload">{{ ui('downloadFullArray') }}</span>{{ ui('fullStop') }}</p>
             </template>
           </div>
         </article>

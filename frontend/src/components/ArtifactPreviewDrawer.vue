@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { Check, Clipboard, Download, X } from "@lucide/vue";
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 
@@ -61,7 +62,7 @@ onBeforeUnmount(() => {
         v-if="open"
         type="button"
         class="drawer-backdrop"
-        aria-label="关闭文件预览"
+        :aria-label="ui('closeFilePreview')"
         @click="emit('close')"
       ></button>
     </Transition>
@@ -69,15 +70,15 @@ onBeforeUnmount(() => {
       <aside v-if="open" class="detail-drawer artifact-preview-drawer" aria-labelledby="artifact-preview-title">
         <header class="drawer-header">
           <div>
-            <span class="eyebrow">RustFS Artifact</span>
-            <h2 id="artifact-preview-title">文件预览</h2>
+            <span class="eyebrow">{{ ui('rustfsArtifact') }}</span>
+            <h2 id="artifact-preview-title">{{ ui('filePreview') }}</h2>
           </div>
           <div class="drawer-actions">
             <button
               class="icon-button"
               type="button"
-              title="复制预览内容"
-              aria-label="复制预览内容"
+              :title="ui('copyPreview')"
+              :aria-label="ui('copyPreview')"
               :disabled="!preview"
               @click="copyPreview"
             >
@@ -89,12 +90,12 @@ onBeforeUnmount(() => {
               class="icon-button"
               :href="downloadUrl"
               :download="preview.original_filename"
-              title="下载原文件"
-              aria-label="下载原文件"
+              :title="ui('downloadOriginal')"
+              :aria-label="ui('downloadOriginal')"
             >
               <Download :size="17" aria-hidden="true" />
             </a>
-            <button class="icon-button" type="button" title="关闭" aria-label="关闭" @click="emit('close')">
+            <button class="icon-button" type="button" :title="ui('close')" :aria-label="ui('close')" @click="emit('close')">
               <X :size="18" aria-hidden="true" />
             </button>
           </div>
@@ -114,7 +115,7 @@ onBeforeUnmount(() => {
             <code :title="preview.content_sha256">SHA-256 {{ shortId(preview.content_sha256) }}</code>
           </header>
           <p v-if="preview.truncated" class="preview-truncated">
-            当前显示前 {{ formatBytes(preview.preview_bytes) }}，下载可查看完整文件。
+            {{ ui('previewTruncated', formatBytes(preview.preview_bytes)) }}
           </p>
           <pre class="artifact-preview-text"><code>{{ preview.preview_text }}</code></pre>
         </div>

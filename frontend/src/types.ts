@@ -521,7 +521,22 @@ export interface ArtifactSummary {
   ingestion_error_message: string | null;
 }
 
+export interface SegmentProtocol {
+  id: string;
+  segment_index: number;
+  protocol_level: (string | null)[];
+  qm_software: string;
+  qm_software_version: string;
+  task_requests: string[];
+  reference_method: string | null;
+  auxiliary_basis_set: string | null;
+  dispersion_model: string | null;
+  solvation_model: string | null;
+  solvent: string | null;
+}
+
 export interface ParseRevisionSummary {
+  segment_protocols?: SegmentProtocol[];
   shared_result_id?: string | null;
   id: string;
   artifact_file_id: string;

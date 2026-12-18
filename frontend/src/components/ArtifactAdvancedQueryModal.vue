@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { CircleHelp, Plus, Search, Trash2, X } from "@lucide/vue";
 import { RouterLink } from "vue-router";
@@ -35,7 +36,7 @@ interface ConditionValidationState {
 const dialog = ref<HTMLElement | null>(null);
 const conditions = ref<ArtifactQueryCondition[]>([]);
 const nextConditionId = ref(1);
-const validationError = ref("");
+const validationError = useMessage("");
 const validationStates = ref<Record<number, ConditionValidationState>>({});
 const validationTimers = new Map<number, number>();
 
@@ -102,13 +103,13 @@ function validationFor(condition: ArtifactQueryCondition): ConditionValidationSt
   if (condition.field === "artifact_id") {
     const valid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
     return valid
-      ? { status: "valid", message: "文件 ID 格式有效" }
-      : { status: "invalid", message: "文件 ID 必须是 UUID 格式" };
+      ? { status: "valid", get message() { return ui("validFileId"); } }
+      : { status: "invalid", get message() { return ui("theFileIdMustBeAUuid"); } };
   }
   const valid = /^[0-9a-f]{64}$/i.test(value);
   return valid
-    ? { status: "valid", message: "SHA-256 格式有效" }
-    : { status: "invalid", message: "SHA-256 必须是 64 位十六进制字符串" };
+    ? { status: "valid", get message() { return ui("validSha"); } }
+    : { status: "invalid", get message() { return ui("shaMustContainHexadecimalDigits"); } };
 }
 
 function scheduleValidation(condition: ArtifactQueryCondition): void {
@@ -121,7 +122,7 @@ function scheduleValidation(condition: ArtifactQueryCondition): void {
     validationStates.value = next;
     return;
   }
-  validationStates.value = { ...validationStates.value, [condition.id]: { status: "pending", message: "等待校验…" } };
+  validationStates.value = { ...validationStates.value, [condition.id]: { status: "pending", get message() { return ui("waitingToValidate"); } } };
   validationTimers.set(condition.id, window.setTimeout(() => {
     validationTimers.delete(condition.id);
     validationStates.value = { ...validationStates.value, [condition.id]: validationFor(condition) };
@@ -133,13 +134,13 @@ function buildFilters(): ArtifactFilterValues | null {
   for (const condition of conditions.value) {
     const value = condition.value.trim();
     if (!value) {
-      validationError.value = `请填写“${artifactQueryFieldOption(condition.field).label}”`;
+      validationError.value = () => ui("enterAValueFor", artifactQueryFieldOption(condition.field).label);
       return null;
     }
     const validation = validationFor(condition);
     validationStates.value = { ...validationStates.value, [condition.id]: validation };
     if (validation.status === "invalid") {
-      validationError.value = validation.message;
+      validationError.value = () => validation.message;
       return null;
     }
     if (condition.field === "artifact_id") filters.artifactId = value;
@@ -185,7 +186,7 @@ onBeforeUnmount(() => {
 <template>
   <Teleport to="body">
     <Transition name="advanced-query-fade">
-      <button v-if="open" class="advanced-query-backdrop" type="button" aria-label="关闭原始文件高级筛选" @click="close"></button>
+      <button v-if="open" class="advanced-query-backdrop" type="button" :aria-label="ui('closeAdvancedFileFilters')" @click="close"></button>
     </Transition>
     <Transition name="advanced-query-panel">
       <section
@@ -198,14 +199,14 @@ onBeforeUnmount(() => {
       >
         <header class="advanced-query-header">
           <div>
-            <span class="eyebrow">Artifact query builder</span>
-            <h2 id="artifact-advanced-query-title">高级筛选</h2>
+            <span class="eyebrow">{{ ui('fileBuilder') }}</span>
+            <h2 id="artifact-advanced-query-title">{{ ui('advancedFilters') }}</h2>
           </div>
           <div class="advanced-query-header-actions">
-            <RouterLink class="icon-button" :to="{ name: 'artifact-query-help' }" title="查看原始文件查询帮助" aria-label="查看原始文件查询帮助">
+            <RouterLink class="icon-button" :to="{ name: 'artifact-query-help' }" :title="ui('viewFileSearchHelp')" :aria-label="ui('viewFileSearchHelp')">
               <CircleHelp :size="17" aria-hidden="true" />
             </RouterLink>
-            <button class="icon-button" type="button" title="关闭高级筛选" aria-label="关闭高级筛选" @click="close">
+            <button class="icon-button" type="button" :title="ui('closeAdvancedFilters')" :aria-label="ui('closeAdvancedFilters')" @click="close">
               <X :size="18" aria-hidden="true" />
             </button>
           </div>
@@ -213,43 +214,43 @@ onBeforeUnmount(() => {
 
         <div class="advanced-query-content">
           <div class="advanced-query-toolbar">
-            <div class="advanced-query-logic"><span>条件组合</span><strong>全部满足（AND）</strong></div>
+            <div class="advanced-query-logic"><span>{{ ui('combineConditions') }}</span><strong>{{ ui('matchAllAnd') }}</strong></div>
             <button class="command-button command-button-muted" type="button" :disabled="conditions.length >= artifactQueryFieldOptions.length" @click="addCondition">
-              <Plus :size="15" aria-hidden="true" />添加条件
+              <Plus :size="15" aria-hidden="true" />{{ ui('addCondition') }}
             </button>
           </div>
-          <p class="advanced-query-context">多个条件会按 Artifact API 的 AND 语义同时筛选；普通文件名支持包含匹配。</p>
+          <p class="advanced-query-context">{{ ui('artifactFilterLogic') }}</p>
 
           <div class="advanced-query-conditions">
             <div v-for="condition in conditions" :key="condition.id" class="advanced-query-row">
               <div class="advanced-query-row-header">
                 <span class="advanced-query-index">{{ String(condition.id).padStart(2, "0") }}</span>
-                <label :for="`artifact-advanced-query-field-${condition.id}`">字段</label>
+                <label :for="`artifact-advanced-query-field-${condition.id}`">{{ ui('field') }}</label>
                 <select :id="`artifact-advanced-query-field-${condition.id}`" v-model="condition.field" @change="changeField(condition)">
                   <option v-for="option in artifactQueryFieldOptions" :key="option.value" :value="option.value" :disabled="option.value !== condition.field && conditions.some((item) => item.field === option.value)">{{ option.label }}</option>
                 </select>
-                <button class="icon-button advanced-query-remove" type="button" title="删除条件" aria-label="删除条件" :disabled="conditions.length === 1" @click="removeCondition(condition.id)">
+                <button class="icon-button advanced-query-remove" type="button" :title="ui('removeCondition')" :aria-label="ui('removeCondition')" :disabled="conditions.length === 1" @click="removeCondition(condition.id)">
                   <Trash2 :size="15" aria-hidden="true" />
                 </button>
               </div>
               <div class="advanced-query-value" :data-validation-status="validationStates[condition.id]?.status ?? 'idle'">
                 <div v-if="fieldKind(condition) === 'identifier'" class="query-input-with-validation">
-                  <input v-model="condition.value" type="text" :placeholder="condition.field === 'artifact_id' ? 'UUID，例如 00000000-0000-7000-8000-000000000001' : '64 位十六进制 SHA-256'" :aria-label="`${artifactQueryFieldOption(condition.field).label}条件值`" :aria-invalid="validationStates[condition.id]?.status === 'invalid'">
+                  <input v-model="condition.value" type="text" :placeholder="condition.field === 'artifact_id' ? ui('uuidExample') : ui('digitHexadecimalSha')" :aria-label="ui('conditionValue', artifactQueryFieldOption(condition.field).label)" :aria-invalid="validationStates[condition.id]?.status === 'invalid'">
                   <QueryValidationIndicator :status="validationStates[condition.id]?.status ?? 'idle'" :message="validationStates[condition.id]?.message ?? ''" />
                 </div>
-                <select v-else-if="condition.field === 'artifact_kind'" v-model="condition.value" :aria-label="`${artifactQueryFieldOption(condition.field).label}条件值`">
-                  <option value="">选择文件类型</option>
+                <select v-else-if="condition.field === 'artifact_kind'" v-model="condition.value" :aria-label="ui('conditionValue', artifactQueryFieldOption(condition.field).label)">
+                  <option value="">{{ ui('selectFileType') }}</option>
                   <option v-for="option in artifactKindOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
-                <select v-else-if="condition.field === 'storage_status'" v-model="condition.value" :aria-label="`${artifactQueryFieldOption(condition.field).label}条件值`">
-                  <option value="">选择存储状态</option>
+                <select v-else-if="condition.field === 'storage_status'" v-model="condition.value" :aria-label="ui('conditionValue', artifactQueryFieldOption(condition.field).label)">
+                  <option value="">{{ ui('selectStorageStatus') }}</option>
                   <option v-for="option in storageStatusOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
-                <select v-else-if="condition.field === 'ingestion_status'" v-model="condition.value" :aria-label="`${artifactQueryFieldOption(condition.field).label}条件值`">
-                  <option value="">选择解析状态</option>
+                <select v-else-if="condition.field === 'ingestion_status'" v-model="condition.value" :aria-label="ui('conditionValue', artifactQueryFieldOption(condition.field).label)">
+                  <option value="">{{ ui('selectParseStatus') }}</option>
                   <option v-for="option in ingestionStatusOptions" :key="option.value" :value="option.value">{{ option.label }}</option>
                 </select>
-                <input v-else v-model="condition.value" type="text" placeholder="输入文件名片段" :aria-label="`${artifactQueryFieldOption(condition.field).label}条件值`">
+                <input v-else v-model="condition.value" type="text" :placeholder="ui('enterPartOfAFilename')" :aria-label="ui('conditionValue', artifactQueryFieldOption(condition.field).label)">
               </div>
             </div>
           </div>
@@ -257,8 +258,8 @@ onBeforeUnmount(() => {
         </div>
 
         <footer class="advanced-query-footer">
-          <button class="command-button command-button-muted" type="button" @click="close">取消</button>
-          <button class="command-button" type="button" @click="apply"><Search :size="15" aria-hidden="true" />应用高级筛选</button>
+          <button class="command-button command-button-muted" type="button" @click="close">{{ ui('cancel') }}</button>
+          <button class="command-button" type="button" @click="apply"><Search :size="15" aria-hidden="true" />{{ ui('applyFilters') }}</button>
         </footer>
       </section>
     </Transition>

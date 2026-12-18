@@ -1,3 +1,4 @@
+import { ui } from "@/i18n";
 export type ArtifactQueryField =
   | "artifact_id"
   | "content_sha256"
@@ -6,14 +7,12 @@ export type ArtifactQueryField =
   | "storage_status"
   | "ingestion_status";
 
-export type ArtifactSortBy =
-  | "latest_parse_at"
-  | "created_at"
-  | "original_filename"
-  | "size_bytes"
-  | "artifact_kind"
-  | "storage_status"
-  | "running_time_seconds";
+export const ARTIFACT_SORT_FIELDS = [
+  "latest_parse_at", "created_at", "original_filename", "size_bytes",
+  "artifact_kind", "storage_status", "running_time_seconds",
+] as const;
+
+export type ArtifactSortBy = typeof ARTIFACT_SORT_FIELDS[number];
 
 export interface ArtifactSort {
   sortBy: ArtifactSortBy;
@@ -42,12 +41,12 @@ export interface ArtifactQueryFieldOption {
 }
 
 export const artifactQueryFieldOptions: ArtifactQueryFieldOption[] = [
-  { value: "artifact_id", label: "文件 ID", kind: "identifier" },
+  { value: "artifact_id", get label() { return ui("fileId"); }, kind: "identifier" },
   { value: "content_sha256", label: "SHA-256", kind: "identifier" },
-  { value: "original_filename_contains", label: "文件名包含", kind: "text" },
-  { value: "artifact_kind", label: "文件类型", kind: "enum" },
-  { value: "storage_status", label: "存储状态", kind: "enum" },
-  { value: "ingestion_status", label: "解析状态", kind: "enum" },
+  { value: "original_filename_contains", get label() { return ui("filenameContains"); }, kind: "text" },
+  { value: "artifact_kind", get label() { return ui("fileType"); }, kind: "enum" },
+  { value: "storage_status", get label() { return ui("storageStatus"); }, kind: "enum" },
+  { value: "ingestion_status", get label() { return ui("parseStatus"); }, kind: "enum" },
 ];
 
 export function artifactQueryFieldOption(field: ArtifactQueryField): ArtifactQueryFieldOption {
@@ -55,26 +54,26 @@ export function artifactQueryFieldOption(field: ArtifactQueryField): ArtifactQue
 }
 
 export const artifactKindOptions = [
-  { value: "calculation_output", label: "计算输出" },
-  { value: "input", label: "计算输入" },
-  { value: "workflow_manifest", label: "Workflow manifest" },
-  { value: "auxiliary", label: "辅助文件" },
+  { value: "calculation_output", get label() { return ui("calculationOutput"); } },
+  { value: "input", get label() { return ui("calculationInput"); } },
+  { value: "workflow_manifest", get label() { return ui("workflowManifest"); } },
+  { value: "auxiliary", get label() { return ui("auxiliaryFile"); } },
 ] as const;
 
 export const storageStatusOptions = [
-  { value: "available", label: "可用" },
-  { value: "pending", label: "待处理" },
-  { value: "missing", label: "缺失" },
-  { value: "corrupt", label: "损坏" },
+  { value: "available", get label() { return ui("available"); } },
+  { value: "pending", get label() { return ui("pending"); } },
+  { value: "missing", get label() { return ui("missing"); } },
+  { value: "corrupt", get label() { return ui("corrupt"); } },
 ] as const;
 
 export const ingestionStatusOptions = [
-  { value: "succeeded", label: "成功" },
-  { value: "partial", label: "部分成功" },
-  { value: "filtered", label: "已过滤（无计算帧）" },
-  { value: "processing", label: "正在解析" },
-  { value: "pending", label: "等待解析" },
-  { value: "failed", label: "失败" },
+  { value: "succeeded", get label() { return ui("succeeded"); } },
+  { value: "partial", get label() { return ui("partiallySucceeded"); } },
+  { value: "filtered", get label() { return ui("filteredNoCalculationFrames"); } },
+  { value: "processing", get label() { return ui("parsing"); } },
+  { value: "pending", get label() { return ui("waitingToParse"); } },
+  { value: "failed", get label() { return ui("failed"); } },
 ] as const;
 
 export function emptyArtifactFilters(): ArtifactFilterValues {

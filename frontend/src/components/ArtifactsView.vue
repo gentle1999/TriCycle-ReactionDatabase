@@ -1,9 +1,10 @@
 <script setup lang="ts">
+import { ui, currentLocale, useMessage } from "@/i18n";
 import { ArrowDown, ArrowDownUp, ArrowUp, ArrowUpRight, ChevronDown, ChevronRight, CircleHelp, Download, Eye, Globe2, ListFilter, LoaderCircle, LockKeyhole, RotateCcw, Search, Trash2, UploadCloud, X } from "@lucide/vue";
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
-import { api, artifactDownloadUrl } from "@/api";
+import { api, artifactDownloadUrl, downloadCalculationInfo } from "@/api";
 import { useSession } from "@/composables/useSession";
 import type { ArtifactBatchDownloadProgress } from "@/api";
 import { emptyArtifactFilters, type ArtifactFilterValues, type ArtifactSort, type ArtifactSortBy } from "@/artifactQuery";
@@ -65,16 +66,16 @@ const quickValidation = computed<{ status: QueryValidationStatus; message: strin
   const value = filterText.value.trim();
   if (!value) return { status: "idle", message: "" };
   if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) {
-    return { status: "valid", message: "文件 ID 格式有效" };
+    return { status: "valid", message: ui("validFileId") };
   }
-  if (/^[0-9a-f]{64}$/i.test(value)) return { status: "valid", message: "SHA-256 格式有效" };
+  if (/^[0-9a-f]{64}$/i.test(value)) return { status: "valid", message: ui("validSha") };
   if (/^[0-9a-f-]{20,}$/i.test(value) && value.includes("-")) {
-    return { status: "invalid", message: "文件 ID 必须是 UUID 格式" };
+    return { status: "invalid", message: ui("theFileIdMustBeAUuid") };
   }
   if (/^[0-9a-f]{32,}$/i.test(value)) {
-    return { status: "invalid", message: "SHA-256 必须是 64 位十六进制字符串" };
+    return { status: "invalid", message: ui("shaMustContainHexadecimalDigits") };
   }
-  return { status: "idle", message: "普通文本将按文件名包含匹配" };
+  return { status: "idle", message: ui("textMatchesPartOfTheFilename") };
 });
 const advancedConditionCount = computed(() => Object.values(props.queryFilters).filter(Boolean).length);
 type ArtifactOperation = "delete" | "reparse";
@@ -85,8 +86,8 @@ const batchOperation = ref<ArtifactOperation | null>(null);
 const batchDownloadBusy = ref(false);
 const batchDownloadProgress = ref<ArtifactBatchDownloadProgress | null>(null);
 const batchProgress = ref({ completed: 0, total: 0 });
-const operationError = ref("");
-const operationResult = ref("");
+const operationError = useMessage("");
+const operationResult = useMessage("");
 
 const uploadProjects = computed(() =>
   projects.value.filter((project) => project.permissions.includes("artifact:upload")),
@@ -156,6 +157,13 @@ function applyAcceptedReparse(artifactId: string, item: UploadBatchItem): void {
 const selectableArtifacts = computed(() => props.artifacts.filter(canSelectArtifact));
 const selectedArtifacts = computed(() => props.artifacts.filter((artifact) => selectedArtifactIds.value.has(artifact.id)));
 const selectedDownloadableArtifacts = computed(() => selectedArtifacts.value.filter(canDownloadArtifact));
+function exportSelected(dataset: "files" | "frames") {
+  downloadCalculationInfo({
+    dataset, selection: "files", ids: selectedDownloadableArtifacts.value.map(file => file.id),
+    projectId: props.projectNames ? undefined : props.selectedProjectId ?? undefined,
+  });
+}
+
 const selectedDeletableArtifacts = computed(() => selectedArtifacts.value.filter(canDeleteArtifact));
 const selectedReparseableArtifacts = computed(() => selectedArtifacts.value.filter(canReparseArtifact));
 const batchDownloadPercent = computed(() => {
@@ -167,13 +175,13 @@ const batchDownloadStatusText = computed(() => {
   const progress = batchDownloadProgress.value;
   if (!progress) return "";
   if (progress.phase === "preparing") {
-    return `正在生成压缩包，准备处理 ${selectedDownloadableArtifacts.value.length} 个文件`;
+    return ui("preparingAnArchiveOfFiles", selectedDownloadableArtifacts.value.length);
   }
-  if (progress.phase === "complete") return "压缩包已生成，正在保存";
+  if (progress.phase === "complete") return ui("savingArchive");
   if (batchDownloadPercent.value !== null) {
-    return `正在下载压缩包：${batchDownloadPercent.value}%`;
+    return ui("downloadingArchive", batchDownloadPercent.value);
   }
-  return `正在下载压缩包：已接收 ${formatBytes(progress.receivedBytes)}`;
+  return ui("downloadingArchiveReceived", formatBytes(progress.receivedBytes));
 });
 const allSelectableSelected = computed(() =>
   selectableArtifacts.value.length > 0
@@ -244,8 +252,8 @@ function sortAriaValue(sortBy: ArtifactSortBy): "ascending" | "descending" | und
 }
 
 function sortButtonLabel(sortBy: ArtifactSortBy, label: string): string {
-  if (props.sort.sortBy !== sortBy) return `按${label}排序`;
-  return `${label}，当前${props.sort.sortDirection === "asc" ? "升序" : "降序"}，点击切换`;
+  if (props.sort.sortBy !== sortBy) return ui("sortBy", label);
+  return ui("currentlyClickToReverse", label, props.sort.sortDirection === "asc" ? ui("ascending") : ui("descending"));
 }
 
 function canDeleteArtifact(artifact: ArtifactSummary): boolean {
@@ -258,21 +266,21 @@ function canDownloadArtifact(artifact: ArtifactSummary): boolean {
 }
 
 function operationErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "操作失败";
+  return error instanceof Error ? error.message : ui("operationFailed");
 }
 
 function operationOwners(items: ArtifactSummary[]): string {
   if (!props.projectNames) return "";
   const counts = new Map<string, number>();
   for (const { project_id } of items) counts.set(project_id, (counts.get(project_id) ?? 0) + 1);
-  const labels = [...counts].map(([id, count]) => `${props.projectNames?.get(id) ?? id}（${count}）`);
-  return `\n\n操作涉及的项目及文件数：${labels.join("、")}。`;
+  const labels = [...counts].map(([id, count]) => ui("itemWithDetails", props.projectNames?.get(id) ?? id, count));
+  return ui("affectedProjects", labels.join(currentLocale() === "zh-CN" ? "、" : ", "));
 }
 
 async function removeArtifact(artifact: ArtifactSummary): Promise<void> {
   if (!canDeleteArtifact(artifact) || operationBusy.value) return;
   const confirmed = window.confirm(
-    `确认删除“${artifact.original_filename}”？${operationOwners([artifact])}\n\n文件将从列表中移除，RustFS 中的原始对象也会被删除。此操作无法撤销。`,
+    ui("confirmDeleteFile", artifact.original_filename, operationOwners([artifact])),
   );
   if (!confirmed) return;
 
@@ -285,7 +293,7 @@ async function removeArtifact(artifact: ArtifactSummary): Promise<void> {
     selectedArtifactIds.value = new Set(
       [...selectedArtifactIds.value].filter((id) => id !== artifact.id),
     );
-    operationResult.value = `已删除：${artifact.original_filename}`;
+    operationResult.value = () => ui("deleted", artifact.original_filename);
     emit("deleted", [artifact.id]);
   } catch (error) {
     operationError.value = operationErrorMessage(error);
@@ -298,7 +306,7 @@ async function removeArtifact(artifact: ArtifactSummary): Promise<void> {
 async function reparseArtifact(artifact: ArtifactSummary): Promise<void> {
   if (!canReparseArtifact(artifact) || operationBusy.value) return;
   const confirmed = window.confirm(
-    `确认重新解析“${artifact.original_filename}”？${operationOwners([artifact])}\n\n系统会使用当前解析器生成新的解析结果，原文件内容不会改变。`,
+    ui("confirmReparseFile", artifact.original_filename, operationOwners([artifact])),
   );
   if (!confirmed) return;
 
@@ -312,7 +320,7 @@ async function reparseArtifact(artifact: ArtifactSummary): Promise<void> {
     selectedArtifactIds.value = new Set(
       [...selectedArtifactIds.value].filter((id) => id !== artifact.id),
     );
-    operationResult.value = `已提交重解析：${artifact.original_filename}`;
+    operationResult.value = () => ui("queuedForReparsing", artifact.original_filename);
     emit("reparsed", [artifact.id]);
   } catch (error) {
     operationError.value = operationErrorMessage(error);
@@ -387,9 +395,9 @@ async function downloadSelectedArtifacts(): Promise<void> {
       });
     }
     clearSelection();
-    operationResult.value = `已开始下载：${candidates.length} 个文件`;
+    operationResult.value = () => ui("startedDownloadingFiles", candidates.length);
   } catch (error) {
-    operationError.value = `批量下载失败：${operationErrorMessage(error)}`;
+    operationError.value = () => ui("batchDownloadFailed", operationErrorMessage(error));
   } finally {
     batchDownloadBusy.value = false;
     batchDownloadProgress.value = null;
@@ -403,13 +411,13 @@ async function operateSelected(operation: ArtifactOperation): Promise<void> {
     : selectedReparseableArtifacts.value;
   if (!candidates.length) return;
 
-  const actionLabel = operation === "delete" ? "删除" : "重解析";
+  const actionLabel = () => operation === "delete" ? ui("delete") : ui("reparse");
   const skippedCount = selectedArtifacts.value.length - candidates.length;
   const skippedNotice = skippedCount
-    ? `\n\n另有 ${skippedCount} 个已选文件不满足该操作条件，将被跳过。`
+    ? ui("skippedFiles", skippedCount)
     : "";
   const confirmed = window.confirm(
-    `确认${actionLabel}选中的 ${candidates.length} 个文件？${operationOwners(candidates)}${operation === "delete" ? "\n\n删除会同时清理 RustFS 中的原始对象，且无法撤销。" : "\n\n系统会为每个文件使用当前解析器生成新的解析结果，原文件内容不会改变。"}${skippedNotice}`,
+    ui("confirmBatchOperation", actionLabel(), candidates.length, operationOwners(candidates), operation === "delete" ? ui("batchDeleteWarning") : ui("batchReparseNotice"), skippedNotice),
   );
   if (!confirmed) return;
 
@@ -425,19 +433,19 @@ async function operateSelected(operation: ArtifactOperation): Promise<void> {
     );
 
     if (result.succeeded.length) {
-      operationResult.value = `${actionLabel}完成：成功 ${result.succeeded.length} 个${result.failed.length ? `，失败 ${result.failed.length} 个` : ""}`;
+      operationResult.value = () => ui("batchSuccess", actionLabel(), result.succeeded.length, result.failed.length ? ui("failedCount", result.failed.length) : "");
       if (operation === "delete") emit("deleted", result.succeeded.map((artifact) => artifact.id));
       else emit("reparsed", result.succeeded.map((artifact) => artifact.id));
     }
     if (result.failed.length) {
       const details = result.failed
         .slice(0, 3)
-        .map(({ artifact, message }) => `${artifact.original_filename}（${message}）`)
-        .join("；");
-      operationError.value = `${actionLabel}失败：${details}${result.failed.length > 3 ? "；……" : ""}`;
+        .map(({ artifact, message }) => ui("itemWithDetails", artifact.original_filename, message))
+        .join(currentLocale() === "zh-CN" ? "；" : ", ");
+      operationError.value = () => ui("batchFailureDetails", actionLabel(), details, result.failed.length > 3 ? "…" : "");
     }
   } catch (error) {
-    operationError.value = `${actionLabel}失败：${operationErrorMessage(error)}`;
+    operationError.value = () => ui("batchFailure", actionLabel(), operationErrorMessage(error));
   } finally {
     batchOperation.value = null;
   }
@@ -458,58 +466,57 @@ watch(
   <section class="artifact-browser" aria-labelledby="artifact-view-title">
     <aside class="artifact-filter-sidebar">
       <header class="panel-heading">
-        <span class="eyebrow">Immutable Artifact</span>
-        <h1 id="artifact-view-title">原始文件</h1>
-        <p>输入文件 ID、SHA-256 或名称快速查询，其他条件使用高级筛选。</p>
+        <span class="eyebrow">{{ ui('immutableArtifact') }}</span>
+        <h1 id="artifact-view-title">{{ ui('rawFiles') }}</h1>
+        <p>{{ ui('searchByFileIdShaOrName') }}</p>
       </header>
 
-      <form class="artifact-filter-form" aria-label="原始文件筛选" @submit.prevent="applyFilters">
+      <form class="artifact-filter-form" :aria-label="ui('fileFilters')" @submit.prevent="applyFilters">
         <label class="search-field" :class="`is-validation-${quickValidation.status}`">
           <Search :size="15" aria-hidden="true" />
-          <span class="sr-only">按文件 ID、SHA-256 或名称筛选</span>
-          <input v-model="filterText" type="search" placeholder="文件 ID、SHA-256 或名称" aria-label="按文件 ID、SHA-256 或名称筛选" :aria-invalid="quickValidation.status === 'invalid'">
+          <span class="sr-only">{{ ui('filterByFileIdShaOrName') }}</span>
+          <input v-model="filterText" type="search" :placeholder="ui('fileIdShaOrName')" :aria-label="ui('filterByFileIdShaOrName')" :aria-invalid="quickValidation.status === 'invalid'">
           <QueryValidationIndicator :status="quickValidation.status" :message="quickValidation.message" />
         </label>
         <div class="filter-actions">
-          <button class="command-button" type="submit" :disabled="querying"><LoaderCircle v-if="querying" class="is-spinning" :size="15" aria-hidden="true" /><Search v-else :size="15" aria-hidden="true" />{{ querying ? "正在查询" : "查询" }}</button>
-          <button class="command-button command-button-muted" type="button" @click="advancedQueryOpen = true"><ListFilter :size="15" aria-hidden="true" />高级筛选</button>
-          <RouterLink class="icon-button" :to="{ name: 'artifact-query-help' }" title="原始文件查询帮助" aria-label="原始文件查询帮助"><CircleHelp :size="16" aria-hidden="true" /></RouterLink>
-          <button class="icon-button" type="button" title="清空文件筛选" aria-label="清空文件筛选" @click="clearFilters"><RotateCcw :size="15" aria-hidden="true" /></button>
+          <button class="command-button" type="submit" :disabled="querying"><LoaderCircle v-if="querying" class="is-spinning" :size="15" aria-hidden="true" /><Search v-else :size="15" aria-hidden="true" />{{ querying ? ui('searching') : ui('search') }}</button>
+          <button class="command-button command-button-muted" type="button" @click="advancedQueryOpen = true"><ListFilter :size="15" aria-hidden="true" />{{ ui('advancedFilters') }}</button>
+          <RouterLink class="icon-button" :to="{ name: 'artifact-query-help' }" :title="ui('fileSearchHelp')" :aria-label="ui('fileSearchHelp')"><CircleHelp :size="16" aria-hidden="true" /></RouterLink>
+          <button class="icon-button" type="button" :title="ui('clearFileFilters')" :aria-label="ui('clearFileFilters')" @click="clearFilters"><RotateCcw :size="15" aria-hidden="true" /></button>
         </div>
       </form>
       <div v-if="advancedConditionCount" class="advanced-query-active">
-        <span>当前筛选</span><strong>{{ advancedConditionCount }} 个条件</strong>
-        <button class="icon-button" type="button" title="清除文件筛选" aria-label="清除文件筛选" @click="clearFilters"><X :size="14" aria-hidden="true" /></button>
+        <span>{{ ui('activeFilters') }}</span><strong>{{ ui('conditions', advancedConditionCount) }}</strong>
+        <button class="icon-button" type="button" :title="ui('clearArtifactSearch')" :aria-label="ui('clearArtifactSearch')" @click="clearFilters"><X :size="14" aria-hidden="true" /></button>
       </div>
-      <div class="filter-result-count"><strong>{{ total >= 0 ? total : artifacts.length }}</strong><span>{{ total >= 0 ? "个匹配文件" : "个本页文件" }}</span></div>
-      <div class="artifact-upload-toolbar">
-        <RouterLink v-if="projectNames" class="command-button command-button-muted" :to="{ name: 'artifacts', query: { scope: route.query.scope, catalog: 'frames' } }">计算帧</RouterLink>
-        <RouterLink v-if="canUpload || (isAuthenticated && projectNames)" class="command-button" :to="{ name: 'uploads', query: { scope: route.query.scope, project_id: selectedProjectId ?? undefined } }">
-          <UploadCloud :size="16" aria-hidden="true" />{{ canUpload ? "批量上传" : "上传任务" }}
+      <div class="filter-result-count"><strong>{{ total >= 0 ? total : artifacts.length }}</strong><span>{{ total >= 0 ? ui('matchingFiles') : ui('filesOnThisPage') }}</span></div>
+      <div v-if="canUpload || (isAuthenticated && projectNames)" class="artifact-upload-toolbar">
+        <RouterLink class="command-button" :to="{ name: 'uploads', query: { scope: route.query.scope, project_id: selectedProjectId ?? undefined } }">
+          <UploadCloud :size="16" aria-hidden="true" />{{ canUpload ? ui('batchUpload') : ui('uploadJobs') }}
         </RouterLink>
       </div>
     </aside>
 
     <section class="artifact-results" aria-labelledby="artifact-results-title" :aria-busy="querying">
-      <header class="artifact-results-header">
+      <header class="catalog-results-header artifact-results-header">
         <div>
-          <span class="eyebrow">Artifact catalog</span>
-          <h2 id="artifact-results-title">文件目录</h2>
+          <span class="eyebrow">{{ ui('artifactSection') }}</span>
+          <h2 id="artifact-results-title">{{ ui('fileCatalog') }}</h2>
         </div>
         <div class="catalog-header-actions">
-          <PaginationControls :page="page" :page-size="pageSize" :max-page-size="CATALOG_PAGE_SIZE_MAX" label="原始文件分页（顶部）" @previous="emit('previousPage')" @next="emit('nextPage')" @jump="emit('jumpPage', $event)" @page-size-change="emit('pageSizeChange', $event)" />
+          <PaginationControls :page="page" :page-size="pageSize" :max-page-size="CATALOG_PAGE_SIZE_MAX" :label="ui('filePagesTop')" @previous="emit('previousPage')" @next="emit('nextPage')" @jump="emit('jumpPage', $event)" @page-size-change="emit('pageSizeChange', $event)" />
         </div>
       </header>
       <div class="catalog-query-status-slot" aria-live="polite">
-        <div v-if="querying" class="catalog-query-status" role="status"><LoaderCircle class="is-spinning" :size="16" aria-hidden="true" /><span>{{ artifacts.length ? "正在查询，当前显示上次结果" : "正在查询筛选结果" }}</span></div>
+        <div v-if="querying" class="catalog-query-status" role="status"><LoaderCircle class="is-spinning" :size="16" aria-hidden="true" /><span>{{ artifacts.length ? ui('searchingShowingPreviousResults') : ui('loadingFilteredResults') }}</span></div>
       </div>
 
       <div v-if="selectedArtifacts.length" class="artifact-bulk-toolbar" aria-live="polite">
         <div class="artifact-bulk-summary">
-          <strong>已选 {{ selectedArtifacts.length }} 个当前页文件</strong>
+          <strong>{{ ui('selectedOnThisPage', selectedArtifacts.length) }}</strong>
           <span v-if="batchDownloadBusy">{{ batchDownloadStatusText }}</span>
-          <span v-else-if="batchOperation">{{ batchOperation === "delete" ? "正在批量删除" : "正在批量重解析" }} {{ batchProgress.completed }} / {{ batchProgress.total }}</span>
-          <span v-else>下载 {{ selectedDownloadableArtifacts.length }} 个 · 删除 {{ selectedDeletableArtifacts.length }} 个 · 重解析 {{ selectedReparseableArtifacts.length }} 个</span>
+          <span v-else-if="batchOperation">{{ batchOperation === "delete" ? ui('deletingFiles') : ui('reparsingFiles') }} {{ batchProgress.completed }} / {{ batchProgress.total }}</span>
+          <span v-else>{{ ui('batchActions', selectedDownloadableArtifacts.length, selectedDeletableArtifacts.length, selectedReparseableArtifacts.length) }}</span>
         </div>
         <div class="artifact-bulk-actions">
           <button
@@ -521,8 +528,16 @@ watch(
           >
             <LoaderCircle v-if="batchDownloadBusy" class="is-spinning" :size="15" aria-hidden="true" />
             <Download v-else :size="15" aria-hidden="true" />
-            批量下载 {{ selectedDownloadableArtifacts.length }} 个
+            {{ ui('download', selectedDownloadableArtifacts.length) }}
           </button>
+          <template v-if="selectedDownloadableArtifacts.length">
+            <button class="command-button command-button-muted" type="button" :disabled="operationBusy" @click="exportSelected('files')">
+              {{ ui("exportSelectedFiles", selectedDownloadableArtifacts.length) }}
+            </button>
+            <button class="command-button command-button-muted" type="button" :disabled="operationBusy" @click="exportSelected('frames')">
+              {{ ui("exportFramesOfFiles") }}
+            </button>
+          </template>
           <button
             v-if="selectedReparseableArtifacts.length"
             class="command-button"
@@ -532,7 +547,7 @@ watch(
           >
             <LoaderCircle v-if="batchOperation === 'reparse'" class="is-spinning" :size="15" aria-hidden="true" />
             <RotateCcw v-else :size="15" aria-hidden="true" />
-            重解析 {{ selectedReparseableArtifacts.length }} 个
+            {{ ui('reparseLabel', selectedReparseableArtifacts.length) }}
           </button>
           <button
             v-if="selectedDeletableArtifacts.length"
@@ -543,9 +558,9 @@ watch(
           >
             <LoaderCircle v-if="batchOperation === 'delete'" class="is-spinning" :size="15" aria-hidden="true" />
             <Trash2 v-else :size="15" aria-hidden="true" />
-            删除 {{ selectedDeletableArtifacts.length }} 个
+            {{ ui('deleteLabel', selectedDeletableArtifacts.length) }}
           </button>
-          <button class="command-button command-button-muted" type="button" :disabled="operationBusy" @click="clearSelection">取消选择</button>
+          <button class="command-button command-button-muted" type="button" :disabled="operationBusy" @click="clearSelection">{{ ui('clearSelection') }}</button>
         </div>
       </div>
 
@@ -564,15 +579,15 @@ watch(
           class="artifact-batch-download-progress-bar"
           :value="batchDownloadPercent"
           max="100"
-          aria-label="批量下载进度"
+          :aria-label="ui('batchDownloadProgress')"
         >{{ batchDownloadPercent }}%</progress>
-        <div v-else class="artifact-batch-download-progress-track is-indeterminate" role="progressbar" aria-label="正在生成压缩包">
+        <div v-else class="artifact-batch-download-progress-track is-indeterminate" role="progressbar" :aria-label="ui('creatingArchive')">
           <span></span>
         </div>
         <div class="artifact-batch-download-progress-meta">
-          <span v-if="batchDownloadProgress.phase === 'downloading'">已接收 {{ formatBytes(batchDownloadProgress.receivedBytes) }}<template v-if="batchDownloadProgress.totalBytes !== null"> / {{ formatBytes(batchDownloadProgress.totalBytes) }}</template></span>
-          <span v-else>服务端正在准备文件，完成后会自动开始下载</span>
-          <span>不会重复下载单个文件</span>
+          <span v-if="batchDownloadProgress.phase === 'downloading'">{{ ui('received', formatBytes(batchDownloadProgress.receivedBytes)) }}<template v-if="batchDownloadProgress.totalBytes !== null"> / {{ formatBytes(batchDownloadProgress.totalBytes) }}</template></span>
+          <span v-else>{{ ui('archivePreparing') }}</span>
+          <span>{{ ui('eachFileWillDownloadOnlyOnce') }}</span>
         </div>
       </div>
 
@@ -589,77 +604,77 @@ watch(
                 :checked="allSelectableSelected"
                 :indeterminate="someSelectableSelected && !allSelectableSelected"
                 :disabled="!selectableArtifacts.length || operationBusy"
-                aria-label="选择当前页可操作文件"
+                :aria-label="ui('selectEligibleFilesOnThisPage')"
                 @change="toggleAllCurrentPage"
               >
             </th>
             <th scope="col" :aria-sort="sortAriaValue('original_filename')">
-              <button class="data-table-sort-button" type="button" :data-sort-by="'original_filename'" :aria-label="sortButtonLabel('original_filename', '文件名')" @click="updateSortBy">
-                <span>文件</span>
+              <button class="data-table-sort-button" type="button" :data-sort-by="'original_filename'" :aria-label="sortButtonLabel('original_filename', ui('filename'))" @click="updateSortBy">
+                <span>{{ ui('file') }}</span>
                 <ArrowUp v-if="sort.sortBy === 'original_filename' && sort.sortDirection === 'asc'" :size="13" aria-hidden="true" />
                 <ArrowDown v-else-if="sort.sortBy === 'original_filename'" :size="13" aria-hidden="true" />
                 <ArrowDownUp v-else :size="13" aria-hidden="true" />
               </button>
             </th>
             <th scope="col" :aria-sort="sortAriaValue('artifact_kind')">
-              <button class="data-table-sort-button" type="button" :data-sort-by="'artifact_kind'" :aria-label="sortButtonLabel('artifact_kind', '文件类型')" @click="updateSortBy">
-                <span>类型</span>
+              <button class="data-table-sort-button" type="button" :data-sort-by="'artifact_kind'" :aria-label="sortButtonLabel('artifact_kind', ui('fileType'))" @click="updateSortBy">
+                <span>{{ ui('type') }}</span>
                 <ArrowUp v-if="sort.sortBy === 'artifact_kind' && sort.sortDirection === 'asc'" :size="13" aria-hidden="true" />
                 <ArrowDown v-else-if="sort.sortBy === 'artifact_kind'" :size="13" aria-hidden="true" />
                 <ArrowDownUp v-else :size="13" aria-hidden="true" />
               </button>
             </th>
-            <th>可见性</th>
+            <th>{{ ui('visibility') }}</th>
             <th scope="col" :aria-sort="sortAriaValue('size_bytes')">
-              <button class="data-table-sort-button" type="button" :data-sort-by="'size_bytes'" :aria-label="sortButtonLabel('size_bytes', '文件大小')" @click="updateSortBy">
-                <span>大小</span>
+              <button class="data-table-sort-button" type="button" :data-sort-by="'size_bytes'" :aria-label="sortButtonLabel('size_bytes', ui('fileSize'))" @click="updateSortBy">
+                <span>{{ ui('size') }}</span>
                 <ArrowUp v-if="sort.sortBy === 'size_bytes' && sort.sortDirection === 'asc'" :size="13" aria-hidden="true" />
                 <ArrowDown v-else-if="sort.sortBy === 'size_bytes'" :size="13" aria-hidden="true" />
                 <ArrowDownUp v-else :size="13" aria-hidden="true" />
               </button>
             </th>
             <th scope="col" :aria-sort="sortAriaValue('running_time_seconds')">
-              <button class="data-table-sort-button" type="button" :data-sort-by="'running_time_seconds'" :aria-label="sortButtonLabel('running_time_seconds', '文件总耗时')" @click="updateSortBy">
-                <span>文件总耗时</span>
+              <button class="data-table-sort-button" type="button" :data-sort-by="'running_time_seconds'" :aria-label="sortButtonLabel('running_time_seconds', ui('totalRuntime'))" @click="updateSortBy">
+                <span>{{ ui('totalRuntime') }}</span>
                 <ArrowUp v-if="sort.sortBy === 'running_time_seconds' && sort.sortDirection === 'asc'" :size="13" aria-hidden="true" />
                 <ArrowDown v-else-if="sort.sortBy === 'running_time_seconds'" :size="13" aria-hidden="true" />
                 <ArrowDownUp v-else :size="13" aria-hidden="true" />
               </button>
             </th>
             <th scope="col" :aria-sort="sortAriaValue('storage_status')">
-              <button class="data-table-sort-button" type="button" :data-sort-by="'storage_status'" :aria-label="sortButtonLabel('storage_status', '存储状态')" @click="updateSortBy">
-                <span>存储状态</span>
+              <button class="data-table-sort-button" type="button" :data-sort-by="'storage_status'" :aria-label="sortButtonLabel('storage_status', ui('storageStatus'))" @click="updateSortBy">
+                <span>{{ ui('storageStatus') }}</span>
                 <ArrowUp v-if="sort.sortBy === 'storage_status' && sort.sortDirection === 'asc'" :size="13" aria-hidden="true" />
                 <ArrowDown v-else-if="sort.sortBy === 'storage_status'" :size="13" aria-hidden="true" />
                 <ArrowDownUp v-else :size="13" aria-hidden="true" />
               </button>
             </th>
-            <th>解析状态</th>
+            <th>{{ ui('parseStatus') }}</th>
             <th>SHA-256</th>
             <th scope="col" :aria-sort="sortAriaValue('created_at')">
-              <button class="data-table-sort-button" type="button" :data-sort-by="'created_at'" :aria-label="sortButtonLabel('created_at', '创建时间')" @click="updateSortBy">
-                <span>创建时间</span>
+              <button class="data-table-sort-button" type="button" :data-sort-by="'created_at'" :aria-label="sortButtonLabel('created_at', ui('created'))" @click="updateSortBy">
+                <span>{{ ui('created') }}</span>
                 <ArrowUp v-if="sort.sortBy === 'created_at' && sort.sortDirection === 'asc'" :size="13" aria-hidden="true" />
                 <ArrowDown v-else-if="sort.sortBy === 'created_at'" :size="13" aria-hidden="true" />
                 <ArrowDownUp v-else :size="13" aria-hidden="true" />
               </button>
             </th>
             <th scope="col" :aria-sort="sortAriaValue('latest_parse_at')">
-              <button class="data-table-sort-button" type="button" :data-sort-by="'latest_parse_at'" :aria-label="sortButtonLabel('latest_parse_at', '最新解析时间')" @click="updateSortBy">
-                最新解析时间
+              <button class="data-table-sort-button" type="button" :data-sort-by="'latest_parse_at'" :aria-label="sortButtonLabel('latest_parse_at', ui('lastParsed'))" @click="updateSortBy">
+                {{ ui('lastParsed') }}
                 <ArrowUp v-if="sort.sortBy === 'latest_parse_at' && sort.sortDirection === 'asc'" :size="13" aria-hidden="true" />
                 <ArrowDown v-else-if="sort.sortBy === 'latest_parse_at'" :size="13" aria-hidden="true" />
               </button>
             </th>
-            <th><span class="sr-only">文件操作</span></th>
+            <th><span class="sr-only">{{ ui('fileActions') }}</span></th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="loading && !artifacts.length">
-            <td :colspan="isAuthenticated ? 12 : 11"><div class="table-loading">正在加载原始文件</div></td>
+            <td :colspan="isAuthenticated ? 12 : 11"><div class="table-loading">{{ ui('loadingFiles') }}</div></td>
           </tr>
           <tr v-else-if="!artifacts.length">
-            <td :colspan="isAuthenticated ? 12 : 11"><div class="compact-empty">没有匹配的原始文件</div></td>
+            <td :colspan="isAuthenticated ? 12 : 11"><div class="compact-empty">{{ ui('noMatchingFiles') }}</div></td>
           </tr>
           <template v-for="artifact in artifacts" v-else :key="artifact.id">
           <tr class="artifact-row" :class="{ 'is-expanded': artifact.id === expandedArtifactId }" @click="emit('toggleFrames', artifact.id)">
@@ -669,8 +684,8 @@ watch(
                 class="artifact-select-checkbox"
                 :checked="selectedArtifactIds.has(artifact.id)"
                 :disabled="!canSelectArtifact(artifact) || operationBusy"
-                :title="canSelectArtifact(artifact) ? '选择文件' : '当前账户没有可用的文件操作权限'"
-                :aria-label="`选择文件 ${artifact.original_filename}`"
+                :title="canSelectArtifact(artifact) ? ui('selectFile') : ui('noActionsAvailableForThisAccount')"
+                :aria-label="ui('selectFileLabel', artifact.original_filename)"
                 @click.stop
                 @change="toggleArtifactSelection(artifact)"
               >
@@ -681,7 +696,7 @@ watch(
                 <span>
                 <strong>{{ artifact.original_filename }}</strong>
                 <span>{{ artifact.media_type }}</span>
-                <span v-if="artifact.notes" class="artifact-note-preview" :title="artifact.notes">备注：{{ artifact.notes }}</span>
+                <span v-if="artifact.notes" class="artifact-note-preview" :title="artifact.notes">{{ ui('note', artifact.notes) }}</span>
                 </span>
               </button>
               <div v-if="artifact.sources?.length" class="source-links artifact-source-links">
@@ -697,7 +712,7 @@ watch(
               <span class="visibility-label">
                 <Globe2 v-if="projectAccess(artifact.project_id)?.is_public" :size="14" aria-hidden="true" />
                 <LockKeyhole v-else :size="14" aria-hidden="true" />
-                {{ projectAccess(artifact.project_id)?.is_public ? "公开" : "项目内" }}
+                {{ projectAccess(artifact.project_id)?.is_public ? ui('public') : ui('projectOnly') }}
               </span>
             </td>
             <td class="number-cell">{{ formatBytes(artifact.size_bytes) }}</td>
@@ -708,9 +723,9 @@ watch(
                 v-if="['failed', 'partial'].includes(artifact.ingestion_status ?? '')"
                 class="artifact-diagnostic-status"
                 :class="{ 'is-failed': artifact.ingestion_status === 'failed' }"
-                :title="artifact.ingestion_error_message ? `查看解析诊断：${artifact.ingestion_error_message}` : '查看解析诊断'"
+                :title="artifact.ingestion_error_message ? ui('viewParseDiagnosticsFor', artifact.ingestion_error_message) : ui('viewParseDiagnostics')"
                 :to="{ name: 'artifact-detail', params: { artifactId: artifact.id }, query: ownerQuery(artifact.project_id) }"
-                :aria-label="`查看解析原因 ${artifact.original_filename}`"
+                :aria-label="ui('viewParseDetailsFor', artifact.original_filename)"
                 @click.stop
               >
                 <ArtifactIngestionStatus :status="artifact.ingestion_status" />
@@ -719,23 +734,23 @@ watch(
               <ArtifactIngestionStatus v-else :status="artifact.ingestion_status" :error-message="artifact.ingestion_error_message" />
             </td>
             <td><code :title="artifact.content_sha256">{{ shortId(artifact.content_sha256) }}</code></td>
-            <td>{{ artifact.created_at ? new Date(artifact.created_at).toLocaleString("zh-CN") : "—" }}</td>
-            <td>{{ artifact.latest_parse_at ? new Date(artifact.latest_parse_at).toLocaleString("zh-CN") : "—" }}</td>
+            <td>{{ artifact.created_at ? new Date(artifact.created_at).toLocaleString(currentLocale()) : "—" }}</td>
+            <td>{{ artifact.latest_parse_at ? new Date(artifact.latest_parse_at).toLocaleString(currentLocale()) : "—" }}</td>
             <td>
               <div class="table-actions">
                 <RouterLink
                   class="table-action"
                   :to="{ name: 'artifact-detail', params: { artifactId: artifact.id }, query: ownerQuery(artifact.project_id) }"
-                  title="在独立页面打开原始文件"
-                  :aria-label="`在独立页面打开原始文件 ${artifact.original_filename}`"
+                  :title="ui('openFileOnASeparatePage')"
+                  :aria-label="ui('openFileOnASeparatePageLabel', artifact.original_filename)"
                   @click.stop
                 >
                   <ArrowUpRight :size="15" aria-hidden="true" />
                 </RouterLink>
-                <button class="table-action" type="button" title="预览文件" aria-label="预览文件" :disabled="artifact.storage_status !== 'available'" @click.stop="emit('preview', artifact.id)">
+                <button class="table-action" type="button" :title="ui('previewFile')" :aria-label="ui('previewFile')" :disabled="artifact.storage_status !== 'available'" @click.stop="emit('preview', artifact.id)">
                   <Eye :size="15" aria-hidden="true" />
                 </button>
-                <a v-if="canDownloadArtifact(artifact)" class="table-action" :href="artifactDownloadUrl(artifact.id, projectNames ? artifact.project_id : selectedProjectId ?? undefined)" :download="artifact.original_filename" title="下载文件" aria-label="下载文件" @click.stop>
+                <a v-if="canDownloadArtifact(artifact)" class="table-action" :href="artifactDownloadUrl(artifact.id, projectNames ? artifact.project_id : selectedProjectId ?? undefined)" :download="artifact.original_filename" :title="ui('downloadFile')" :aria-label="ui('downloadFile')" @click.stop>
                   <Download :size="15" aria-hidden="true" />
                 </a>
                 <button
@@ -743,8 +758,8 @@ watch(
                   class="table-action"
                   :class="{ 'is-spinning': operationArtifactId === artifact.id && operationKind === 'reparse' }"
                   type="button"
-                  title="重新解析文件"
-                  :aria-label="`重新解析文件 ${artifact.original_filename}`"
+                  :title="ui('reparseFile')"
+                  :aria-label="ui('reparseFileLabel', artifact.original_filename)"
                   :disabled="operationBusy"
                   @click.stop="reparseArtifact(artifact)"
                 >
@@ -756,8 +771,8 @@ watch(
                   class="table-action is-danger"
                   :class="{ 'is-spinning': operationArtifactId === artifact.id && operationKind === 'delete' }"
                   type="button"
-                  title="删除文件"
-                  :aria-label="`删除文件 ${artifact.original_filename}`"
+                  :title="ui('deleteFile')"
+                  :aria-label="ui('deleteFileLabel', artifact.original_filename)"
                   :disabled="operationBusy"
                   @click.stop="removeArtifact(artifact)"
                 >
@@ -773,8 +788,8 @@ watch(
                 <div class="artifact-frames-content">
                   <section class="artifact-frame-list-pane">
                     <header>
-                      <div><span class="eyebrow">CalculationFrame</span><strong>文件中的全部计算帧</strong></div>
-                      <span>{{ expandedFrames.length }} 帧</span>
+                      <div><span class="eyebrow">CalculationFrame</span><strong>{{ ui('allCalculationFramesInThisFile') }}</strong></div>
+                      <span>{{ ui('frames', expandedFrames.length) }}</span>
                     </header>
                     <div class="artifact-frame-list-scroll">
                       <CalculationFrameList :project-id="projectNames ? artifact.project_id : undefined" :frames="expandedFrames" :loading="framesLoading" :error="framesError" @open="emit('openFrame', $event)" />
@@ -789,8 +804,8 @@ watch(
         </tbody>
       </table>
     </div>
-    <PaginationControls :page="page" :page-size="pageSize" :max-page-size="CATALOG_PAGE_SIZE_MAX" label="原始文件分页（底部）" @previous="emit('previousPage')" @next="emit('nextPage')" @jump="emit('jumpPage', $event)" @page-size-change="emit('pageSizeChange', $event)" />
-    <p class="table-summary">{{ total >= 0 ? `显示 ${artifacts.length} / ${total} 个文件` : `本页显示 ${artifacts.length} 个文件` }}</p>
+    <PaginationControls :page="page" :page-size="pageSize" :max-page-size="CATALOG_PAGE_SIZE_MAX" :label="ui('filePagesBottom')" @previous="emit('previousPage')" @next="emit('nextPage')" @jump="emit('jumpPage', $event)" @page-size-change="emit('pageSizeChange', $event)" />
+    <p class="table-summary">{{ total >= 0 ? ui('showingOfFiles', artifacts.length, total) : ui('showingFilesOnThisPage', artifacts.length) }}</p>
     </section>
     <ArtifactAdvancedQueryModal :open="advancedQueryOpen" :initial-filters="queryFilters" @close="advancedQueryOpen = false" @apply="applyAdvancedFilters" />
   </section>
