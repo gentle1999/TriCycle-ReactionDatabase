@@ -42,6 +42,7 @@ from tricycle_reaction_db.db.models.calculations import (
     SharedParseSnapshotArray,
     SinglePointPropertyResult,
     ThermochemistryResult,
+    TopologyGeometryCount,
     TotalSpinResult,
     VibrationResult,
 )
@@ -149,6 +150,7 @@ __all__ = [
     "Project",
     "ProjectGeometryCatalog",
     "ProjectGeometryCatalogCount",
+    "TopologyGeometryCount",
     "ProjectInvitation",
     "ProjectMembership",
     "LogicalReaction",

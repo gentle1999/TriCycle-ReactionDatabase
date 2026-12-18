@@ -1073,6 +1073,24 @@ class ProjectGeometryCatalog(SQLModel, table=True):
     )
 
 
+class TopologyGeometryCount(SQLModel, table=True):
+    """Visible geometry totals for one project-owned molecular topology."""
+
+    __tablename__ = "topology_geometry_count"  # pyright: ignore[reportAssignmentType]
+    __table_args__ = (
+        CheckConstraint(
+            "thermodynamic_geometry_count BETWEEN 0 AND geometry_count",
+            name="ck_topology_geometry_count_range",
+        ),
+    )
+
+    topology_id: UUID = Field(
+        primary_key=True, foreign_key="molecular_topology.id", ondelete="CASCADE"
+    )
+    geometry_count: int = Field(sa_type=BigInteger, nullable=False)
+    thermodynamic_geometry_count: int = Field(sa_type=BigInteger, nullable=False)
+
+
 class ProjectGeometryCatalogCount(SQLModel, table=True):
     """Exact Geometry catalogue cardinality maintained per project."""
 
