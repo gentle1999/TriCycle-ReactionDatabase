@@ -1001,6 +1001,12 @@ class ProjectGeometryCatalog(SQLModel, table=True):
     __table_args__ = (
         CheckConstraint("frame_count > 0", name="ck_project_geometry_catalog_frame_count"),
         Index(
+            "ix_catalog_conformer_candidates",
+            "conformer_candidate_topology_id",
+            postgresql_include=("geometry_id", "has_imaginary_frequency"),
+            postgresql_where=text("conformer_candidate_topology_id IS NOT NULL"),
+        ),
+        Index(
             "ix_project_geometry_catalog_created_page",
             "project_id",
             "geometry_created_at",
@@ -1059,6 +1065,7 @@ class ProjectGeometryCatalog(SQLModel, table=True):
             server_default=text("now()"),
         ),
     )
+    conformer_candidate_topology_id: UUID | None = Field(default=None)
     has_frequency_data: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=text("false")),

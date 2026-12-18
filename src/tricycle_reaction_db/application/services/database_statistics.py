@@ -55,9 +55,14 @@ PROJECT_STATISTICS_ANALYZE_TARGETS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "has_thermodynamic_property",
             "has_frequency_data",
             "has_imaginary_frequency",
+            "conformer_candidate_topology_id",
         ),
     ),
     ("public.project_geometry_catalog_count", ("project_id",)),
+    (
+        "public.topology_geometry_count",
+        ("topology_id", "geometry_count", "thermodynamic_geometry_count"),
+    ),
     ("public.logical_reaction", ("project_id",)),
     (
         "public.mapped_reaction",
