@@ -178,23 +178,79 @@ def test_nearest_geometry_candidate_uses_aligned_cartesian_rmsd() -> None:
         reconstruction_method="geometry-nearest-test",
         reconstruction_version="v1",
     )
-    nearest_candidate = SimpleNamespace(
-        id=UUID("00000000-0000-7000-8000-000000000501"),
-        mol=nearest.geometry.mol,
-    )
-    distant_candidate = SimpleNamespace(
-        id=UUID("00000000-0000-7000-8000-000000000502"),
-        mol=distant.geometry.mol,
-    )
 
-    selected, rmsd, max_abs, _transform = _nearest_geometry_candidate(
-        observation,
-        (distant_candidate, nearest_candidate),
-    )
+    def candidate(record, number):
+        internal = record.geometry.internal_coordinates
+        return SimpleNamespace(
+            id=UUID(int=number),
+            mol=record.geometry.mol,
+            atom_count=len(internal),
+            minimum_coordinate_decimal_places=3,
+            internal_coordinate_distances_angstrom=internal[:, 0],
+            internal_coordinate_angles_degrees=internal[:, 1],
+            internal_coordinate_dihedrals_degrees=internal[:, 2],
+        )
 
+    nearest_candidate = candidate(nearest, 501)
+    distant_candidate = candidate(distant, 502)
+    candidates = (distant_candidate, nearest_candidate)
+    selected, rmsd, max_abs, _transform = _nearest_geometry_candidate(observation, candidates)
     assert selected is nearest_candidate
-    assert rmsd >= 0
-    assert max_abs >= rmsd
+    assert 0 <= rmsd <= max_abs
+
+    evidence = {distant_candidate.id}
+    assert (
+        _nearest_geometry_candidate(observation, candidates, frequency_geometry_ids=evidence)[0]
+        is distant_candidate
+    )
+    distant_candidate.minimum_coordinate_decimal_places = 6
+    assert (
+        _nearest_geometry_candidate(observation, candidates, frequency_geometry_ids=evidence)[0]
+        is nearest_candidate
+    )
+    nearest_candidate.minimum_coordinate_decimal_places = 6
+    assert _nearest_geometry_candidate(observation, candidates) is None
+
+
+@pytest.mark.parametrize("plane", [2, 3])
+@pytest.mark.parametrize(
+    "angle,delta",
+    [
+        (178.60, 0.001490),
+        (177.69, 0.002862),
+        (171.25, 0.000438),
+        (179.34, 0.002045),
+        (175.11, 0.001451),
+        (178.71, 0.002000),
+        (179.95, 0.020319),
+        (0.05, 0.020319),
+        (180.0, 160.0),
+    ],
+)
+def test_conditioned_torsion_uses_either_plane(plane, angle, delta):
+    angles = [0, 0, 110, 110]
+    angles[plane] = angle
+    distances = [0, 1.1, 1.2, 1.3]
+    assert molecular_geometry._internal_coordinate_arrays_equivalent(
+        distances,
+        angles,
+        [0, 0, 0, 180],
+        10,
+        distances,
+        angles,
+        [0, 0, 0, -180 + delta],
+        6,
+    )
+    assert not molecular_geometry._internal_coordinate_arrays_equivalent(
+        distances,
+        [0, 0, 110, 110],
+        [0, 0, 0, 180],
+        10,
+        distances,
+        [0, 0, 110, 110],
+        [0, 0, 0, -180 + delta],
+        6,
+    )
 
 
 @pytest.mark.parametrize("field", [0, 1, 2, 4, 5, 6])
@@ -299,3 +355,46 @@ def test_batched_distance_filter_preserves_full_equivalence(observed_precision):
 @pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")])
 def test_batched_distance_filter_rejects_nonfinite_observations(invalid):
     assert molecular_geometry._distance_compatible_geometry_candidates([], [invalid], None) == []
+
+
+def test_near_linear_torsion_cannot_hide_a_real_rotation_of_the_tail():
+    from tricycle_reaction_db.domain.internal_coordinates import cartesian_from_internal_coordinates
+
+    # The fourth atom is nearly on the axis. Rotating it barely moves it,
+    # but the fifth atom is off-axis and its displacement is measurable.
+    reference = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.2, 0.0, 0.0],
+            [1.2, 105.0, 0.0],
+            [1.2, 179.95, 30.0],
+            [1.2, 105.0, 60.0],
+        ]
+    )
+    rotated = reference.copy()
+    rotated[3, 2] += 0.02
+    assert molecular_geometry._internal_coordinate_arrays_equivalent(
+        *reference.T, 10, *rotated.T, 6
+    )
+    candidate = SimpleNamespace(
+        id=UUID(int=1),
+        mol=Chem.MolFromSmiles("CCCCC"),
+        atom_count=5,
+        minimum_coordinate_decimal_places=10,
+        internal_coordinate_distances_angstrom=reference[:, 0],
+        internal_coordinate_angles_degrees=reference[:, 1],
+        internal_coordinate_dihedrals_degrees=reference[:, 2],
+    )
+    observation = SimpleNamespace(
+        observed_coordinates=cartesian_from_internal_coordinates(["C"] * 5, rotated),
+        observed_to_geometry_atom_indices=list(range(5)),
+    )
+    assert (
+        _nearest_geometry_candidate(
+            observation,
+            [candidate],
+            coordinate_decimal_places=6,
+            frequency_geometry_ids={candidate.id},
+        )
+        is None
+    )

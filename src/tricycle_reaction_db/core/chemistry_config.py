@@ -35,7 +35,7 @@ LOGICAL_PARTICIPANT_CONCRETE_MATCH_SCHEMA_VERSION: Final[str] = (
 
 
 # Geometry/reaction and energy projection contracts.
-GEOMETRY_MATCH_POLICY_VERSION: Final[str] = "geometry-internal-coordinate-match-v4"
+GEOMETRY_MATCH_POLICY_VERSION: Final[str] = "geometry-internal-coordinate-match-v5"
 REACTION_GEOMETRY_LINK_METHOD: Final[str] = "topology-identity"
 REACTION_GEOMETRY_LINK_POLICY_VERSION: Final[str] = "reaction-geometry-link-v1"
 REACTION_TS_GEOMETRY_LINK_METHOD: Final[str] = "canonical-reactant-joint-correspondence"

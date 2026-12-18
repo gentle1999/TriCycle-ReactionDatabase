@@ -19,7 +19,7 @@ from tricycle_reaction_db.application.services.molecular_geometry import (
     persist_molecular_geometry as _persist_molecular_geometry_impl,
 )
 from tricycle_reaction_db.core.config import get_settings
-from tricycle_reaction_db.db.models import Geometry
+from tricycle_reaction_db.db.models import Geometry, ProjectGeometryCatalog
 from tricycle_reaction_db.domain.enums import GeometryAssignmentKind
 from tricycle_reaction_db.domain.identity import SYSTEM_PROJECT_ID
 from tricycle_reaction_db.ingestion import normalize_molecule
@@ -54,7 +54,7 @@ def _database_internal_coordinate_match(
                 connection.execute(
                     text(
                         """
-                        SELECT geometry_internal_coordinates_equivalent(
+                        SELECT geometry_internal_coordinates_candidate_v5(
                             CAST(:candidate_distances AS double precision[]),
                             CAST(:candidate_angles AS double precision[]),
                             CAST(:candidate_dihedrals AS double precision[]),
@@ -194,7 +194,7 @@ def test_printing_precision_observation_reuses_one_geometry() -> None:
                 source.geometry.internal_coordinates,
                 rotated.geometry.internal_coordinates,
             )
-            assert GEOMETRY_MATCH_POLICY_VERSION == "geometry-internal-coordinate-match-v4"
+            assert GEOMETRY_MATCH_POLICY_VERSION == "geometry-internal-coordinate-match-v5"
     finally:
         transaction.rollback()
         connection.close()
@@ -408,6 +408,35 @@ def test_ambiguous_geometry_match_selects_nearest_candidate() -> None:
             )
             assert matched.coordinate_rmsd_angstrom >= 0
             assert matched.coordinate_max_abs_angstrom >= matched.coordinate_rmsd_angstrom
+
+            session.add(
+                ProjectGeometryCatalog(
+                    project_id=SYSTEM_PROJECT_ID,
+                    geometry_id=authority.geometry.id,
+                    frame_count=1,
+                    has_frequency_data=True,
+                )
+            )
+            session.flush()
+            session.expunge_all()
+            context = GeometryPersistenceContext(project_id=SYSTEM_PROJECT_ID)
+            preload_molecular_geometry_context(
+                session, [(observation, 6), (alternate_record, 6)], context=context
+            )
+            for incoming in (observation, alternate_record):
+                preferred = persist_molecular_geometry(
+                    session, incoming, coordinate_decimal_places=6, context=context
+                )
+                assert preferred.geometry.id == authority.geometry.id
+                assert (
+                    preferred.geometry_assignment_kind
+                    is GeometryAssignmentKind.MATCHED_EXISTING_GEOMETRY
+                )
+            # The earlier six-place observation now sets the minimum precision.
+            strict = persist_molecular_geometry(
+                session, alternate_record, coordinate_decimal_places=8, context=context
+            )
+            assert strict.geometry.id == authority.geometry.id  # minimum precision is now six
     finally:
         transaction.rollback()
         connection.close()
@@ -469,3 +498,33 @@ def test_exact_geometry_preload_does_not_issue_per_row_field_queries():
                 transaction.rollback()
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("plane", [2, 3])
+@pytest.mark.parametrize(
+    "angle,delta,expected",
+    [
+        (179.95, 0.020319, True),
+        (171.25, 0.000438, True),
+        (0.05, 0.020319, True),
+        (110.0, 0.000438, False),
+        (179.95, 50.0, False),
+        (180.0, float("nan"), False),
+    ],
+)
+def test_sql_and_pending_torsion_filters_agree(plane, angle, delta, expected):
+    from tricycle_reaction_db.application.services.molecular_geometry import (
+        _internal_coordinate_arrays_equivalent,
+    )
+
+    reference = np.array([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0], [1.2, 110.0, 0.0], [1.3, 110.0, 180.0]])
+    reference[plane, 1] = angle
+    observed = reference.copy()
+    observed[-1, 2] = -180.0 + delta
+    assert (
+        _database_internal_coordinate_match(
+            reference, observed, candidate_decimal_places=10, observed_decimal_places=6
+        )
+        is expected
+    )
+    assert _internal_coordinate_arrays_equivalent(*reference.T, 10, *observed.T, 6) is expected

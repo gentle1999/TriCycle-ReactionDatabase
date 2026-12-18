@@ -8,11 +8,9 @@ from uuid import UUID
 
 import numpy as np
 import numpy.typing as npt
-from sqlalchemy import Float, SmallInteger, String, and_, func, literal, text
+from sqlalchemy import SmallInteger, String, and_, text
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlalchemy.orm import load_only
 from sqlmodel import Session, col, select
 
 from tricycle_reaction_db.application.dtos.chemistry import (
@@ -28,9 +26,6 @@ from tricycle_reaction_db.application.services._persistence import (
     _require_id,
     source_atom_mapping_is_authoritative,
 )
-from tricycle_reaction_db.application.services.reaction_geometry_reconciliation import (
-    reconcile_geometry_with_reactions,
-)
 from tricycle_reaction_db.core.chemistry_config import GEOMETRY_MATCH_POLICY_VERSION
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.core.units import radians_to_degrees
@@ -44,10 +39,17 @@ from tricycle_reaction_db.db.models import (
     MolecularFormula,
     MolecularTopology,
     MolecularTopologyDerivation,
+    ProjectGeometryCatalog,
 )
 from tricycle_reaction_db.domain.enums import GeometryAssignmentKind
 from tricycle_reaction_db.domain.explicit_hydrogens import require_explicit_hydrogens
-from tricycle_reaction_db.domain.internal_coordinates import proper_rigid_alignment
+from tricycle_reaction_db.domain.internal_coordinates import (
+    cartesian_from_internal_coordinates,
+    proper_rigid_alignment,
+)
+
+type _GeometryKey = tuple[UUID, str, str, int, int]
+type _MatchKey = tuple[_GeometryKey, int | None]
 
 _IDENTITY_TRANSFORM: tuple[float, ...] = (
     1.0,
@@ -106,26 +108,13 @@ class GeometryPersistenceContext:
     topology_upstreams_by_key: dict[tuple[UUID, str], tuple[MolecularTopology, ...]] = field(
         default_factory=dict
     )
-    geometries_by_hash: dict[tuple[UUID, str, str, int, int], Geometry] = field(
+    geometries_by_hash: dict[_GeometryKey, Geometry] = field(default_factory=dict)
+    # Cache candidate sets, never winners. Precision and newly arrived frequency
+    # evidence can change the result even for repeated hashes.
+    equivalent_geometry_rows_by_key: dict[_MatchKey, tuple[Geometry, ...]] = field(
         default_factory=dict
     )
-    # Keys populated by one PostgreSQL bulk lookup. A missing key is useful
-    # information too: it lets the frame loop skip a per-Geometry SELECT.
-    exact_geometry_keys_loaded: set[tuple[UUID, str, str, int, int]] = field(default_factory=set)
-    equivalent_geometry_by_key: dict[tuple[UUID, str, str, int, int], Geometry] = field(
-        default_factory=dict
-    )
-    equivalent_geometry_candidates: dict[tuple[UUID, str, str, int, int], tuple[UUID, ...]] = field(
-        default_factory=dict
-    )
-    # Keep the complete preloaded candidate rows so the closest candidate can
-    # be selected against each observation without another database roundtrip.
-    equivalent_geometry_rows_by_key: dict[tuple[UUID, str, str, int, int], tuple[Geometry, ...]] = (
-        field(default_factory=dict)
-    )
-    equivalent_geometry_keys_loaded: set[tuple[UUID, str, str, int, int]] = field(
-        default_factory=set
-    )
+    frequency_geometry_ids: set[UUID] = field(default_factory=set)
     # Geometry rows created in the current SQLAlchemy transaction are not
     # visible to PostgreSQL until the fast-insert queue is flushed.  Keep a
     # small in-memory index so two near-equivalent observations in one
@@ -277,35 +266,64 @@ def _coordinate_alignment(
     return proper_rigid_alignment(observed, reference)
 
 
+def _coordinate_tolerance(candidate_places: int | None, observed_places: int | None) -> float:
+    if candidate_places is None and observed_places is None:
+        return 1e-6
+    places = min(p for p in (candidate_places, observed_places) if p is not None)
+    return max(1e-8, 1.1 * 10.0 ** (-places))
+
+
+def _verified_alignment(
+    observed: npt.NDArray[np.float64],
+    candidate: Geometry,
+    coordinate_decimal_places: int | None,
+) -> tuple[float, float, tuple[float, ...]] | None:
+    # RDKit's serialized conformer may contain float32 coordinates. Reconstruct
+    # the same float64 reference used by normalization from the SQL projections.
+    projection = _geometry_projection_from_entity(candidate)
+    if projection is None or len(observed) != candidate.atom_count:
+        return None
+    reference = cartesian_from_internal_coordinates(
+        [atom.GetSymbol() for atom in candidate.mol.GetAtoms()],  # type: ignore[no-untyped-call]
+        np.column_stack(projection),
+    )
+    alignment = _coordinate_alignment(observed, reference)
+    tolerance = _coordinate_tolerance(
+        candidate.minimum_coordinate_decimal_places, coordinate_decimal_places
+    )
+    # RMS over components bounds overall drift. Also bound a single component
+    # so a displaced atom cannot hide in a large molecule.
+    if alignment[0] <= tolerance and alignment[1] <= 2.2 * tolerance:
+        return alignment
+    return None
+
+
 def _nearest_geometry_candidate(
     record: NormalizedMoleculeRecord,
     candidates: Sequence[Geometry],
-) -> tuple[Geometry, float, float, tuple[float, ...]]:
-    """Choose the closest equivalent Geometry with a deterministic tie-break."""
+    *,
+    coordinate_decimal_places: int | None = None,
+    frequency_geometry_ids: set[UUID] | frozenset[UUID] = frozenset(),
+) -> tuple[Geometry, float, float, tuple[float, ...]] | None:
+    """Prefer frequency evidence only among Cartesian-verified candidates."""
 
-    if not candidates:
-        raise ValueError("at least one Geometry candidate is required")
-    observed_topology_coords = _topology_order_coordinates(
-        record.observed_coordinates,
-        record.observed_to_geometry_atom_indices,
+    observed = _topology_order_coordinates(
+        record.observed_coordinates, record.observed_to_geometry_atom_indices
     )
-    scored: list[tuple[float, float, str, Geometry, tuple[float, ...]]] = []
+    scored = []
     for candidate in candidates:
         candidate_id = _require_id(candidate, label="Geometry")
-        candidate_coordinates = np.asarray(
-            candidate.mol.GetConformer().GetPositions(),
-            dtype=np.float64,
+        alignment = _verified_alignment(observed, candidate, coordinate_decimal_places)
+        if alignment is None:
+            continue
+        rmsd, max_abs, transform = alignment
+        scored.append(
+            (
+                (candidate_id not in frequency_geometry_ids, rmsd, max_abs, candidate_id),
+                (candidate, rmsd, max_abs, transform),
+            )
         )
-        rmsd, max_abs, transform = _coordinate_alignment(
-            observed_topology_coords,
-            candidate_coordinates,
-        )
-        scored.append((rmsd, max_abs, str(candidate_id), candidate, transform))
-    rmsd, max_abs, _candidate_id, geometry, transform = min(
-        scored,
-        key=lambda item: (item[0], item[1], item[2]),
-    )
-    return geometry, rmsd, max_abs, transform
+    return min(scored, key=lambda item: item[0])[1] if scored else None
 
 
 def _coordinate_error(
@@ -369,21 +387,9 @@ def _internal_coordinate_arrays_equivalent(
     ):
         return False
 
-    if (
-        candidate_minimum_coordinate_decimal_places is None
-        and observed_coordinate_decimal_places is None
-    ):
-        coordinate_tolerance = 1e-6
-    else:
-        known_places = min(
-            candidate_minimum_coordinate_decimal_places
-            if candidate_minimum_coordinate_decimal_places is not None
-            else 18,
-            observed_coordinate_decimal_places
-            if observed_coordinate_decimal_places is not None
-            else 18,
-        )
-        coordinate_tolerance = max(1e-8, 1.1 * 10.0 ** (-known_places))
+    coordinate_tolerance = _coordinate_tolerance(
+        candidate_minimum_coordinate_decimal_places, observed_coordinate_decimal_places
+    )
     distance_tolerance = 2.2 * coordinate_tolerance
     if np.any(np.abs(candidate_distance_values - observed_distance_values) > distance_tolerance):
         return False
@@ -411,27 +417,27 @@ def _internal_coordinate_arrays_equivalent(
     if np.any(np.abs(candidate_angle_values - observed_angle_values) > angular_tolerance):
         return False
 
-    candidate_is_linear = (
-        np.minimum(
+    delta = candidate_dihedral_values - observed_dihedral_values
+    delta = np.abs(delta - 360.0 * np.floor((delta + 180.0) / 360.0))
+    if not np.any(delta > angular_tolerance):
+        return True
+
+    # Each plane normal scales with sin(theta). Use the worse of both
+    # adjacent angles in both structures. Keep the ordinary tolerance until
+    # the angular amplification exceeds 2 (within 30 degrees of collinearity).
+    linear_distance = np.minimum.reduce(
+        (
             np.abs(candidate_angle_values),
             np.abs(180.0 - candidate_angle_values),
-        )
-        <= angular_tolerance
-    )
-    observed_is_linear = (
-        np.minimum(
             np.abs(observed_angle_values),
             np.abs(180.0 - observed_angle_values),
         )
-        <= angular_tolerance
     )
-    non_linear = ~(candidate_is_linear | observed_is_linear)
-    if np.any(non_linear):
-        dihedral_delta = candidate_dihedral_values - observed_dihedral_values
-        dihedral_delta = np.abs(dihedral_delta - 360.0 * np.floor((dihedral_delta + 180.0) / 360.0))
-        if np.any(dihedral_delta[non_linear] > angular_tolerance):
-            return False
-    return True
+    delta[linear_distance <= angular_tolerance] = 0.0
+    plane_angle = np.minimum(linear_distance[2:-1], linear_distance[3:])
+    weight = np.where(plane_angle < 30.0, np.sin(np.deg2rad(plane_angle)), 1.0)
+    delta[3:] *= np.where(plane_angle <= angular_tolerance, 0.0, weight)
+    return bool(np.all(delta <= angular_tolerance))
 
 
 def _geometry_match_identity(
@@ -519,17 +525,9 @@ def _distance_compatible_geometry_candidates(
             candidate_distances = projection[0]
             if len(candidate_distances) != observed.size:
                 continue
-            places = candidate.minimum_coordinate_decimal_places
-            if places is None and observed_coordinate_decimal_places is None:
-                tolerance = 1e-6
-            else:
-                known_places = min(
-                    places if places is not None else 18,
-                    observed_coordinate_decimal_places
-                    if observed_coordinate_decimal_places is not None
-                    else 18,
-                )
-                tolerance = max(1e-8, 1.1 * 10.0 ** (-known_places))
+            tolerance = _coordinate_tolerance(
+                candidate.minimum_coordinate_decimal_places, observed_coordinate_decimal_places
+            )
             rows.append(candidate)
             distances.append(candidate_distances)
             tolerances.append(2.2 * tolerance)
@@ -552,14 +550,14 @@ def _distance_compatible_geometry_candidates(
     return matches
 
 
-def _find_in_memory_geometry_match(
+def _in_memory_geometry_candidates(
     context: GeometryPersistenceContext,
     *,
     topology_id: UUID,
     record: NormalizedMoleculeRecord,
     coordinate_decimal_places: int | None,
-) -> Geometry | None:
-    """Find the closest equivalent Geometry among pending transaction rows."""
+) -> list[Geometry]:
+    """Filter pending transaction rows before combining them with SQL matches."""
 
     identity = _geometry_match_identity(
         topology_id=topology_id,
@@ -567,11 +565,13 @@ def _find_in_memory_geometry_match(
         charge=record.charge,
         multiplicity=record.multiplicity,
     )
+    candidates = context.in_memory_geometries_by_identity.get(identity, ())
+    if not candidates:
+        return []
     observed_distances, observed_angles, observed_dihedrals = _internal_coordinate_projection(
         record.geometry.internal_coordinates
     )
     matches: list[Geometry] = []
-    candidates = context.in_memory_geometries_by_identity.get(identity, ())
     if len(candidates) >= 8:
         candidates = tuple(
             _distance_compatible_geometry_candidates(
@@ -594,61 +594,7 @@ def _find_in_memory_geometry_match(
             coordinate_decimal_places,
         ):
             matches.append(candidate)
-    return _nearest_geometry_candidate(record, matches)[0] if matches else None
-
-
-def _find_database_geometry_match(
-    session: Session,
-    *,
-    topology: MolecularTopology,
-    record: NormalizedMoleculeRecord,
-    coordinate_decimal_places: int | None,
-    project_id: UUID | None,
-) -> tuple[Geometry, list[int], float, float, tuple[float, ...]] | None:
-    """Let PostgreSQL narrow candidates, then choose the closest Geometry."""
-
-    observed = record.geometry
-    distances, angles, dihedrals = _internal_coordinate_projection(observed.internal_coordinates)
-    matching_ids = list(
-        session.exec(
-            select(Geometry.id).where(
-                Geometry.topology_id == topology.id,
-                _project_owner_predicate(Geometry.project_id, project_id),
-                Geometry.canonicalization_version == observed.canonicalization_version,
-                Geometry.charge == record.charge,
-                Geometry.multiplicity == record.multiplicity,
-                func.geometry_internal_coordinates_equivalent(
-                    Geometry.internal_coordinate_distances_angstrom,
-                    Geometry.internal_coordinate_angles_degrees,
-                    Geometry.internal_coordinate_dihedrals_degrees,
-                    Geometry.minimum_coordinate_decimal_places,
-                    literal(distances, type_=ARRAY(Float)),
-                    literal(angles, type_=ARRAY(Float)),
-                    literal(dihedrals, type_=ARRAY(Float)),
-                    literal(coordinate_decimal_places, type_=SmallInteger),
-                ),
-            )
-        ).all()
-    )
-    if not matching_ids:
-        return None
-    geometry_columns = cast(Any, Geometry)
-    candidates = tuple(
-        session.exec(select(Geometry).where(geometry_columns.id.in_(matching_ids))).all()
-    )
-    if len(candidates) != len(matching_ids):
-        raise RuntimeError("database returned an incomplete Geometry candidate set")
-    candidate, rmsd, max_abs, transform = _nearest_geometry_candidate(
-        record,
-        candidates,
-    )
-    return (
-        candidate,
-        list(record.observed_to_geometry_atom_indices),
-        rmsd,
-        max_abs,
-        transform,
-    )
+    return matches
 
 
 def _topology_context_key(record: NormalizedTopologyRecord) -> tuple[str, ...]:
@@ -1202,100 +1148,46 @@ def persist_molecular_geometry(
         record.charge,
         record.multiplicity,
     )
-    geometry = context.geometries_by_hash.get(geometry_key) if context is not None else None
-    equivalent_match = False
-    if geometry is None and (
-        context is None or geometry_key not in context.exact_geometry_keys_loaded
-    ):
-        geometry = session.exec(
-            select(Geometry)
-            .where(
-                Geometry.topology_id == topology.id,
-                _project_owner_predicate(Geometry.project_id, project_id),
-                Geometry.canonicalization_version == record.geometry.canonicalization_version,
-                Geometry.geometry_hash == record.geometry.geometry_hash,
-                Geometry.charge == record.charge,
-                Geometry.multiplicity == record.multiplicity,
+    assert context is not None  # checked by _require_geometry_project_context
+    match_key = (geometry_key, coordinate_decimal_places)
+    if match_key not in context.equivalent_geometry_rows_by_key:
+        _load_geometry_candidates(session, {match_key: record}, context)
+    geometry = context.geometries_by_hash.get(geometry_key)
+    assignment_kind = GeometryAssignmentKind.PARSED_EXACT
+    assignment_indices = list(record.observed_to_geometry_atom_indices)
+    assignment_transform = tuple(record.observed_to_geometry_transform)
+    assignment_rmsd = record.geometry_assignment_rmsd_angstrom
+    assignment_max_abs = record.geometry_assignment_max_abs_angstrom
+    if geometry is None or geometry.id not in context.frequency_geometry_ids:
+        candidates = list(context.equivalent_geometry_rows_by_key[match_key])
+        candidates.extend(
+            _in_memory_geometry_candidates(
+                context,
+                topology_id=topology_id,
+                record=record,
+                coordinate_decimal_places=coordinate_decimal_places,
             )
-            .limit(1)
-        ).first()
-        if geometry is not None and context is not None:
-            context.geometries_by_hash[geometry_key] = geometry
-    if geometry is None and context is not None:
-        geometry = context.equivalent_geometry_by_key.get(geometry_key)
-        if geometry is None:
-            candidate_rows = context.equivalent_geometry_rows_by_key.get(geometry_key)
-            if candidate_rows is None:
-                candidate_ids = context.equivalent_geometry_candidates.get(geometry_key, ())
-                if candidate_ids:
-                    geometry_columns = cast(Any, Geometry)
-                    candidate_rows = tuple(
-                        session.exec(
-                            select(Geometry).where(geometry_columns.id.in_(candidate_ids))
-                        ).all()
-                    )
-                    if len(candidate_rows) != len(candidate_ids):
-                        raise RuntimeError("database returned an incomplete Geometry candidate set")
-                    context.equivalent_geometry_rows_by_key[geometry_key] = candidate_rows
-            if candidate_rows:
-                geometry = _nearest_geometry_candidate(record, candidate_rows)[0]
-        equivalent_match = geometry is not None
-    if geometry is None and context is not None:
-        geometry = _find_in_memory_geometry_match(
-            context,
-            topology_id=topology_id,
-            record=record,
-            coordinate_decimal_places=coordinate_decimal_places,
         )
-        equivalent_match = geometry is not None
-        if geometry is not None:
-            context.equivalent_geometry_by_key[geometry_key] = geometry
-            context.equivalent_geometry_candidates[geometry_key] = (
-                _require_id(geometry, label="Geometry"),
+        # An exact hash only loses to a verified alternative with frequency data.
+        eligible = {
+            row.id: row
+            for row in candidates
+            if geometry is None or row.id in context.frequency_geometry_ids
+        }
+        if eligible:
+            matched = _nearest_geometry_candidate(
+                record,
+                tuple(eligible.values()),
+                coordinate_decimal_places=coordinate_decimal_places,
+                frequency_geometry_ids=context.frequency_geometry_ids,
             )
+            if matched is not None:
+                geometry, assignment_rmsd, assignment_max_abs, assignment_transform = matched
+                assignment_kind = GeometryAssignmentKind.MATCHED_EXISTING_GEOMETRY
     if geometry is not None:
         require_explicit_hydrogens(geometry.mol)
         if geometry.atom_count != record.geometry.atom_count:
             raise ValueError("stored Geometry atom inventory requires repair from its source")
-    assignment_kind = GeometryAssignmentKind.PARSED_EXACT
-    assignment_indices: list[int] | None = list(record.observed_to_geometry_atom_indices)
-    assignment_transform = tuple(record.observed_to_geometry_transform)
-    assignment_rmsd = record.geometry_assignment_rmsd_angstrom
-    assignment_max_abs = record.geometry_assignment_max_abs_angstrom
-    if equivalent_match and geometry is not None:
-        observed_topology_coords = _topology_order_coordinates(
-            record.observed_coordinates,
-            record.observed_to_geometry_atom_indices,
-        )
-        candidate_coordinates = np.asarray(
-            geometry.mol.GetConformer().GetPositions(),
-            dtype=np.float64,
-        )
-        assignment_rmsd, assignment_max_abs, assignment_transform = _coordinate_alignment(
-            observed_topology_coords, candidate_coordinates
-        )
-        assignment_kind = GeometryAssignmentKind.MATCHED_EXISTING_GEOMETRY
-    if geometry is None and (
-        context is None or geometry_key not in context.equivalent_geometry_keys_loaded
-    ):
-        matched = _find_database_geometry_match(
-            session,
-            topology=topology,
-            record=record,
-            coordinate_decimal_places=coordinate_decimal_places,
-            project_id=project_id,
-        )
-        if matched is not None:
-            (
-                geometry,
-                assignment_indices,
-                assignment_rmsd,
-                assignment_max_abs,
-                assignment_transform,
-            ) = matched
-            assignment_kind = GeometryAssignmentKind.MATCHED_EXISTING_GEOMETRY
-            if context is not None:
-                context.equivalent_geometry_by_key[geometry_key] = geometry
     if geometry is None:
         distances, angles, dihedrals = _internal_coordinate_projection(
             record.geometry.internal_coordinates
@@ -1324,35 +1216,19 @@ def persist_molecular_geometry(
             # Fast ingestion disables autoflush. Persist only this shared
             # projection so a later SQL-side match sees the strictest precision.
             _flush_shared_entity(session, geometry, label="Geometry", defer_if_fast=True)
-    if context is not None and geometry.geometry_hash == record.geometry.geometry_hash:
+    if geometry.geometry_hash == record.geometry.geometry_hash:
         context.geometries_by_hash[geometry_key] = geometry
-    if context is not None:
-        _register_in_memory_geometry(
-            context,
-            geometry,
-            topology_id=topology_id,
-            canonicalization_version=record.geometry.canonicalization_version,
-            charge=record.charge,
-            multiplicity=record.multiplicity,
-        )
-    geometry_id = _require_id(geometry, label="Geometry")
-    # A concrete Geometry may arrive after its logical reaction/template.  In
-    # that direction, materialize any strict mapped-reaction instance before
-    # the normal Geometry -> existing participant reconciliation pass.
-    from tricycle_reaction_db.application.services.reaction_mapping_resolution import (
-        ensure_mapped_reactions_for_concrete_topology,
+    _register_in_memory_geometry(
+        context,
+        geometry,
+        topology_id=topology_id,
+        canonicalization_version=record.geometry.canonicalization_version,
+        charge=record.charge,
+        multiplicity=record.multiplicity,
     )
-
-    if context is None:
-        ensure_mapped_reactions_for_concrete_topology(
-            session,
-            topology,
-            refresh_thermodynamics=True,
-        )
-        reconcile_geometry_with_reactions(session, geometry)
-    else:
-        context.topologies_to_resolve_reactions.add(topology_id)
-        context.geometries_to_reconcile[geometry_id] = geometry
+    geometry_id = _require_id(geometry, label="Geometry")
+    context.topologies_to_resolve_reactions.add(topology_id)
+    context.geometries_to_reconcile[geometry_id] = geometry
     return PersistedMolecularGeometry(
         formula=formula,
         topology=topology,
@@ -1373,13 +1249,7 @@ def preload_molecular_geometry_context(
     context: GeometryPersistenceContext,
     topology_records: Sequence[NormalizedTopologyRecord] = (),
 ) -> None:
-    """Resolve shared topology identities, then bulk-load exact Geometry rows.
-
-    The frame loop still delegates tolerance matching to PostgreSQL. This
-    preflight only removes the redundant exact-hash lookup for every frame;
-    missing keys are recorded so a new Geometry can be added without another
-    round trip.
-    """
+    """Resolve shared topology identities and preload project-local candidate sets."""
 
     _require_geometry_project_context(context)
 
@@ -1397,10 +1267,7 @@ def preload_molecular_geometry_context(
         context=context,
     )
 
-    keys: set[tuple[UUID, str, str, int, int]] = set()
-    records_by_key: dict[
-        tuple[UUID, str, str, int, int], tuple[NormalizedMoleculeRecord, int | None]
-    ] = {}
+    records_by_key: dict[_MatchKey, NormalizedMoleculeRecord] = {}
     for record, coordinate_decimal_places in records:
         topology_record = NormalizedTopologyRecord(
             formula=record.formula,
@@ -1419,8 +1286,16 @@ def preload_molecular_geometry_context(
             record.charge,
             record.multiplicity,
         )
-        keys.add(key)
-        records_by_key.setdefault(key, (record, coordinate_decimal_places))
+        records_by_key[(key, coordinate_decimal_places)] = record
+    _load_geometry_candidates(session, records_by_key, context)
+
+
+def _load_geometry_candidates(
+    session: Session,
+    records_by_key: dict[_MatchKey, NormalizedMoleculeRecord],
+    context: GeometryPersistenceContext,
+) -> None:
+    keys = {key for key, _places in records_by_key}
     if not keys:
         return
     geometry_columns = cast(Any, Geometry)
@@ -1467,22 +1342,13 @@ def preload_molecular_geometry_context(
         .subquery("exact_geometry_inputs")
     )
     rows = session.exec(
-        select(Geometry)
-        .options(
-            load_only(
-                geometry_columns.id,
-                geometry_columns.topology_id,
-                geometry_columns.canonicalization_version,
-                geometry_columns.geometry_hash,
-                geometry_columns.minimum_coordinate_decimal_places,
-                # Identity construction and persistence validate these fields
-                # for every exact hit. Leaving them deferred turns one batch
-                # lookup into per-row SELECTs when existing geometries recur.
-                geometry_columns.charge,
-                geometry_columns.multiplicity,
-                geometry_columns.mol,
-                geometry_columns.mol_atom_properties,
-            )
+        select(Geometry, ProjectGeometryCatalog.has_frequency_data)
+        .outerjoin(
+            ProjectGeometryCatalog,
+            and_(
+                col(ProjectGeometryCatalog.geometry_id) == geometry_columns.id,
+                col(ProjectGeometryCatalog.project_id) == geometry_columns.project_id,
+            ),
         )
         .join(
             exact_inputs,
@@ -1497,8 +1363,9 @@ def preload_molecular_geometry_context(
         )
         .where(_project_owner_predicate(geometry_columns.project_id, context.project_id))
     ).all()
-    context.exact_geometry_keys_loaded.update(keys)
-    for exact_geometry in rows:
+    for exact_geometry, has_frequency in rows:
+        if has_frequency:
+            context.frequency_geometry_ids.add(_require_id(exact_geometry, label="Geometry"))
         key = (
             exact_geometry.topology_id,
             exact_geometry.canonicalization_version,
@@ -1508,25 +1375,23 @@ def preload_molecular_geometry_context(
         )
         context.geometries_by_hash[key] = exact_geometry
 
-    # For non-exact hashes, evaluate the existing PostgreSQL equivalence
-    # function in bounded set-based queries. A file batch may contain many
-    # thousands of frame keys; putting all of them in one statement makes the
-    # nested candidate scans exceed the database statement timeout.
-    unmatched = [key for key in keys if key not in context.geometries_by_hash]
-    if not unmatched:
-        return
     input_rows: list[dict[str, object]] = []
-    key_by_input: dict[str, tuple[UUID, str, str, int, int]] = {}
-    for input_index, key in enumerate(unmatched):
-        record, coordinate_decimal_places = records_by_key[key]
+    key_by_input: dict[str, _MatchKey] = {}
+    for input_index, (match_key, record) in enumerate(records_by_key.items()):
+        key, coordinate_decimal_places = match_key
+        exact = context.geometries_by_hash.get(key)
+        if exact is not None and exact.id in context.frequency_geometry_ids:
+            context.equivalent_geometry_rows_by_key[match_key] = ()
+            continue
         distances, angles, dihedrals = _internal_coordinate_projection(
             record.geometry.internal_coordinates
         )
         input_key = str(input_index)
-        key_by_input[input_key] = key
+        key_by_input[input_key] = match_key
         input_rows.append(
             {
                 "input_key": input_key,
+                "has_exact": exact is not None,
                 "topology_id": str(key[0]),
                 "canonicalization_version": key[1],
                 "charge": key[3],
@@ -1537,6 +1402,8 @@ def preload_molecular_geometry_context(
                 "coordinate_decimal_places": coordinate_decimal_places,
             }
         )
+    if not input_rows:
+        return
     matched_ids: dict[str, list[UUID]] = {}
     statement = text(
         """
@@ -1544,6 +1411,7 @@ def preload_molecular_geometry_context(
             SELECT *
             FROM jsonb_to_recordset(CAST(:payload AS jsonb)) AS input(
                 input_key text,
+                has_exact boolean,
                 topology_id uuid,
                 canonicalization_version text,
                 charge smallint,
@@ -1554,7 +1422,7 @@ def preload_molecular_geometry_context(
                 coordinate_decimal_places smallint
             )
         )
-        SELECT inputs.input_key, geometry.id
+        SELECT inputs.input_key, geometry.id, catalog.has_frequency_data
         FROM inputs
         JOIN geometry
          ON geometry.topology_id = inputs.topology_id
@@ -1562,7 +1430,10 @@ def preload_molecular_geometry_context(
          AND geometry.charge = inputs.charge
          AND geometry.multiplicity = inputs.multiplicity
          AND geometry.project_id = :project_id
-         AND geometry_internal_coordinates_equivalent(
+        LEFT JOIN project_geometry_catalog AS catalog
+          ON catalog.project_id = geometry.project_id AND catalog.geometry_id = geometry.id
+        WHERE (NOT inputs.has_exact OR catalog.has_frequency_data)
+          AND geometry_internal_coordinates_candidate_v5(
                 geometry.internal_coordinate_distances_angstrom,
                 geometry.internal_coordinate_angles_degrees,
                 geometry.internal_coordinate_dihedrals_degrees,
@@ -1594,36 +1465,26 @@ def preload_molecular_geometry_context(
                 "project_id": context.project_id,
             },
         ).all()
-        for input_key, geometry_id in matches:
+        for input_key, geometry_id, has_frequency in matches:
+            if has_frequency:
+                context.frequency_geometry_ids.add(geometry_id)
             if isinstance(input_key, str) and isinstance(geometry_id, UUID):
                 matched_ids.setdefault(input_key, []).append(geometry_id)
     all_matching_ids = {
         geometry_id for geometry_ids in matched_ids.values() for geometry_id in geometry_ids
     }
-    context.equivalent_geometry_keys_loaded.update(unmatched)
-    for input_key, key in key_by_input.items():
-        context.equivalent_geometry_candidates[key] = tuple(matched_ids.get(input_key, ()))
+    geometries_by_id = {}
     if all_matching_ids:
         matching_geometries = session.exec(
             select(Geometry).where(geometry_columns.id.in_(all_matching_ids))
         ).all()
-        geometries_by_id = {
-            matching_geometry.id: matching_geometry for matching_geometry in matching_geometries
-        }
-        for _input_key, key in key_by_input.items():
-            geometry_ids = context.equivalent_geometry_candidates[key]
-            candidate_rows = tuple(
-                geometries_by_id[geometry_id]
-                for geometry_id in geometry_ids
-                if geometry_id in geometries_by_id
-            )
-            if len(candidate_rows) != len(geometry_ids):
-                raise RuntimeError("database returned an incomplete Geometry candidate set")
-            context.equivalent_geometry_rows_by_key[key] = candidate_rows
-            if len(candidate_rows) == 1:
-                context.equivalent_geometry_by_key[key] = candidate_rows[0]
-            else:
-                context.equivalent_geometry_by_key.pop(key, None)
+        geometries_by_id = {row.id: row for row in matching_geometries}
+        if len(geometries_by_id) != len(all_matching_ids):
+            raise RuntimeError("database returned an incomplete Geometry candidate set")
+    for input_key, match_key in key_by_input.items():
+        context.equivalent_geometry_rows_by_key[match_key] = tuple(
+            geometries_by_id[geometry_id] for geometry_id in matched_ids.get(input_key, ())
+        )
 
 
 __all__ = [

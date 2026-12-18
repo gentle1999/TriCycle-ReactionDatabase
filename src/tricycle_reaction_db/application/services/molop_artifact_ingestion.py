@@ -147,10 +147,8 @@ _GEOMETRY_CONTEXT_FIELDS = (
     "topology_derivations_by_key",
     "topology_upstreams_by_key",
     "geometries_by_hash",
-    "exact_geometry_keys_loaded",
-    "equivalent_geometry_by_key",
-    "equivalent_geometry_candidates",
-    "equivalent_geometry_keys_loaded",
+    "equivalent_geometry_rows_by_key",
+    "frequency_geometry_ids",
     "in_memory_geometries_by_identity",
     "geometries_to_reconcile",
     "topologies_to_resolve_reactions",
@@ -714,6 +712,10 @@ def persist_molop_calculation_artifact(
                                 record.thermochemistry,
                                 reconcile=False,
                             )
+                    if (frame_record.frequency_count or 0) > 0:
+                        active_geometry_context.frequency_geometry_ids.add(
+                            persisted_frame.geometry_id
+                        )
                 except Exception as error:
                     segment_failed = True
                     failed_frame_count += 1
