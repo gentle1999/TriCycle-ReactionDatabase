@@ -25,6 +25,7 @@ from tricycle_reaction_db.application.services import (
     ScientificArrayQueryService,
     TransitionStateInferenceQueryService,
 )
+from tricycle_reaction_db.application.services.authentication import AuthenticationService
 from tricycle_reaction_db.application.services.reaction_geometry_policy import (
     geometry_has_thermodynamic_property_predicate,
 )
@@ -2099,6 +2100,82 @@ def test_empty_spectrum_is_not_a_zero_negative_frequency_result(
     finally:
         if sample is not None:
             with Session(engine) as session:
+                _delete_domain_sample(session, sample)
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("authenticated_http")
+async def test_calculation_jsonl_native_download_and_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "tricycle_reaction_db.application.services.calculation_export._PAGE_SIZE", 1
+    )
+    engine = create_engine(get_settings().runtime.database_url, pool_pre_ping=True)
+    samples: list[tuple[Any, ...]] = []
+    try:
+        with Session(engine, expire_on_commit=False) as session:
+            for _ in range(2):
+                samples.append(_create_domain_sample(session))
+            frame = samples[0][1]
+            frame.frequency_count = 0
+            frame.negative_frequency_count = 0
+            frame.lowest_frequency_cm1 = None
+            session.commit()
+        path = "/api/workspace/calculations.jsonl"
+        config = get_settings().identity
+        token = AuthenticationService.csrf_token("test-export-session")
+        async with AsyncClient(
+            transport=ASGITransport(app=create_app()),
+            base_url="https://test",
+            cookies={
+                config.session_cookie_name: "test-export-session",
+                config.csrf_cookie_name: token,
+            },
+        ) as client:
+            params = {
+                "project_id": str(SYSTEM_PROJECT_ID),
+                "dataset": "files",
+                "selection": "files",
+                "record_ids": [str(sample[10].id) for sample in samples],
+            }
+            assert (await client.post(path, data=params)).status_code == 403
+            params[config.csrf_header_name] = token
+            files = await client.post(path, data=params)
+            assert files.status_code == 200, files.text
+            records = [json.loads(line) for line in files.text.splitlines()]
+            assert len(records) == 2
+            assert records[0]["latest_revision"]["segment_protocols"][0]["task_requests"] == [
+                "frequency"
+            ]
+            assert files.headers["content-disposition"].endswith('"calculation-files.jsonl"')
+            params["dataset"] = "frames"
+            frames = await client.post(path, data=params)
+            assert frames.status_code == 200, frames.text
+            exported = {r["id"]: r for r in map(json.loads, frames.text.splitlines())}
+            assert set(exported) == {str(sample[1].id) for sample in samples}
+            assert exported[str(frame.id)]["negative_frequency_count"] is None
+            assert exported[str(frame.id)]["wall_time_seconds"] == 12.5
+            assert exported[str(frame.id)]["cpu_time_seconds"] == 48.0
+            assert exported[str(frame.id)]["protocol"]["task_requests"] == ["frequency"]
+            assert exported[str(samples[1][1].id)]["negative_frequency_count"] == 1
+            params.update(selection="frames", record_ids=[str(frame.id)])
+            single = await client.post(path, data=params)
+            assert single.json() == exported[str(frame.id)]
+            params["record_ids"] = [str(frame.id), str(uuid4())]
+            assert (await client.post(path, data=params)).status_code == 403
+            del params["record_ids"]
+            assert (await client.post(path, data=params)).status_code == 422
+            params.update(selection="scope")
+            all_frames = await client.post(path, data=params)
+            assert set(exported) <= {
+                row["id"] for row in map(json.loads, all_frames.text.splitlines())
+            }
+            params["project_id"] = str(uuid4())
+            assert (await client.post(path, data=params)).status_code == 403
+    finally:
+        await dispose_engine()
+        with Session(engine) as session:
+            for sample in reversed(samples):
                 _delete_domain_sample(session, sample)
         engine.dispose()
 

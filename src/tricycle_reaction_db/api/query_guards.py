@@ -97,6 +97,7 @@ def _is_read_request(method: str, path: str) -> bool:
             "/api/workspace/geometries",
             "/api/workspace/topologies",
             "/api/workspace/export.csv",
+            "/api/workspace/calculations.jsonl",
         }
         or (path.startswith("/api/") and "_query_service/" in path)
     )

@@ -157,6 +157,16 @@ start private.
 Production uses OIDC. Development also starts anonymous. Set
 `TRICYCLE_DEVELOPMENT_ACCESS_TOKEN` to enable [developer login](docs/en/development.md#authentication-and-api).
 
+## Exporting file and frame metadata
+
+Sign in with project download permission to export JSONL with one file or frame per line.
+
+- Use **Export file metadata** or **Export frame metadata** on a detail page.
+- Select files in the file list to export their metadata or all their visible frames. Select individual frames in the file details. Each selection supports up to 500 records.
+- Open **Data exports → File and frame metadata** for a full export. The browsing scope determines which projects are included. Only downloadable projects are included. Each source is listed separately and list filters do not apply.
+
+A file's `latest_revision` contains ordered `segment_protocols`. Join frames to files using `artifact_file_id`. Times are in seconds and `cpu_time_source` distinguishes observed and estimated values. A null `negative_frequency_count` means no frequency data. Zero indicates a spectrum with no negative frequencies. Original files and scientific arrays are separate downloads.
+
 ## Importing Existing Files
 
 The browser upload queue and the local importer use the same application upload

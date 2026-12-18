@@ -668,6 +668,7 @@ async def test_anonymous_writes_downloads_and_management_require_credentials() -
         ("GET", "/api/mapped-reactions/thermodynamics/export.csv"),
         ("POST", "/api/mapped-reactions/thermodynamics/export.csv"),
         ("GET", "/api/workspace/export/units.jsonl"),
+        ("POST", "/api/workspace/calculations.jsonl"),
         ("POST", "/api/workspace/export.csv"),
         ("POST", "/graphql"),
     ]

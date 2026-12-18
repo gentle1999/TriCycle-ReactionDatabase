@@ -65,7 +65,7 @@ _CATALOG_POST_PATHS = {
     "/api/transition_state_inference_query_service/list_transition_state_inferences",
     "/api/parse_revision_query_service/list_parse_revisions",
 }
-_CSRF_FORM_PATHS = {"/api/artifacts/batch-download/form"}
+_CSRF_FORM_PATHS = {"/api/artifacts/batch-download/form", "/api/workspace/calculations.jsonl"}
 _bearer_scheme = HTTPBearer(auto_error=False)
 BearerCredential = Annotated[
     HTTPAuthorizationCredentials | None,
@@ -141,6 +141,8 @@ async def _csrf_failure_for_request(
         and content_type == "application/x-www-form-urlencoded"
         and request.headers.get(settings.identity.csrf_header_name) is None
     ):
+        # Cache the URL-encoded body for the downstream FastAPI form dependency.
+        await request.body()
         form = await request.form()
         value = form.get(settings.identity.csrf_header_name)
         if isinstance(value, str):

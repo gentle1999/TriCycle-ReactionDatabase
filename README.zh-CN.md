@@ -126,6 +126,16 @@ PostgreSQL/RustFS endpoint、secret 管理与部署专属品牌配置；不要�
 
 生产环境使用 OIDC。开发模式也默认匿名，配置 `TRICYCLE_DEVELOPMENT_ACCESS_TOKEN` 后才可使用开发账户登录，详见[认证与授权](docs/development.md#认证与授权)。
 
+## 导出文件和计算帧信息
+
+登录后，具有项目下载权限的用户可以导出 JSONL，每行对应一个文件或一帧。
+
+- 在原始文件或计算帧详情中，点击「导出文件信息」或「导出帧信息」。
+- 在原始文件列表勾选文件，可导出文件信息或这些文件的全部可见帧。在文件详情中可勾选部分帧导出。单次最多选 500 条。
+- 在「数据导出 → 文件与计算帧信息」按顶部浏览范围批量导出。仅包含有下载权限的项目，按来源分别列出，不套用列表筛选条件。
+
+文件的最新解析记录在 `latest_revision` 中，`segment_protocols` 按计算段排列。帧通过 `artifact_file_id` 关联文件。时间单位为秒，`cpu_time_source` 标记实测或估算。没有频率数据时 `negative_frequency_count` 为空，有频率且没有负频时为 0。原文件和科学数组需单独下载。
+
 ## 导入已有文件
 
 浏览器上传队列和本地导入器共用同一 application upload service。CLI 的区别仅在来源：它直接

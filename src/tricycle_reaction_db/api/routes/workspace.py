@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import String, and_, cast, false, func, literal, or_, select, tuple_
@@ -34,6 +34,12 @@ from tricycle_reaction_db.application.services.authentication import Authenticat
 from tricycle_reaction_db.application.services.authorization import (
     AuthorizationService,
     ProjectPermission,
+)
+from tricycle_reaction_db.application.services.calculation_export import (
+    Dataset,
+    Selection,
+    iter_calculation_export,
+    selected_owners,
 )
 from tricycle_reaction_db.application.services.mapped_reaction_geometry_export import (
     iter_mapped_reaction_geometry_export,
@@ -752,6 +758,59 @@ async def export_jsonl(
         media_type="application/x-ndjson",
         headers={
             "Content-Disposition": f'attachment; filename="{dataset}.jsonl"',
+            "Cache-Control": "private, no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post("/calculations.jsonl", response_class=StreamingResponse)
+async def calculation_export(
+    principal: Principal,
+    dataset: Annotated[Dataset, Form()],
+    selection: Annotated[Selection, Form()],
+    record_ids: Annotated[list[UUID] | None, Form(max_length=500)] = None,
+    project_id: Annotated[UUID | None, Form()] = None,
+    organization_id: Annotated[UUID | None, Form()] = None,
+) -> StreamingResponse:
+    """Export selected files, their frames, selected frames or a full download scope."""
+    if (selection == "scope") == bool(record_ids) or (dataset == "files" and selection == "frames"):
+        raise HTTPException(422, "Invalid export selection")
+    permission = ProjectPermission.ARTIFACT_DOWNLOAD
+    scopes = await _scopes(principal, organization_id, permission)
+    if project_id is not None:
+        scopes = [s for s in scopes if s.requested_project_id == project_id]
+    if not scopes:
+        raise HTTPException(403, "No download permission in the requested scope")
+    owners: dict[UUID, list[UUID]] = {}
+    if record_ids:
+        workspace = QueryVisibilityScope(
+            principal=principal,
+            permission=permission,
+            workspace=True,
+            requested_project_permitted=True,
+            project_ids=frozenset(pid for scope in scopes for pid in scope.project_ids),
+        )
+        try:
+            owners = await selected_owners(workspace, selection, record_ids)
+        except PermissionError as exc:
+            raise HTTPException(403, str(exc)) from exc
+
+    async def lines() -> AsyncIterator[bytes]:
+        for scope in scopes:
+            owner = scope.requested_project_id
+            if owner is None or (selection != "scope" and owner not in owners):
+                continue
+            async for line in iter_calculation_export(
+                scope, dataset, selection, owners.get(owner, [])
+            ):
+                yield line
+
+    return StreamingResponse(
+        lines(),
+        media_type="application/x-ndjson",
+        headers={
+            "Content-Disposition": f'attachment; filename="calculation-{dataset}.jsonl"',
             "Cache-Control": "private, no-store",
             "X-Accel-Buffering": "no",
         },
