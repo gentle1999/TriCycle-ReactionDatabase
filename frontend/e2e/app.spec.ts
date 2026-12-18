@@ -1838,6 +1838,8 @@ test("non-chemistry routes do not download the ChemDoodle runtime", async ({ pag
 });
 
 test("artifact catalog pages by offset and jumps to a requested page", async ({ page }) => {
+  // Match the one-row pages returned by this fixture when converting URL pages to offsets.
+  await page.addInitScript(() => localStorage.setItem("tricycle.pagination.artifacts", "1"));
   const projectId = "00000000-0000-7000-8000-000000000201";
   const artifact = (index: number) => ({
     id: `00000000-0000-7000-8000-${String(index).padStart(12, "0")}`,
@@ -1857,6 +1859,7 @@ test("artifact catalog pages by offset and jumps to a requested page", async ({ 
   const observedOffsets: number[] = [];
   await page.route("**/api/artifacts?*", async (route) => {
     const url = new URL(route.request().url());
+    expect(url.searchParams.get("limit")).toBe("1");
     const offset = Number(url.searchParams.get("offset") ?? "0");
     observedOffsets.push(offset);
     await route.fulfill({
