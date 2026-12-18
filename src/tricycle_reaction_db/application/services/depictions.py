@@ -20,6 +20,7 @@ from sqlmodel import col, select
 
 from tricycle_reaction_db.application.services.authorization import ProjectPermission
 from tricycle_reaction_db.application.services.query_visibility import (
+    catalog_topology_is_visible,
     frame_id_is_visible,
     geometry_id_is_visible,
     query_visibility_scope,
@@ -276,7 +277,7 @@ async def _get_topology_molecule(
             await session.execute(
                 select(MolecularTopology.mol).where(
                     col(MolecularTopology.id) == topology_id,
-                    topology_id_is_visible(scope, col(MolecularTopology.id)),
+                    catalog_topology_is_visible(scope),
                 )
             )
         ).scalar_one_or_none()

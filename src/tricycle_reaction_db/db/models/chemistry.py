@@ -15,6 +15,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     Computed,
+    DateTime,
     Float,
     Index,
     LargeBinary,
@@ -234,6 +235,9 @@ class MolecularTopology(SQLModel, table=True):
 
     id: UUID | None = uuid_primary_key_field()
     created_at: datetime | None = created_at_field()
+    retired_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
     project_id: UUID | None = Field(
         default=None,
         foreign_key="project.id",

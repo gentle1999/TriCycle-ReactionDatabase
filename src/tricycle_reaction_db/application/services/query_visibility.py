@@ -1491,6 +1491,14 @@ def topology_id_is_visible(scope: QueryVisibilityScope, topology_id: Any) -> Any
     )
 
 
+def catalog_topology_is_visible(scope: QueryVisibilityScope) -> Any:
+    """Hide retired graphs in the catalog while preserving historical frame references."""
+    return and_(
+        col(MolecularTopology.retired_at).is_(None),
+        topology_id_is_visible(scope, col(MolecularTopology.id)),
+    )
+
+
 def formula_id_is_visible(scope: QueryVisibilityScope, formula_id: Any) -> Any:
     """Expose a formula only through visible, project-isolated topologies."""
 
@@ -1505,7 +1513,7 @@ def formula_id_is_visible(scope: QueryVisibilityScope, formula_id: Any) -> Any:
     return formula_id.in_(
         select(col(MolecularTopology.formula_id))
         .where(
-            topology_id_is_visible(scope, col(MolecularTopology.id)),
+            catalog_topology_is_visible(scope),
             _derived_project_owner_is_visible(scope, col(MolecularTopology.project_id)),
             _derived_project_owner_is_visible(scope, col(MolecularFormula.project_id)),
         )
@@ -2278,6 +2286,7 @@ __all__ = [
     "query_visibility_scope",
     "thermodynamic_profile_is_visible",
     "topology_derivation_id_is_visible",
+    "catalog_topology_is_visible",
     "topology_id_is_visible",
     "visible_artifact_ids",
     "visible_calculation_frame_ingestion_predicate",

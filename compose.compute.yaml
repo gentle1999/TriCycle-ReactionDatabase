@@ -41,6 +41,12 @@ services:
         condition: service_completed_successfully
     volumes: *compute-ca-volume
 
+  topology-retirement-worker:
+    depends_on: !override
+      bootstrap:
+        condition: service_completed_successfully
+    volumes: *compute-ca-volume
+
   units-ts-dataset-worker:
     depends_on: !override
       bootstrap:

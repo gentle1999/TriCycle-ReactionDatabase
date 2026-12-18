@@ -207,6 +207,18 @@ services:
         condition: service_completed_successfully
     stop_grace_period: 30s
 
+  topology-retirement-worker:
+    <<: *api-service
+    command:
+      - tricycle-topology-retirement-worker
+    restart: unless-stopped
+    healthcheck:
+      disable: true
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    stop_grace_period: 30s
+
   units-ts-dataset-worker:
     <<: *api-service
     command:

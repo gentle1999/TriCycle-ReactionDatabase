@@ -91,7 +91,7 @@ def test_application_settings_domains_load_independently() -> None:
         StorageClientSettings,
     )
     field_sets = [set(domain.model_fields) for domain in domains]
-    assert sum(map(len, field_sets)) == len(set.union(*field_sets)) == 153
+    assert sum(map(len, field_sets)) == len(set.union(*field_sets)) == 156
     application = load_application_settings(_env_file=None)
     assert isinstance(application, ApplicationSettings)
     assert not hasattr(application, "database_url")
@@ -235,6 +235,9 @@ def test_operational_limits_can_be_overridden_from_environment(
         "reconcile_max_reaction_timeout_seconds": 1_000,
         "profile_refresh_error_max_length": 2_000,
         "profile_refresh_retry_max_seconds": 120,
+        "topology_retirement_worker_poll_interval_seconds": 5.0,
+        "topology_retirement_worker_batch_size": 128,
+        "topology_retirement_grace_seconds": 30,
         "oidc_metadata_ttl_seconds": 600,
         "session_last_seen_interval_seconds": 600,
         "mcp_token_last_used_interval_seconds": 600,

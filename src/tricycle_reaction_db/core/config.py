@@ -214,6 +214,9 @@ class IngestionWorkerSettings(_TricycleSettingsBase):
         le=300.0,
     )
     profile_refresh_worker_audit_batch_size: int = Field(default=256, ge=1, le=2_048)
+    topology_retirement_worker_poll_interval_seconds: float = Field(default=2.0, gt=0.05, le=300)
+    topology_retirement_worker_batch_size: int = Field(default=512, ge=1, le=2_048)
+    topology_retirement_grace_seconds: int = Field(default=60, ge=0, le=86_400)
     upload_client_lease_seconds: int = Field(default=900, ge=60, le=86_400)
     # Compatibility recovery for calculation ingestions created before the
     # durable UploadBatch queue. Current API, MCP, and local-import paths all

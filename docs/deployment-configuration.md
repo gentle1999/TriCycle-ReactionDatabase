@@ -473,6 +473,14 @@ OpenMP/BLAS 线程，不能用增大 native thread 数代替文件级并发。�
 不阻断已有队列消费。空队列本身不能作为引用一致性的证明，来源不完整造成的空能量也不
 单独触发刷新。引用与 profile 的更新仍在同一刷新事务中完成。
 
+独立常驻服务 `topology-retirement-worker` 在 bootstrap 成功后启动，也可用
+`tricycle-topology-retirement-worker` 单独运行。默认每隔 2 秒按 ID 巡检 512 条项目拓扑，
+跳过创建未满 60 秒的记录。仅当可见几何结构总数为零且没有反应关联时才写入
+`molecular_topology.retired_at`。无热力学数据的构象、逻辑或映射反应参与物、具体拓扑成员、
+成功推断的 TS 前后体和路径节点绑定均可保留拓扑。退役只隐藏目录和详情中的记录，
+保留历史数据及原 ID。新增上述关联时同一事务内恢复可见性。
+批量大小、轮询间隔和缓冲时间见[导入与后台进程配置](environment/ingestion-workers.md)。
+
 Voyager 使用 NexusX 6.3 及以上版本的 `ComposedErManager` member cluster/color。当前所有数据库实体
 属于同一个 PostgreSQL 逻辑 engine，因此配置中只有一个数据库 cluster；即使
 `db-rw.internal.example` 后面有多台主备节点，也不能为每台机器创建一个 member。只有新增

@@ -188,6 +188,16 @@ References and profiles update in the same refresh transaction. Empty queues
 alone do not prove reference consistency; null energies caused only by incomplete
 sources do not trigger repeated refreshes.
 
+The independent `topology-retirement-worker` starts after bootstrap. Its standalone command
+is `tricycle-topology-retirement-worker`. By default it checks 512 project topologies in ID
+order every two seconds, skipping records created less than 60 seconds ago. It sets
+`molecular_topology.retired_at` only if there are no visible geometries and no reaction links.
+Nonthermal geometries, logical and mapped participants, concrete memberships, successful
+TS inference endpoints and path node bindings all keep a topology active. Retirement hides
+the catalog entry and detail while preserving its ID and history. Adding evidence restores
+visibility in the same transaction. See the [worker settings](environment/ingestion-workers.md)
+for the batch size, polling interval and grace period.
+
 This model recommends exactly one `upload-worker` instance in production: it is
 the boundary for the shared MolOP process pool and the single active persistence
 consumer. API nodes may scale horizontally, but upload-worker should not be
