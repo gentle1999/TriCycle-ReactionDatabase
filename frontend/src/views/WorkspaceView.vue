@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { computed, ref, watch } from "vue";
 import { type LocationQueryRaw, useRoute, useRouter } from "vue-router";
 
@@ -6,10 +7,12 @@ import ArtifactPreviewDrawer from "@/components/ArtifactPreviewDrawer.vue";
 import ArtifactsView from "@/components/ArtifactsView.vue";
 import DatabaseTotals from "@/components/DatabaseTotals.vue";
 import FrameDrawer from "@/components/FrameDrawer.vue";
-import WorkspaceCatalog from "./WorkspaceCatalog.vue";
 import ReactionView from "@/components/ReactionView.vue";
-import type { ArtifactFilterValues, ArtifactSort } from "@/artifactQuery";
+import { ARTIFACT_SORT_FIELDS, type ArtifactFilterValues } from "@/artifactQuery";
+import { filterLocation, invalidFilterMessage, reactionControlQuery, reactionControls, readFilter } from "@/catalogFilterUrl";
+import { useCatalogSort } from "@/composables/useCatalogSort";
 import { useCatalogQueries, type CatalogView } from "@/composables/useCatalogQueries";
+import { clearArtifactDetails } from "@/composables/useEntityQueries";
 import { useProjectContext } from "@/composables/useProjectContext";
 import { queryClient } from "@/queryClient";
 import {
@@ -24,7 +27,7 @@ import {
   savePageSize,
 } from "@/pagination";
 import { withoutAccessState } from "@/routeAccessState";
-import type { ReactionQueryFilters, ReactionSort } from "@/reactionQuery";
+import { REACTION_SORT_FIELDS, type ReactionQueryFilters, type ReactionSortBy } from "@/reactionQuery";
 import type { PageInfo } from "@/types";
 
 const route = useRoute();
@@ -51,7 +54,7 @@ function pageNumberFromOffset(offset: number, limit: number): number {
 const activeView = computed<CatalogView>(() =>
   route.name === "reactions" || route.name === "reaction-detail" || route.name === "mapped-reaction-detail"
     ? "reactions"
-    : scope.value && route.query.catalog === "frames" ? "frames" : "artifacts",
+    : "artifacts",
 );
 function artifactRouteQueryValue(name: string): string | null {
   const value = route.query[name];
@@ -95,15 +98,30 @@ const artifactPageSize = ref(loadPageSize(
   DEFAULT_CATALOG_PAGE_SIZE,
   CATALOG_PAGE_SIZE_MAX,
 ));
-const reactionOffset = ref(
+const reactionOffset = computed(() =>
   route.name === "reactions" ? offsetFromPage(route.query.page, reactionPageSize.value) : 0,
 );
-const reactionFilters = ref<ReactionQueryFilters>(scope.value && route.query.da === "1" ? { daReactionCenter: true } : {});
-const reactionSort = ref<ReactionSort>({ sortBy: "default", sortDirection: "asc" });
-const artifactOffset = ref(
+const {
+  sort: reactionSort, updateSort: updateReactionSort,
+  search: reactionSmiles, searchQuery: reactionSearchQuery,
+} = useCatalogSort<ReactionSortBy>(
+  [...REACTION_SORT_FIELDS.map(field => field.value), "similarity"],
+  { sortBy: "created_at", sortDirection: "desc" },
+  "similarity_reaction_smiles",
+);
+const expression = computed(() => route.name === "reactions" ? readFilter(route, "reaction") : undefined);
+const invalidFilter = computed(() => expression.value === null);
+const reactionFilters = computed<ReactionQueryFilters>(() => ({
+  ...reactionControls(route.query),
+  filterExpression: expression.value ?? undefined,
+  similarityReactionSmiles: reactionSmiles.value || undefined,
+}));
+const artifactOffset = computed(() =>
   route.name === "artifacts" ? offsetFromPage(route.query.page, artifactPageSize.value) : 0,
 );
-const artifactSort = ref<ArtifactSort>({ sortBy: "latest_parse_at", sortDirection: "desc" });
+const { sort: artifactSort, updateSort: updateArtifactSort } = useCatalogSort(
+  ARTIFACT_SORT_FIELDS, { sortBy: "latest_parse_at", sortDirection: "desc" },
+);
 
 const frameProjectId = ref(currentProjectId.value);
 const previewProjectId = ref(currentProjectId.value);
@@ -115,6 +133,7 @@ const queries = useCatalogQueries({
   reactionOffset,
   reactionPageSize,
   reactionFilters,
+  invalidFilter,
   reactionSort,
   artifactOffset,
   artifactPageSize,
@@ -142,6 +161,7 @@ const querying = computed(() => {
   return query.isFetching.value && (query.isLoading.value || query.isPlaceholderData.value);
 });
 const globalError = computed(() => {
+  if (invalidFilter.value) return invalidFilterMessage();
   const errors = activeView.value === "reactions"
     ? [queries.reactions.error.value]
     : [queries.artifacts.error.value];
@@ -158,7 +178,6 @@ watch(currentProjectId, (next, previous) => {
     if (route.name === "reactions") setReactionPage(0, true);
     if (route.name === "artifacts") setArtifactPage(0, true);
   }
-  resetArtifactPagination();
   selectedFrameId.value = null;
   selectedArtifactId.value = null;
   expandedArtifactId.value = null;
@@ -176,24 +195,10 @@ watch(
     artifactIngestionStatusFilter,
   ],
   () => {
-    resetArtifactPagination();
     if (expandedArtifactId.value !== artifactFilterId.value) {
       expandedArtifactId.value = null;
     }
   },
-);
-watch(
-  [() => route.name, () => route.query.page],
-  ([name, page]) => {
-    if (name === "reactions") {
-      const nextOffset = offsetFromPage(page, reactionPageSize.value);
-      if (reactionOffset.value !== nextOffset) reactionOffset.value = nextOffset;
-    } else if (name === "artifacts") {
-      const nextOffset = offsetFromPage(page, artifactPageSize.value);
-      if (artifactOffset.value !== nextOffset) artifactOffset.value = nextOffset;
-    }
-  },
-  { immediate: true },
 );
 
 function openFrame(id: string): void {
@@ -202,16 +207,10 @@ function openFrame(id: string): void {
 }
 
 function applyReactionFilters(filters: ReactionQueryFilters): void {
-  reactionFilters.value = filters;
-  reactionSort.value = filters.similarityReactionSmiles
-    ? { sortBy: "similarity", sortDirection: "desc" }
-    : { sortBy: "default", sortDirection: "asc" };
-  setReactionPage(0, true);
-}
-
-function updateReactionSort(sort: ReactionSort): void {
-  reactionSort.value = sort;
-  setReactionPage(0, true);
+  void router.push(filterLocation(route, {
+    ...reactionSearchQuery(filters.similarityReactionSmiles),
+    ...reactionControlQuery(filters),
+  }, filters.filterExpression));
 }
 
 function closeFrame(): void {
@@ -256,14 +255,8 @@ function artifactFilterQuery(filters: ArtifactFilterValues): LocationQueryRaw {
 }
 
 function applyArtifactFilters(filters: ArtifactFilterValues): void {
-  resetArtifactPagination();
   expandedArtifactId.value = null;
   void router.push({ name: "artifacts", query: artifactFilterQuery(filters) });
-}
-
-function updateArtifactSort(sort: ArtifactSort): void {
-  artifactSort.value = sort;
-  setArtifactPage(0, true);
 }
 
 function updateReactionPageSize(value: number): void {
@@ -289,7 +282,9 @@ function closeArtifactPreview(): void {
 async function refreshAfterDelete(artifactIds: string[]): Promise<void> {
   if (selectedArtifactId.value && artifactIds.includes(selectedArtifactId.value)) closeArtifactPreview();
   if (expandedArtifactId.value && artifactIds.includes(expandedArtifactId.value)) expandedArtifactId.value = null;
+  clearArtifactDetails(artifactIds);
   for (const artifactId of artifactIds) {
+    queryClient.removeQueries({ queryKey: ["artifact-detail", { id: artifactId }] });
     queryClient.removeQueries({ queryKey: ["catalog", "artifact-preview", { id: artifactId }] });
   }
   setArtifactPage(0, true);
@@ -300,7 +295,8 @@ async function refreshAfterDelete(artifactIds: string[]): Promise<void> {
   ]);
 }
 
-async function refreshAfterReparse(): Promise<void> {
+async function refreshAfterReparse(artifactIds: string[]): Promise<void> {
+  clearArtifactDetails(artifactIds);
   await Promise.all([
     queryClient.invalidateQueries({ queryKey: ["catalog", "artifacts"] }),
     queryClient.invalidateQueries({ queryKey: ["catalog", "totals"] }),
@@ -317,17 +313,13 @@ function catalogPageQuery(page: number): LocationQueryRaw {
 
 function setReactionPage(offset: number, replace = false): void {
   const nextOffset = Math.max(0, offset);
-  reactionOffset.value = nextOffset;
   const page = pageNumberFromOffset(nextOffset, reactionPageSize.value);
   const navigate = replace ? router.replace : router.push;
-  const query = catalogPageQuery(page);
-  query.da = reactionFilters.value.daReactionCenter ? "1" : undefined;
-  void navigate({ name: "reactions", query });
+  void navigate({ name: "reactions", query: catalogPageQuery(page), hash: route.hash });
 }
 
 function setArtifactPage(offset: number, replace = false): void {
   const nextOffset = Math.max(0, offset);
-  artifactOffset.value = nextOffset;
   const page = pageNumberFromOffset(nextOffset, artifactPageSize.value);
   const navigate = replace ? router.replace : router.push;
   void navigate({ name: "artifacts", query: catalogPageQuery(page) });
@@ -340,9 +332,6 @@ function nextReactionPage(): void {
   }
 }
 function jumpReactionPage(offset: number): void { setReactionPage(offset); }
-function resetArtifactPagination(): void {
-  artifactOffset.value = 0;
-}
 function previousArtifactPage(): void {
   setArtifactPage(artifactOffset.value - artifactPage.value.limit);
 }
@@ -356,18 +345,21 @@ function jumpArtifactPage(offset: number): void { setArtifactPage(offset); }
 
 <template>
   <div v-if="route.query.login || forbiddenNotice || route.query.unavailable" class="notice" role="status">
-    <span v-if="route.query.login">请登录后访问受保护资源。你仍可浏览公开项目。</span>
-    <span v-else-if="forbiddenNotice">当前账户没有访问该资源的权限。</span>
-    <span v-else>服务暂时不可用，正在尝试重新连接。</span>
+    <span v-if="route.query.login">{{ ui('publicAccessNotice') }}</span>
+    <span v-else-if="forbiddenNotice">{{ ui('resourceAccessDenied') }}</span>
+    <span v-else>{{ ui('serviceReconnecting') }}</span>
   </div>
-  <div v-if="globalError" class="notice" role="alert">{{ globalError }}</div>
+  <div v-if="globalError" class="notice" role="alert">
+    {{ globalError }}
+    <button v-if="invalidFilter" class="command-button" @click="applyReactionFilters({})">{{ ui('clearSearch') }}</button>
+  </div>
   <main class="workspace-main">
     <DatabaseTotals :project-id="currentProjectId" :scope="scope" />
 
-    <WorkspaceCatalog v-if="activeView === 'frames'" resource="frames" />
     <ReactionView
       :project-names="projectNames"
-      v-if="activeView === 'reactions'"
+      v-if="activeView === 'reactions' && !invalidFilter"
+      :scope="scope"
       :reactions="reactions"
       :loading="loading"
       :querying="querying"

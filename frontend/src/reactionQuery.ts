@@ -1,3 +1,8 @@
+import { ui } from "@/i18n";
+
+// A drawable [4+2] example. Only submitted when a user applies the edited query.
+export const REACTION_QUERY_EXAMPLE = "C=C.C=CC=C>>C1=CCCCC1";
+
 export type ReactionQueryField =
   | "has_compatibility_endpoints"
   | "has_single_endpoint_fallback"
@@ -28,14 +33,16 @@ export type ReactionQueryField =
 
 export type ReactionQueryLogicalOperator = "and" | "or";
 
-export type ReactionSortBy =
-  | "default"
-  | "similarity"
-  | "created_at"
-  | "reaction_key"
-  | "reaction_class"
-  | "minimum_activation_gibbs_free_energy"
-  | "minimum_reaction_gibbs_free_energy";
+export const REACTION_SORT_FIELDS = [
+  { value: "created_at", get label() { return ui("created"); } },
+  { value: "reactants", get label() { return ui("reactantLabel"); } },
+  { value: "reaction_key", get label() { return ui("reactionKey"); } },
+  { value: "reaction_class", get label() { return ui("reactionClass"); } },
+  { value: "minimum_activation_gibbs_free_energy", get label() { return ui("minimumActivationEnergy"); } },
+  { value: "minimum_reaction_gibbs_free_energy", get label() { return ui("minimumReactionEnergy"); } },
+] as const;
+
+export type ReactionSortBy = typeof REACTION_SORT_FIELDS[number]["value"] | "similarity";
 
 export interface ReactionSort {
   sortBy: ReactionSortBy;
@@ -47,7 +54,7 @@ export interface ReactionSort {
  * reaction catalog only groups those matches back into LogicalReaction paths.
  */
 export interface ReactionQueryFilters {
-  daReactionCenter?: boolean;
+  profileLevel?: string;
   hasCompatibilityEndpoints?: boolean;
   hasSingleEndpointFallback?: boolean;
   hasDualEndpointFallback?: boolean;
@@ -104,30 +111,30 @@ export interface ReactionQueryFieldOption {
 }
 
 export const reactionQueryFieldOptions: ReactionQueryFieldOption[] = [
-  { value: "has_compatibility_endpoints", label: "包含兼容回退端点", kind: "boolean" },
-  { value: "has_single_endpoint_fallback", label: "包含单端回退推断", kind: "boolean" },
-  { value: "has_dual_endpoint_fallback", label: "包含双端回退推断", kind: "boolean" },
-  { value: "topology_id", label: "拓扑 ID", kind: "text" },
-  { value: "reaction_key", label: "反应键", kind: "text" },
-  { value: "label", label: "反应名称", kind: "text" },
-  { value: "reaction_hash", label: "反应 hash", kind: "text" },
-  { value: "reaction_class", label: "反应类型", kind: "class" },
-  { value: "reactant_smarts", label: "映射反应前体 SMARTS", kind: "smarts" },
-  { value: "product_smarts", label: "映射反应后体 SMARTS", kind: "smarts" },
-  { value: "rxn_smarts", label: "映射反应 RXN SMILES / SMARTS", kind: "reaction" },
-  { value: "reactant_mol_block", label: "映射反应前体结构", kind: "mol_block" },
-  { value: "product_mol_block", label: "映射反应后体结构", kind: "mol_block" },
-  { value: "minimum_activation_gibbs_free_energy_kcal_mol", label: "最低活化自由能（kcal/mol）", kind: "number" },
-  { value: "maximum_activation_gibbs_free_energy_kcal_mol", label: "最高活化自由能（kcal/mol）", kind: "number" },
-  { value: "minimum_reaction_gibbs_free_energy_kcal_mol", label: "最低反应自由能（kcal/mol）", kind: "number" },
-  { value: "maximum_reaction_gibbs_free_energy_kcal_mol", label: "最高反应自由能（kcal/mol）", kind: "number" },
-  { value: "has_activation_gibbs_free_energy", label: "含活化自由能", kind: "boolean" },
-  { value: "has_reaction_gibbs_free_energy", label: "含反应自由能", kind: "boolean" },
-  { value: "minimum_mapped_reaction_count", label: "最少映射反应数", kind: "number" },
-  { value: "maximum_mapped_reaction_count", label: "最多映射反应数", kind: "number" },
-  { value: "reactant_product_changed", label: "前后体拓扑发生变化", kind: "boolean" },
-  { value: "created_after", label: "创建时间不早于", kind: "datetime" },
-  { value: "created_before", label: "创建时间不晚于", kind: "datetime" },
+  { value: "has_compatibility_endpoints", get label() { return ui("hasFallbackEndpoints"); }, kind: "boolean" },
+  { value: "has_single_endpoint_fallback", get label() { return ui("hasSingleEndFallbackInference"); }, kind: "boolean" },
+  { value: "has_dual_endpoint_fallback", get label() { return ui("hasDualEndFallbackInference"); }, kind: "boolean" },
+  { value: "topology_id", get label() { return ui("topologyId"); }, kind: "text" },
+  { value: "reaction_key", get label() { return ui("reactionKey"); }, kind: "text" },
+  { value: "label", get label() { return ui("reactionName"); }, kind: "text" },
+  { value: "reaction_hash", get label() { return ui("reactionHash"); }, kind: "text" },
+  { value: "reaction_class", get label() { return ui("reactionClass"); }, kind: "class" },
+  { value: "reactant_smarts", get label() { return ui("mappedReactantSmarts"); }, kind: "smarts" },
+  { value: "product_smarts", get label() { return ui("mappedProductSmarts"); }, kind: "smarts" },
+  { value: "rxn_smarts", get label() { return ui("mappedRxnSmilesSmarts"); }, kind: "reaction" },
+  { value: "reactant_mol_block", get label() { return ui("mappedReactantStructure"); }, kind: "mol_block" },
+  { value: "product_mol_block", get label() { return ui("mappedProductStructure"); }, kind: "mol_block" },
+  { value: "minimum_activation_gibbs_free_energy_kcal_mol", get label() { return ui("minActivationKcal"); }, kind: "number" },
+  { value: "maximum_activation_gibbs_free_energy_kcal_mol", get label() { return ui("maxActivationKcal"); }, kind: "number" },
+  { value: "minimum_reaction_gibbs_free_energy_kcal_mol", get label() { return ui("minimumReactionFreeEnergyKcalMol"); }, kind: "number" },
+  { value: "maximum_reaction_gibbs_free_energy_kcal_mol", get label() { return ui("maximumReactionFreeEnergyKcalMol"); }, kind: "number" },
+  { value: "has_activation_gibbs_free_energy", get label() { return ui("activationEnergyAvailable"); }, kind: "boolean" },
+  { value: "has_reaction_gibbs_free_energy", get label() { return ui("reactionEnergyAvailable"); }, kind: "boolean" },
+  { value: "minimum_mapped_reaction_count", get label() { return ui("minimumMappedReactions"); }, kind: "number" },
+  { value: "maximum_mapped_reaction_count", get label() { return ui("maximumMappedReactions"); }, kind: "number" },
+  { value: "reactant_product_changed", get label() { return ui("topologyChanged"); }, kind: "boolean" },
+  { value: "created_after", get label() { return ui("createdOnOrAfter"); }, kind: "datetime" },
+  { value: "created_before", get label() { return ui("createdOnOrBefore"); }, kind: "datetime" },
 ];
 
 export function reactionQueryFieldOption(field: ReactionQueryField): ReactionQueryFieldOption {

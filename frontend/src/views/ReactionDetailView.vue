@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 import { ArrowLeft, ArrowUpRight } from "@lucide/vue";
 import { useQuery } from "@tanstack/vue-query";
 import { computed, ref } from "vue";
 import { RouterLink, useRoute } from "vue-router";
 
+import { useFrameDetail } from "@/composables/useEntityQueries";
 import { api } from "@/api";
 import ChemDoodleMolecule from "@/components/ChemDoodleMolecule.vue";
 import FrameDrawer from "@/components/FrameDrawer.vue";
@@ -12,6 +14,7 @@ import MappedReactionSummaryCard from "@/components/MappedReactionSummaryCard.vu
 import ReactionCompatibilityBadge from "@/components/ReactionCompatibilityBadge.vue";
 import { useProjectContext } from "@/composables/useProjectContext";
 import { labelFor, shortId } from "@/format";
+import { withoutCatalogFilters } from "@/catalogFilterUrl";
 import { withoutAccessState } from "@/routeAccessState";
 import type { LogicalReactionParticipant, MappedReactionSummary } from "@/types";
 
@@ -57,16 +60,7 @@ const error = computed(() => {
   const source = mappedQuery.error.value ?? reactionQuery.error.value;
   return source instanceof Error ? source.message : "";
 });
-const frameQuery = useQuery({
-  queryKey: computed(() => ["reaction-detail-frame", { id: selectedFrameId.value, projectId: currentProjectId.value }]),
-  queryFn: ({ signal }) => api.frame(
-    selectedFrameId.value ?? "",
-    { projectId: currentProjectId.value ?? undefined },
-    signal,
-  ),
-  enabled: computed(() => selectedFrameId.value !== null && currentProjectId.value !== null),
-  staleTime: 60_000,
-});
+const frameQuery = useFrameDetail(currentProjectId, selectedFrameId);
 const frameError = computed(() => frameQuery.error.value instanceof Error ? frameQuery.error.value.message : "");
 const reaction = computed(() => reactionQuery.data.value ?? null);
 const mappedReaction = computed(() => mappedQuery.data.value ?? null);
@@ -96,12 +90,12 @@ function participantRole(participant: LogicalReactionParticipant): string {
           <RouterLink
             v-if="reaction"
             class="entity-back-link"
-            :to="{ name: 'reaction-detail', params: { logicalReactionId: reaction.id }, query: navigationQuery }"
-          ><ArrowLeft :size="15" aria-hidden="true" />返回逻辑反应</RouterLink>
-          <RouterLink v-else class="entity-back-link" :to="{ name: 'reactions', query: navigationQuery }"><ArrowLeft :size="15" aria-hidden="true" />反应路径目录</RouterLink>
-          <span class="eyebrow">MappedReaction · 映射反应</span>
-          <h1 id="mapped-reaction-detail-title">{{ mappedReaction?.label || mappedReaction?.mapped_reaction_key || "映射反应详情" }}</h1>
-          <p>原子映射、具体拓扑、节点几何和计算帧。</p>
+            :to="{ name: 'reaction-detail', params: { logicalReactionId: reaction.id }, query: navigationQuery, hash: route.hash }"
+          ><ArrowLeft :size="15" aria-hidden="true" />{{ ui('backToLogicalReaction') }}</RouterLink>
+          <RouterLink v-else class="entity-back-link" :to="{ name: 'reactions', query: navigationQuery, hash: route.hash }"><ArrowLeft :size="15" aria-hidden="true" />{{ ui('reactionCatalog') }}</RouterLink>
+          <span class="eyebrow">{{ ui('mappedReactionLabel') }}</span>
+          <h1 id="mapped-reaction-detail-title">{{ mappedReaction?.label || mappedReaction?.mapped_reaction_key || ui('mappedReactionDetails') }}</h1>
+          <p>{{ ui('mappedDetailIntro') }}</p>
           <ReactionCompatibilityBadge v-if="mappedReaction" :reaction="mappedReaction" detail />
         </div>
       </header>
@@ -109,20 +103,20 @@ function participantRole(participant: LogicalReactionParticipant): string {
     <template v-else>
       <header class="entity-detail-header">
         <div>
-          <RouterLink class="entity-back-link" :to="{ name: 'reactions', query: navigationQuery }"><ArrowLeft :size="15" aria-hidden="true" />反应路径目录</RouterLink>
-          <span class="eyebrow">LogicalReaction · 逻辑反应</span>
-          <h1 id="reaction-detail-title">{{ reaction?.label || reaction?.reaction_key || "逻辑反应详情" }}</h1>
-          <p>逻辑反应拓扑及其对应的多个映射反应。</p>
+          <RouterLink class="entity-back-link" :to="{ name: 'reactions', query: navigationQuery, hash: route.hash }"><ArrowLeft :size="15" aria-hidden="true" />{{ ui('reactionCatalog') }}</RouterLink>
+          <span class="eyebrow">{{ ui('logicalReactionLabel') }}</span>
+          <h1 id="reaction-detail-title">{{ reaction?.label || reaction?.reaction_key || ui('logicalReactionDetails') }}</h1>
+          <p>{{ ui('logicalDetailIntro') }}</p>
           <ReactionCompatibilityBadge v-if="reaction" :reaction="reaction" detail />
         </div>
       </header>
     </template>
 
     <section v-if="reactionQuery.isLoading.value || mappedQuery.isLoading.value" class="entity-detail-loading"><div class="loading-block"></div><div class="loading-block is-wide"></div></section>
-    <section v-else-if="error" class="entity-detail-state is-error" role="alert"><strong>{{ isMappedReactionPage ? "映射反应无法读取" : "逻辑反应无法读取" }}</strong><p>{{ error }}</p></section>
-    <section v-else-if="!reaction" class="entity-detail-state"><strong>{{ isMappedReactionPage ? "映射反应不存在或当前项目不可见" : "逻辑反应不存在或当前项目不可见" }}</strong></section>
+    <section v-else-if="error" class="entity-detail-state is-error" role="alert"><strong>{{ isMappedReactionPage ? ui('couldNotLoadMappedReaction') : ui('couldNotLoadLogicalReaction') }}</strong><p>{{ error }}</p></section>
+    <section v-else-if="!reaction" class="entity-detail-state"><strong>{{ isMappedReactionPage ? ui('thisMappedReactionDoesNotExistOr') : ui('logicalReactionUnavailable') }}</strong></section>
     <section v-else-if="isMappedReactionPage" class="reaction-detail-body mapped-reaction-page-body">
-      <div class="reaction-detail-summary"><span>MappedReaction</span><code :title="mappedReaction?.id">{{ shortId(mappedReaction?.id ?? mappedReactionId) }}</code><span>所属逻辑反应：{{ reaction.label || reaction.reaction_key }}</span></div>
+      <div class="reaction-detail-summary"><span>MappedReaction</span><code :title="mappedReaction?.id">{{ shortId(mappedReaction?.id ?? mappedReactionId) }}</code><span>{{ ui('parentLogicalReaction', reaction.label || reaction.reaction_key) }}</span></div>
       <MappedReactionExpansion
         :reaction="reaction"
         :mapped-reaction="mappedReaction"
@@ -132,44 +126,44 @@ function participantRole(participant: LogicalReactionParticipant): string {
       />
     </section>
     <section v-else class="reaction-detail-body logical-reaction-page-body">
-      <div class="reaction-detail-summary"><span>LogicalReaction</span><code :title="reaction.id">{{ shortId(reaction.id) }}</code><span>{{ reaction.participants.length }} 个逻辑参与物 · {{ mappedCount }} 个映射反应</span></div>
+      <div class="reaction-detail-summary"><span>LogicalReaction</span><code :title="reaction.id">{{ shortId(reaction.id) }}</code><span>{{ ui('logicalReactionTotals', reaction.participants.length, mappedCount) }}</span></div>
 
       <section class="logical-reaction-overview" aria-labelledby="logical-reaction-overview-title">
-        <header class="section-heading"><div><span class="eyebrow">LogicalReaction</span><h2 id="logical-reaction-overview-title">逻辑反应参与物</h2></div><span>逻辑拓扑，不含具体原子映射</span></header>
+        <header class="section-heading"><div><span class="eyebrow">LogicalReaction</span><h2 id="logical-reaction-overview-title">{{ ui('logicalReactionParticipants') }}</h2></div><span>{{ ui('logicalTopologyDescription') }}</span></header>
         <div class="logical-equation">
           <div class="logical-equation-side">
             <article v-for="participant in logicalReactants" :key="participant.id" class="logical-participant-card">
-              <header><strong>{{ participantRole(participant) }}</strong><RouterLink :to="{ name: 'topology-detail', params: { topologyId: participant.topology_id }, query: navigationQuery }" :aria-label="`查看逻辑拓扑 ${participant.topology_id}`"><ArrowUpRight :size="15" aria-hidden="true" /></RouterLink></header>
+              <header><strong>{{ participantRole(participant) }}</strong><RouterLink :to="{ name: 'topology-detail', params: { topologyId: participant.topology_id }, query: withoutCatalogFilters(route.query) }" :aria-label="ui('viewLogicalTopology', participant.topology_id)"><ArrowUpRight :size="15" aria-hidden="true" /></RouterLink></header>
               <ChemDoodleMolecule
                 :topology-id="participant.topology_id"
                 :project-id="currentProjectId ?? undefined"
                 :height="180"
-                :label="participant.canonical_isomeric_smiles ?? `逻辑拓扑 ${participant.topology_id}`"
+                :label="participant.canonical_isomeric_smiles ?? ui('logicalTopologyLabel', participant.topology_id)"
               />
-              <code>{{ participant.canonical_isomeric_smiles ?? "SMILES 不可用" }}</code>
-              <small>逻辑拓扑 {{ shortId(participant.topology_id) }}</small>
+              <code>{{ participant.canonical_isomeric_smiles ?? ui('smilesUnavailable') }}</code>
+              <small>{{ ui('logicalTopologyLabel', shortId(participant.topology_id)) }}</small>
             </article>
           </div>
           <span class="logical-equation-arrow" aria-hidden="true">→</span>
           <div class="logical-equation-side is-product">
             <article v-for="participant in logicalProducts" :key="participant.id" class="logical-participant-card">
-              <header><strong>{{ participantRole(participant) }}</strong><RouterLink :to="{ name: 'topology-detail', params: { topologyId: participant.topology_id }, query: navigationQuery }" :aria-label="`查看逻辑拓扑 ${participant.topology_id}`"><ArrowUpRight :size="15" aria-hidden="true" /></RouterLink></header>
+              <header><strong>{{ participantRole(participant) }}</strong><RouterLink :to="{ name: 'topology-detail', params: { topologyId: participant.topology_id }, query: withoutCatalogFilters(route.query) }" :aria-label="ui('viewLogicalTopology', participant.topology_id)"><ArrowUpRight :size="15" aria-hidden="true" /></RouterLink></header>
               <ChemDoodleMolecule
                 :topology-id="participant.topology_id"
                 :project-id="currentProjectId ?? undefined"
                 :height="180"
-                :label="participant.canonical_isomeric_smiles ?? `逻辑拓扑 ${participant.topology_id}`"
+                :label="participant.canonical_isomeric_smiles ?? ui('logicalTopologyLabel', participant.topology_id)"
               />
-              <code>{{ participant.canonical_isomeric_smiles ?? "SMILES 不可用" }}</code>
-              <small>逻辑拓扑 {{ shortId(participant.topology_id) }}</small>
+              <code>{{ participant.canonical_isomeric_smiles ?? ui('smilesUnavailable') }}</code>
+              <small>{{ ui('logicalTopologyLabel', shortId(participant.topology_id)) }}</small>
             </article>
           </div>
         </div>
       </section>
 
       <section class="logical-mapped-reactions" aria-labelledby="logical-mapped-reactions-title">
-        <header class="section-heading"><div><span class="eyebrow">MappedReaction</span><h2 id="logical-mapped-reactions-title">严格映射反应</h2></div><span>{{ mappedCount }} 个，默认折叠</span></header>
-        <div v-if="!mappedSummaries.length" class="compact-empty">当前逻辑反应没有映射反应</div>
+        <header class="section-heading"><div><span class="eyebrow">MappedReaction</span><h2 id="logical-mapped-reactions-title">{{ ui('strictlyMappedReactions') }}</h2></div><span>{{ ui('collapsedByDefault', mappedCount) }}</span></header>
+        <div v-if="!mappedSummaries.length" class="compact-empty">{{ ui('noMappedReactions') }}</div>
         <div v-else class="mapped-summary-list">
           <MappedReactionSummaryCard
             v-for="(mapped, index) in mappedSummaries"

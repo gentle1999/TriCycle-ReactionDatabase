@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui } from "@/i18n";
 defineProps<{
   reaction: {
     has_compatibility_endpoints?: boolean;
@@ -11,10 +12,10 @@ defineProps<{
 
 <template>
   <span v-if="reaction.has_compatibility_endpoints" class="compatibility-warning" :role="detail ? 'note' : undefined">
-    <strong>⚠ 兼容反应 · 未经严格检验</strong>
-    <span v-if="reaction.has_single_endpoint_fallback">含单端回退</span>
-    <span v-if="reaction.has_dual_endpoint_fallback">含双端回退</span>
-    <span v-if="detail">至少一份来源推断使用 Open Babel 重建端点（mode ratio=1）；电荷分配、金属自旋及反应合理性未经严格验证。其他严格来源不会消除此警告。</span>
+    <strong>{{ ui('fallbackReactionUnverified') }}</strong>
+    <span v-if="reaction.has_single_endpoint_fallback">{{ ui('singleEndFallback') }}</span>
+    <span v-if="reaction.has_dual_endpoint_fallback">{{ ui('dualEndFallback') }}</span>
+    <span v-if="detail">{{ ui('atLeastOneSourceUsedOpenBabel') }}</span>
   </span>
 </template>
 

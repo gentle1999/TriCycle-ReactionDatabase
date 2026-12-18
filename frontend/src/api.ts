@@ -331,8 +331,8 @@ async function requestBlobJson(path: string, body: unknown, signal?: AbortSignal
 function reactionAnalyticsPayload(options: ReactionQueryFilters): Record<string, unknown> {
   const filterExpression = reactionFilterExpression(options);
   return {
-    ...(options.daReactionCenter ? {da_reaction_center: true} : {}),
     project_id: options.projectId ?? null,
+    profile_level: options.profileLevel,
     filter_expression: filterExpression ? JSON.stringify(filterExpression) : null,
     has_activation_gibbs_free_energy: options.hasActivationGibbsFreeEnergy ?? null,
     has_reaction_gibbs_free_energy: options.hasReactionGibbsFreeEnergy ?? null,
@@ -706,6 +706,10 @@ export const api = {
     requestMutation<ProjectInvitationView>(`/api/auth/invitations/${encodeURIComponent(token)}/accept`, "POST", {}, signal),
   projectAudit: (id: string, options: { limit?: number; offset?: number } = {}, signal?: AbortSignal) =>
     request<AuditEventView[]>(`/api/projects/${encodeURIComponent(id)}/audit?limit=${options.limit ?? 50}&offset=${options.offset ?? 0}`, signal),
+  reactionProfileLevels: (projectId: string | null, scope?: string, signal?: AbortSignal) =>
+    request<string[]>(workspaceUrl("reaction-profile-levels", scope ?? "", new URLSearchParams(
+      !scope && projectId ? { project_id: projectId } : {},
+    )), signal),
   reactions: (options: ReactionQueryFilters & Partial<ReactionSort> & { scope?: string; limit?: number; offset?: number; includeTotals?: boolean; totalsOnly?: boolean } = {}, signal?: AbortSignal) => {
     const limit = options.limit ?? 50;
     const offset = options.offset ?? 0;
@@ -715,7 +719,8 @@ export const api = {
       return requestJson<LogicalReactionPage>(
         options.scope ? workspaceUrl("reactions", options.scope) : "/api/logical_reaction_query_service/list_logical_reactions",
         {
-          ...(options.scope ? { da_reaction_center: options.daReactionCenter } : { project_id: options.projectId ?? null }),
+          ...(!options.scope && { project_id: options.projectId ?? null }),
+          profile_level: options.profileLevel,
           topology_id: null,
           reaction_key: null,
           label: null,
@@ -753,6 +758,7 @@ export const api = {
         totals_only: String(options.totalsOnly ?? false),
         ...(!options.scope && options.projectId ? { project_id: options.projectId } : {}),
         ...(options.topologyId ? { topology_id: options.topologyId } : {}),
+        ...(options.profileLevel ? { profile_level: options.profileLevel } : {}),
         ...(options.reactionClass ? { reaction_class: options.reactionClass } : {}),
         ...(options.reactionSmarts ? { reaction_smarts: options.reactionSmarts } : {}),
         ...(options.similarityReactionSmiles ? { similarity_reaction_smiles: options.similarityReactionSmiles } : {}),
@@ -772,8 +778,7 @@ export const api = {
         ...(options.sortDirection ? { sort_direction: options.sortDirection } : {}),
     };
     if (options.scope) {
-      return requestJson<LogicalReactionPage>(workspaceUrl("reactions", options.scope),
-        { ...params, da_reaction_center: options.daReactionCenter }, signal);
+      return requestJson<LogicalReactionPage>(workspaceUrl("reactions", options.scope), params, signal);
     }
     return request<LogicalReactionPage>(`/api/logical-reactions?${new URLSearchParams(params)}`, signal);
   },

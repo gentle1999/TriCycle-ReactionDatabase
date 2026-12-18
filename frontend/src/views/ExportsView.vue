@@ -1,10 +1,12 @@
 <script setup lang="ts">
+import { ui, currentLocale, useMessage } from "@/i18n";
 import { Download, RefreshCw } from "@lucide/vue";
 import { computed, ref } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useQuery } from "@tanstack/vue-query";
 
-import { api, apiUrl } from "@/api";
+import { api, apiUrl, downloadCalculationInfo } from "@/api";
+import { REACTION_QUERY_EXAMPLE } from "@/reactionQuery";
 import { useProjectContext } from "@/composables/useProjectContext";
 import type { UnitsTsDatasetExportCreated, UnitsTsDatasetExportStatus } from "@/types";
 
@@ -17,6 +19,13 @@ const canDownloadProjectData = computed(() => projectContext.can("artifact:downl
 const canDownloadScope = computed(() => projectContext.browseScope.value
   ? projectContext.scopedProjects.value.some(p => p.permissions.includes("artifact:download"))
   : canDownloadProjectData.value);
+function exportMetadata(dataset: "files" | "frames") {
+  if (!canDownloadScope.value) return;
+  downloadCalculationInfo({
+    dataset, selection: "scope", organizationId: projectContext.organizationId.value,
+    projectId: projectContext.browseScope.value ? undefined : currentProjectId.value ?? undefined,
+  });
+}
 function workspaceJsonlUrl(dataset: string) {
   const params = new URLSearchParams(projectContext.organizationId.value ? {organization_id: projectContext.organizationId.value} : {});
   return apiUrl(`/api/workspace/export/${dataset}.jsonl?${params}`);
@@ -36,7 +45,7 @@ const unitsJsonlUrl = computed(() => {
   return apiUrl(`/api/units-ts-datasets/export.jsonl?${query}`);
 });
 const csvDownloading = ref(false);
-const csvError = ref("");
+const csvError = useMessage("");
 const reactionSmarts = ref("");
 const requireActivationEnergy = ref(true);
 const requireReactionEnergy = ref(true);
@@ -70,7 +79,7 @@ const unitsStatusQuery = useQuery<UnitsTsDatasetExportStatus>({
   ]),
   queryFn: ({ signal }) => {
     const jobId = unitsJob.value?.job_id;
-    if (!jobId) throw new Error("没有活动的 UniTS 导出任务。");
+    if (!jobId) throw new Error(ui("noActiveUnitsExportJob"));
     return api.unitsTsDatasetExportStatus(jobId, signal);
   },
   enabled: computed(() => unitsJob.value !== null),
@@ -91,12 +100,12 @@ const unitsStatusError = computed(() => (
 ));
 const unitsStatusLabel = computed(() => {
   switch (unitsStatus.value?.status) {
-    case "pending": return "排队中";
-    case "processing": return "生成中";
-    case "completed": return "已完成";
-    case "failed": return "失败";
-    case "expired": return "已过期";
-    default: return "尚未开始";
+    case "pending": return ui("queuedLabel");
+    case "processing": return ui("generatingLabel");
+    case "completed": return ui("completed");
+    case "failed": return ui("failed");
+    case "expired": return ui("expired");
+    default: return ui("notStarted");
   }
 });
 const unitsStatusClass = computed(() => `is-${unitsStatus.value?.status ?? "idle"}`);
@@ -138,7 +147,7 @@ async function downloadEnergyTimeCsv(): Promise<void> {
       : await api.mappedReactionEnergyTimeExport({...options, projectId: projectId!});
     saveBlob(blob, `mapped-reaction-energy-time-${projectSlug}.csv`);
   } catch (error) {
-    csvError.value = error instanceof Error ? error.message : "CSV 导出失败。";
+    csvError.value = () => error instanceof Error ? error.message : ui("csvExportFailed");
   } finally {
     csvDownloading.value = false;
   }
@@ -165,7 +174,7 @@ async function startUnitsExport(): Promise<void> {
   } catch (error) {
     unitsCreateErrorsByProject.value = {
       ...unitsCreateErrorsByProject.value,
-      [projectId]: error instanceof Error ? error.message : "UniTS 数据集任务创建失败。",
+      [projectId]: error instanceof Error ? error.message : ui("couldNotCreateTheUnitsDatasetJob"),
     };
   } finally {
     const starting = new Set(unitsStartingProjectIds.value);
@@ -177,98 +186,125 @@ async function startUnitsExport(): Promise<void> {
 function formatDate(value: string | null | undefined): string {
   if (!value) return "—";
   const date = new Date(value);
-  return Number.isNaN(date.getTime()) ? value : date.toLocaleString();
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(currentLocale());
 }
 </script>
 
 <template>
   <main class="exports-page" aria-labelledby="exports-page-title">
     <header class="page-heading exports-heading">
-      <span class="eyebrow">DATA EXPORT</span>
-      <h1 id="exports-page-title">数据导出</h1>
-      <p>按浏览范围和筛选条件导出映射反应数据，支持 CSV、UniTS NPY 和逐条流式 JSONL。</p>
+      <span class="eyebrow">{{ ui('exportSection') }}</span>
+      <h1 id="exports-page-title">{{ ui('dataExports') }}</h1>
+      <p>{{ ui('exportIntro') }}</p>
     </header>
 
-    <label v-if="projectContext.browseScope.value">项目级导出任务
+    <label v-if="projectContext.browseScope.value">{{ ui('projectExportJobs') }}
       <select :value="currentProjectId ?? ''" @change="router.push({query: {...route.query, project_id: ($event.target as HTMLSelectElement).value || undefined}})">
-        <option value="">选择目标项目</option>
+        <option value="">{{ ui('selectTargetProject') }}</option>
         <option v-for="p in projectContext.scopedProjects.value.filter(p => p.permissions.includes('artifact:download'))" :key="p.project_id" :value="p.project_id">{{ p.project_name }}</option>
       </select>
     </label>
-    <section class="export-card-grid" aria-label="可用数据导出">
+    <section class="export-card-grid" :aria-label="ui('availableExports')">
+      <article class="export-card" aria-labelledby="calculation-export-title">
+        <header class="export-card-heading">
+          <div>
+            <span class="eyebrow">ArtifactFile · CalculationFrame</span>
+            <h2 id="calculation-export-title">{{ ui("calculationMetadata") }}</h2>
+          </div>
+          <span class="export-format">JSONL</span>
+        </header>
+        <p class="export-card-description">{{ ui("metadataScopeHelp") }}</p>
+        <dl class="export-spec-list">
+          <div><dt>{{ ui("browseScope") }}</dt><dd>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? ui("noProjectSelected") }}</dd></div>
+        </dl>
+        <p class="export-card-description">{{ ui("metadataFileHelp") }}</p>
+        <button class="command-button export-action" type="button" :disabled="!canDownloadScope" @click="exportMetadata('files')">
+          <Download :size="15" aria-hidden="true" />{{ ui("exportFileInfo") }}
+        </button>
+        <p class="export-card-description">{{ ui("metadataFrameHelp") }}</p>
+        <button class="command-button export-action" type="button" :disabled="!canDownloadScope" @click="exportMetadata('frames')">
+          <Download :size="15" aria-hidden="true" />{{ ui("exportFrameInfo") }}
+        </button>
+        <p class="export-input-help">{{ ui("metadataDownloadHint") }}</p>
+        <p v-if="!canDownloadScope" class="export-message is-muted">{{ ui("noDownloadPermission") }}</p>
+      </article>
+
       <article class="export-card" aria-labelledby="energy-export-title">
         <header class="export-card-heading">
           <div>
-            <span class="eyebrow">MAPPED REACTION THERMODYNAMICS</span>
-            <h2 id="energy-export-title">映射反应能量与耗时</h2>
+            <span class="eyebrow">{{ ui('mappedThermodynamics') }}</span>
+            <h2 id="energy-export-title">{{ ui('exportEnergies') }}</h2>
           </div>
           <span class="export-format">CSV</span>
         </header>
-        <p class="export-card-description">导出所选范围内的映射反应自由能、活化自由能、各阶段 CPU 小时、相同底物组的去重总 CPU 小时和反应详情访问链接。项目和筛选条件均可按需调整。</p>
-        <p class="export-input-help">每行仅统计该级别所需的候选文件。单点校正包含优化和频率计算的 CPU 用时。各阶段和全路径分别按文件去重。同一底物组按相同的计算级别跨反应去重，组内总值不受筛选和分页影响。缺失 CPU 用时保留为空。</p>
+        <p class="export-card-description">{{ ui('exportEnergiesHelp') }}</p>
+        <p class="export-input-help">{{ ui('cpuTimeMethod') }}</p>
 
         <dl class="export-spec-list">
-          <div><dt>浏览范围</dt><dd>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? "未选择项目" }}<code v-if="currentProjectId && !projectContext.browseScope.value">{{ currentProjectId }}</code></dd></div>
-          <div><dt>数据条件</dt><dd>由数据库筛选清洗成功的记录</dd></div>
-          <div><dt>单位</dt><dd>能量 kcal/mol · CPU 用时 h</dd></div>
+          <div><dt>{{ ui('browseScope') }}</dt><dd>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? ui('noProjectSelected') }}<code v-if="currentProjectId && !projectContext.browseScope.value">{{ currentProjectId }}</code></dd></div>
+          <div><dt>{{ ui('dataCriteria') }}</dt><dd>{{ ui('cleanedRecordsOnly') }}</dd></div>
+          <div><dt>{{ ui('units') }}</dt><dd>{{ ui('energyInKcalMolCpuTimeIn') }}</dd></div>
         </dl>
 
         <label class="export-input-label">
-          <span>reaction_smarts（可选）</span>
-          <textarea v-model="reactionSmarts" rows="3" placeholder="留空时不按 reaction_smarts 筛选，导出符合能量条件的记录。" />
+          <span>{{ ui('reactionSmartsOptional') }}</span>
+          <textarea v-model="reactionSmarts" rows="3" :placeholder="ui('optionalSmartsHint')" />
         </label>
-        <p class="export-input-help">填写后逐条匹配映射反应，仅导出符合条件的 mapping；不会连带导出同一逻辑反应下的其他 mapping。</p>
-        <div class="export-option-list" aria-label="能量字段条件">
-          <label><input v-model="requireActivationEnergy" type="checkbox" />仅包含有活化 Gibbs 自由能的记录</label>
-          <label><input v-model="requireReactionEnergy" type="checkbox" />仅包含有反应 Gibbs 自由能的记录</label>
+        <p class="export-input-help">
+          {{ ui('mappingFilterScope') }}
+          <button v-if="!reactionSmarts" type="button" class="text-button" @click="reactionSmarts = REACTION_QUERY_EXAMPLE">{{ ui('insertReactionExample') }}</button>
+        </p>
+        <div class="export-option-list" :aria-label="ui('energyFilters')">
+          <label><input v-model="requireActivationEnergy" type="checkbox" />{{ ui('requireActivationGibbsFreeEnergy') }}</label>
+          <label><input v-model="requireReactionEnergy" type="checkbox" />{{ ui('requireReactionGibbsFreeEnergy') }}</label>
         </div>
 
-        <p v-if="!currentProjectId && !projectContext.browseScope.value" class="export-message is-muted">请先在页面顶部选择项目。</p>
+        <p v-if="!currentProjectId && !projectContext.browseScope.value" class="export-message is-muted">{{ ui('selectAProjectAtTheTopOf') }}</p>
         <div v-if="csvError" class="export-message is-error" role="alert">{{ csvError }}</div>
         <button class="command-button export-action" type="button" :disabled="!canDownloadScope || csvDownloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadEnergyTimeCsv">
           <Download :size="15" aria-hidden="true" />
-          {{ csvDownloading ? "正在导出…" : "下载 CSV" }}
+          {{ csvDownloading ? ui('exporting') : ui('downloadCsv') }}
         </button>
       </article>
 
       <article class="export-card" aria-labelledby="units-export-title">
         <header class="export-card-heading">
           <div>
-            <span class="eyebrow">UNITS · TRANSITION STATE</span>
-            <h2 id="units-export-title">过渡态几何数据集</h2>
+            <span class="eyebrow">{{ ui('unitsTs') }}</span>
+            <h2 id="units-export-title">{{ ui('transitionStateGeometryDataset') }}</h2>
           </div>
           <span class="export-format">NPY</span>
         </header>
-        <p class="export-card-description">后台生成 UniTS MultiDatasetV2 六段记录格式的 NPY 文件。下载后需在 UniTS 环境运行仓库内的适配脚本，将图特征数组转为 PyTorch 张量后交给加载器读取。</p>
+        <p class="export-card-description">{{ ui('generateAnNpyFileInTheBackground') }}</p>
 
         <dl class="export-spec-list">
-          <div><dt>当前项目</dt><dd>{{ currentProject?.project_name ?? "未选择项目" }}<code v-if="currentProjectId">{{ currentProjectId }}</code></dd></div>
-          <div><dt>访问要求</dt><dd>当前项目需要 artifact:download 权限</dd></div>
-          <div><dt>文件格式</dt><dd>UniTS 特征顺序的 NumPy NPY 数据集</dd></div>
+          <div><dt>{{ ui('currentProject') }}</dt><dd>{{ currentProject?.project_name ?? ui('noProjectSelected') }}<code v-if="currentProjectId">{{ currentProjectId }}</code></dd></div>
+          <div><dt>{{ ui('accessRequirements') }}</dt><dd>{{ ui('downloadPermissionRequired') }}</dd></div>
+          <div><dt>{{ ui('fileFormat') }}</dt><dd>{{ ui('unitsDatasetFormat') }}</dd></div>
         </dl>
 
-        <p v-if="!currentProjectId" class="export-message is-muted">请先在页面顶部选择项目。</p>
-        <p v-else-if="!canDownloadProjectData" class="export-message is-muted">你没有当前项目的数据下载权限。</p>
+        <p v-if="!currentProjectId" class="export-message is-muted">{{ ui('selectAProjectAtTheTopOf') }}</p>
+        <p v-else-if="!canDownloadProjectData" class="export-message is-muted">{{ ui('noDownloadPermission') }}</p>
         <div v-if="unitsCreateError" class="export-message is-error" role="alert">{{ unitsCreateError }}</div>
         <div v-if="unitsStatusError" class="export-message is-error" role="alert">
-          状态查询失败：{{ unitsStatusError instanceof Error ? unitsStatusError.message : "请求失败" }}
-          <button class="text-button" type="button" @click="unitsStatusQuery.refetch()">重试查询</button>
+          {{ ui('statusRequestFailed') }}{{ unitsStatusError instanceof Error ? unitsStatusError.message : ui('requestFailed') }}
+          <button class="text-button" type="button" @click="unitsStatusQuery.refetch()">{{ ui('retryQuery') }}</button>
         </div>
 
         <div v-if="unitsStatus" class="export-job-state" aria-live="polite">
           <div class="export-job-heading">
-            <span>任务状态</span>
+            <span>{{ ui('jobStatus') }}</span>
             <span class="export-status" :class="unitsStatusClass">{{ unitsStatusLabel }}</span>
           </div>
           <dl class="export-job-metrics">
-            <div><dt>任务项目</dt><dd>{{ unitsJobProjectName }}</dd></div>
-            <div><dt>样本数</dt><dd>{{ unitsStatus.sample_count }}</dd></div>
-            <div><dt>跳过数</dt><dd>{{ unitsStatus.skipped_count }}</dd></div>
-            <div><dt>提交时间</dt><dd>{{ formatDate(unitsStatus.requested_at) }}</dd></div>
+            <div><dt>{{ ui('jobProject') }}</dt><dd>{{ unitsJobProjectName }}</dd></div>
+            <div><dt>{{ ui('samples') }}</dt><dd>{{ unitsStatus.sample_count }}</dd></div>
+            <div><dt>{{ ui('skipped') }}</dt><dd>{{ unitsStatus.skipped_count }}</dd></div>
+            <div><dt>{{ ui('submitted') }}</dt><dd>{{ formatDate(unitsStatus.requested_at) }}</dd></div>
           </dl>
-          <p v-if="unitsStatus.status === 'failed'" class="export-message is-error">{{ unitsStatus.error_message || "导出任务失败。" }}</p>
+          <p v-if="unitsStatus.status === 'failed'" class="export-message is-error">{{ unitsStatus.error_message || ui('exportJobFailed') }}</p>
           <div v-if="skipReasons.length" class="export-skip-reasons">
-            <strong>跳过原因</strong>
+            <strong>{{ ui('reasonsForSkipping') }}</strong>
             <ul><li v-for="[reason, count] in skipReasons" :key="reason"><code>{{ reason }}</code><span>{{ count }}</span></li></ul>
           </div>
           <a
@@ -276,9 +312,9 @@ function formatDate(value: string | null | undefined): string {
             class="command-button export-action"
             :href="unitsJob.download_url"
           >
-            <Download :size="15" aria-hidden="true" />下载 NPY
+            <Download :size="15" aria-hidden="true" />{{ ui('downloadNpy') }}
           </a>
-          <p v-if="unitsStatus.status === 'completed'" class="export-expiry">下载链接有效至 {{ formatDate(unitsStatus.expires_at) }}。</p>
+          <p v-if="unitsStatus.status === 'completed'" class="export-expiry">{{ ui('downloadLinkValidUntil', formatDate(unitsStatus.expires_at)) }}</p>
         </div>
 
         <a
@@ -286,41 +322,41 @@ function formatDate(value: string | null | undefined): string {
           class="command-button export-action"
           :href="unitsJsonlUrl"
         >
-          <Download :size="15" aria-hidden="true" />逐条下载 UniTS JSONL
+          <Download :size="15" aria-hidden="true" />{{ ui('streamUnitsJsonl') }}
         </a>
-        <p class="export-input-help">JSONL 会按行输出与 NPY 相同的 UniTS 特征；可边下载边处理。NPY 保留给要求 NumPy object array 的现有流程。</p>
+        <p class="export-input-help">{{ ui('unitsJsonlHelp') }}</p>
 
         <button class="command-button export-action" type="button" :disabled="!unitsCanStart" @click="startUnitsExport">
           <RefreshCw v-if="unitsStarting || unitsStatus?.status === 'pending' || unitsStatus?.status === 'processing'" class="is-spinning" :size="15" aria-hidden="true" />
           <Download v-else :size="15" aria-hidden="true" />
-          {{ unitsStarting ? "正在提交…" : unitsStatus?.status === "pending" || unitsStatus?.status === "processing" ? "后台生成中…" : "生成 NPY 数据集" }}
+          {{ unitsStarting ? ui('submittingLabel') : unitsStatus?.status === "pending" || unitsStatus?.status === "processing" ? ui('generatingInBackground') : ui('generateNpyDataset') }}
         </button>
       </article>
 
       <article class="export-card" aria-labelledby="geometry-jsonl-export-title">
         <header class="export-card-heading">
           <div>
-            <span class="eyebrow">MAPPED REACTION · TRANSITION STATE</span>
-            <h2 id="geometry-jsonl-export-title">映射反应与 TS 几何</h2>
+            <span class="eyebrow">{{ ui('mappedTs') }}</span>
+            <h2 id="geometry-jsonl-export-title">{{ ui('mappedReactionsAndTsGeometries') }}</h2>
           </div>
           <span class="export-format">JSONL</span>
         </header>
-        <p class="export-card-description">按数据库分页读取并逐条流式输出，不会先生成完整数据集文件。每行以 mapped reaction SMILES 为 key，包含坐标几何和可由 RDKit 读取的 Mol block。</p>
+        <p class="export-card-description">{{ ui('streamJsonlHelp') }}</p>
 
         <dl class="export-spec-list">
-          <div><dt>浏览范围</dt><dd>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? "未选择项目" }}<code v-if="currentProjectId && !projectContext.browseScope.value">{{ currentProjectId }}</code></dd></div>
-          <div><dt>数据条件</dt><dd>仅包含已验证原子映射的过渡态几何</dd></div>
-          <div><dt>坐标单位</dt><dd>angstrom · 按原子映射号排序</dd></div>
+          <div><dt>{{ ui('browseScope') }}</dt><dd>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? ui('noProjectSelected') }}<code v-if="currentProjectId && !projectContext.browseScope.value">{{ currentProjectId }}</code></dd></div>
+          <div><dt>{{ ui('dataCriteria') }}</dt><dd>{{ ui('verifiedTsOnly') }}</dd></div>
+          <div><dt>{{ ui('coordinateUnits') }}</dt><dd>{{ ui('angstromsOrderedByAtomMapNumber') }}</dd></div>
         </dl>
 
-        <p v-if="!currentProjectId && !projectContext.browseScope.value" class="export-message is-muted">请先在页面顶部选择项目。</p>
-        <p v-else-if="!canDownloadScope" class="export-message is-muted">你没有当前项目的数据下载权限。</p>
+        <p v-if="!currentProjectId && !projectContext.browseScope.value" class="export-message is-muted">{{ ui('selectAProjectAtTheTopOf') }}</p>
+        <p v-else-if="!canDownloadScope" class="export-message is-muted">{{ ui('noDownloadPermission') }}</p>
         <a
           v-else
           class="command-button export-action"
           :href="geometryJsonlUrl"
         >
-          <Download :size="15" aria-hidden="true" />下载 JSONL 流
+          <Download :size="15" aria-hidden="true" />{{ ui('streamJsonl') }}
         </a>
       </article>
     </section>

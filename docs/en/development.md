@@ -96,7 +96,7 @@ hardware-dependent and are not cross-host CI thresholds. See the
 
 ## Cross-project browsing and parse reuse
 
-The scope selector offers a single project, an organization, or all readable projects. The file and frame catalogs group visible sources for the same content or parse result. Each source link opens the original project record. Reactions, geometries, statistics and exports retain project attribution. Uploads and background export jobs require a target project.
+The scope selector offers a single project, an organization, or all readable projects. The file catalog groups visible sources with identical content. Open a source link to view its project record or expand a file to browse its calculation frames. Reactions, geometries, statistics and exports retain project attribution. Uploads and background export jobs require a target project.
 
 Workspace frames group shared results by file position and sort by the earliest visible frame ID. Migration `0066_frame_buckets` records positions by revision, completeness and 40-bit frame ID prefix. Migration `0068_frame_catalog_slices` uses those records to populate `frame_catalog_slice` and a GIN trigram index for names and result identifiers. The backfill allows reads and pauses writes on the source tables. Positions in a slice have identical ordered project, label and bucket lists. Statement triggers refresh the affected files’ old and new parse groups, including their shared sources, within the write transaction. Editing notes alone leaves the index unchanged.
 

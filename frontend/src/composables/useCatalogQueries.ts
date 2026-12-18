@@ -2,14 +2,14 @@ import { computed, type ComputedRef, type Ref } from "vue";
 import { useQuery } from "@tanstack/vue-query";
 
 import type { CatalogScope } from "@/browseScope";
+import { useArtifactFrames, useArtifactPreview, useFrameDetail } from "@/composables/useEntityQueries";
 import { api } from "@/api";
-import type { CalculationFrameSummary, Page } from "@/types";
 import type { ArtifactSort } from "@/artifactQuery";
 import type { ReactionQueryFilters, ReactionSort } from "@/reactionQuery";
 
 import { usePaginatedQuery } from "./usePaginatedQuery";
 
-export type CatalogView = "reactions" | "frames" | "artifacts";
+export type CatalogView = "reactions" | "artifacts";
 
 interface CatalogQueryOptions {
   scope: Ref<CatalogScope | null>;
@@ -21,6 +21,7 @@ interface CatalogQueryOptions {
   reactionOffset: Ref<number>;
   reactionPageSize: Ref<number>;
   reactionFilters: Ref<ReactionQueryFilters>;
+  invalidFilter: Ref<boolean>;
   reactionSort: Ref<ReactionSort>;
   artifactOffset: Ref<number>;
   artifactPageSize: Ref<number>;
@@ -36,28 +37,12 @@ interface CatalogQueryOptions {
   expandedArtifactId: Ref<string | null>;
 }
 
-async function loadAllArtifactFrames(
-  projectId: string | undefined,
-  artifactFileId: string,
-  signal: AbortSignal,
-): Promise<Page<CalculationFrameSummary>> {
-  const limit = 200;
-  const firstPage = await api.frames({ projectId, artifactFileId, limit, offset: 0 }, signal);
-  const remainingOffsets = Array.from(
-    { length: Math.max(0, Math.ceil(firstPage.page.total / limit) - 1) },
-    (_, index) => (index + 1) * limit,
-  );
-  const remainingPages = await Promise.all(remainingOffsets.map((offset) =>
-    api.frames({ projectId, artifactFileId, limit, offset }, signal),
-  ));
-  const items = [firstPage, ...remainingPages]
-    .flatMap((page) => page.items)
-    .sort((left, right) => left.file_frame_index - right.file_frame_index);
-  return { items, page: { total: firstPage.page.total, limit: items.length, offset: 0 } };
-}
-
 export function useCatalogQueries(options: CatalogQueryOptions) {
   const canBrowse = computed(() => options.scope.value !== null || options.projectId.value !== null);
+
+  const reactionsEnabled = computed(() =>
+    options.activeView.value === "reactions" && canBrowse.value && !options.invalidFilter.value,
+  );
 
   function reactionPageQueryKey(offset: number) {
     return ["catalog", "reactions", {
@@ -83,7 +68,7 @@ export function useCatalogQueries(options: CatalogQueryOptions) {
 
   const reactions = usePaginatedQuery({
     queryKey: computed(() => reactionPageQueryKey(options.reactionOffset.value)),
-    enabled: computed(() => options.activeView.value === "reactions" && canBrowse.value),
+    enabled: reactionsEnabled,
     offset: options.reactionOffset,
     fetchPage: fetchReactionPage,
     queryKeyForOffset: reactionPageQueryKey,
@@ -108,27 +93,15 @@ export function useCatalogQueries(options: CatalogQueryOptions) {
       limit: 1,
       offset: 0,
     }, signal),
-    enabled: computed(() => options.activeView.value === "reactions" && canBrowse.value),
+    enabled: reactionsEnabled,
     staleTime: 30_000,
   });
 
-  const artifactFrames = useQuery({
-    queryKey: computed(() => ["catalog", "artifact-frames", { projectId: options.expandedProjectId.value, artifactId: options.expandedArtifactId.value, all: true }]),
-    queryFn: ({ signal }) => loadAllArtifactFrames(
-      options.expandedProjectId.value ?? undefined,
-      options.expandedArtifactId.value ?? "",
-      signal,
-    ),
-    enabled: computed(() => options.activeView.value === "artifacts" && options.expandedProjectId.value !== null && options.expandedArtifactId.value !== null),
-    staleTime: 30_000,
-  });
-
-  const frame = useQuery({
-    queryKey: computed(() => ["catalog", "frame", { projectId: options.frameProjectId.value, id: options.frameId.value }]),
-    queryFn: ({ signal }) => api.frame(options.frameId.value ?? "", { projectId: options.frameProjectId.value ?? undefined }, signal),
-    enabled: computed(() => options.frameProjectId.value !== null && options.frameId.value !== null),
-    staleTime: 60_000,
-  });
+  const artifactFrames = useArtifactFrames(
+    options.expandedProjectId,
+    computed(() => options.activeView.value === "artifacts" ? options.expandedArtifactId.value : null),
+  );
+  const frame = useFrameDetail(options.frameProjectId, options.frameId);
 
   function artifactPageQueryKey(offset: number) {
     return ["catalog", "artifacts", {
@@ -171,16 +144,21 @@ export function useCatalogQueries(options: CatalogQueryOptions) {
     fetchPage: fetchArtifactPage,
     queryKeyForOffset: artifactPageQueryKey,
     staleTime: 30_000,
-    refetchInterval: options.scope.value ? false : 5_000,
-    prefetchRadius: options.scope.value ? 0 : undefined,
+    // Keep parsing progress live without repeating the full sort for idle pages.
+    refetchInterval: result => {
+      if (options.scope.value || !result) return false;
+      const active = result.items.some(item =>
+        item.storage_status === "pending" || item.ingestion_status === "pending" || item.ingestion_status === "processing",
+      );
+      return active ? 5_000 : 30_000;
+    },
+    prefetchRadius: 0,
   });
 
-  const artifactPreview = useQuery({
-    queryKey: computed(() => ["catalog", "artifact-preview", { id: options.artifactId.value, projectId: options.previewProjectId.value }]),
-    queryFn: ({ signal }) => api.artifactPreview(options.artifactId.value ?? "", { projectId: options.previewProjectId.value ?? undefined }, signal),
-    enabled: computed(() => options.activeView.value === "artifacts" && options.artifactId.value !== null),
-    staleTime: 60_000,
-  });
+  const artifactPreview = useArtifactPreview(
+    options.previewProjectId,
+    computed(() => options.activeView.value === "artifacts" ? options.artifactId.value : null),
+  );
 
   return {
     reactions,

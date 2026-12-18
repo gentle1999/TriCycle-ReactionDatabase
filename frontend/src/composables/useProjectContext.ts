@@ -1,3 +1,4 @@
+import { ui } from "@/i18n";
 import { computed, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 
@@ -23,8 +24,8 @@ export function useProjectContext() {
   } : null);
   const projectNames = computed(() => new Map(scopedProjects.value.map(p => [p.project_id, p.project_name])));
   const scopeLabel = computed(() => organizationId.value
-    ? scopedProjects.value[0]?.organization_name ?? "组织"
-    : session.user.value ? "全部可读项目" : "全部公开项目");
+    ? scopedProjects.value[0]?.organization_name ?? ui("organizations")
+    : session.user.value ? ui("allReadableProjects") : ui("allPublicProjects"));
   const routeProjectId = computed(() => {
     const value = route.query.project_id;
     return typeof value === "string" && value.length > 0 ? value : null;
@@ -57,7 +58,7 @@ export function useProjectContext() {
       if (detail && !keepOwner) name = detail.catalog;
       if (name === "project" || name === "project-members") name = "projects";
       await router.push({
-        name, params: name === route.name ? route.params : {},
+        name, hash: route.hash, params: name === route.name ? route.params : {},
         query: { ...query, scope: cross, project_id: keepOwner ? next : undefined },
       });
       return;
@@ -71,8 +72,9 @@ export function useProjectContext() {
     if (changedOwner && detail) name = detail.catalog;
     await router.push({
       name,
+      hash: route.hash,
       params: name === "project" || name === "project-members" ? { projectId } : (name === route.name ? route.params : {}),
-      query: { ...withoutAccessState(route.query), scope: "project", project_id: projectId, batch: undefined, page: undefined, catalog: undefined, preview_geometry: undefined, search: undefined, da: undefined },
+      query: { ...withoutAccessState(route.query), scope: "project", project_id: projectId, batch: undefined, page: undefined, catalog: undefined, preview_geometry: undefined, search: undefined },
     });
   }
 
@@ -91,6 +93,7 @@ export function useProjectContext() {
         ) return;
         void router.replace({
           name: currentRoute.name,
+          hash: currentRoute.hash,
           params: currentRoute.params,
           query: { ...currentRoute.query, project_id: currentProjectId.value },
         });

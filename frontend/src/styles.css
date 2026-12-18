@@ -4601,7 +4601,7 @@ table.data-table {
 
 .thermo-metrics {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 128px), 1fr));
   border-top: 1px solid var(--line);
   border-bottom: 1px solid var(--line);
 }
@@ -4609,7 +4609,7 @@ table.data-table {
 .thermo-metrics > div {
   display: grid;
   gap: 3px;
-  padding: 12px 14px;
+  padding: 12px 10px;
   border-left: 1px solid var(--line);
 }
 
@@ -4679,6 +4679,52 @@ table.data-table {
   text-align: right;
 }
 
+.potential-profile-options {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+
+.potential-profile-options button {
+  display: grid;
+  align-content: center;
+  text-align: left;
+  min-width: 0;
+  gap: 4px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--surface, white);
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.potential-profile-options button:hover,
+.potential-profile-options button[aria-pressed="true"] {
+  border-color: #11746e;
+  background: #edf6f2;
+}
+
+.potential-profile-options code {
+  color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 400;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.potential-curve-key {
+  display: inline-block;
+  width: 22px;
+  margin-right: 6px;
+  vertical-align: middle;
+  border-top: 3px solid currentColor;
+}
+
+.potential-curve-key.dashed { border-top-style: dashed; }
+
 .reaction-potential-energy-chart {
   overflow: hidden;
   min-width: 0;
@@ -4716,11 +4762,27 @@ table.data-table {
 }
 
 .reaction-potential-energy-metrics {
+  margin-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.reaction-potential-energy-metrics dl {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin: 12px 0 0;
-  border-top: 1px solid var(--line);
+  margin: 0;
   border-bottom: 1px solid var(--line);
+}
+
+.reaction-potential-energy-metrics dl.with-profile {
+  grid-template-columns: minmax(132px, 0.7fr) repeat(3, minmax(0, 1fr));
+}
+
+.reaction-potential-energy-metrics .potential-metric-profile { align-content: center; }
+.reaction-potential-energy-metrics .potential-metric-profile dd {
+  color: inherit;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .reaction-potential-energy-metrics div {
@@ -4880,6 +4942,15 @@ table.data-table {
 .geometry-filter-form .filter-actions .icon-button,
 .reaction-filter-form .filter-actions .icon-button,
 .artifact-filter-form .filter-actions .icon-button { color: var(--ink); text-decoration: none; }
+
+/* Give each longer English action its own row beside the help and reset icons. */
+@media (min-width: 901px) {
+  :lang(en):is(.geometry-filter-form, .reaction-filter-form, .artifact-filter-form) .filter-actions {
+    grid-template-columns: minmax(0, 1fr) 34px;
+    grid-template-rows: repeat(2, auto);
+    grid-auto-flow: column;
+  }
+}
 
 .reaction-query-structure-editors {
   display: grid;

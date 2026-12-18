@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { Download, ListFilter, RefreshCw, RotateCcw, Search } from "@lucide/vue";
 import { useQuery } from "@tanstack/vue-query";
 import type { EChartsOption } from "echarts";
@@ -12,16 +13,17 @@ import {
 } from "echarts/components";
 import { use } from "echarts/core";
 import { CanvasRenderer } from "echarts/renderers";
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import VChart from "vue-echarts";
 import { useRoute, useRouter } from "vue-router";
 
 import { api } from "@/api";
+import ReactionProfileLevelFilter from "@/components/ReactionProfileLevelFilter.vue";
 import ReactionAdvancedQueryModal from "@/components/ReactionAdvancedQueryModal.vue";
 import { useProjectContext } from "@/composables/useProjectContext";
 import { shortId } from "@/format";
 import type { ReactionQueryFilters } from "@/reactionQuery";
-import { withoutAccessState } from "@/routeAccessState";
+import { filterLocation, invalidFilterMessage, reactionControlQuery, reactionControls, readFilter, withoutCatalogFilters } from "@/catalogFilterUrl";
 import type { ThermodynamicDistributionBin, ThermodynamicScatterPoint } from "@/types";
 
 use([
@@ -40,30 +42,42 @@ const route = useRoute();
 const router = useRouter();
 const currentProjectId = projectContext.currentProjectId;
 const currentProject = projectContext.currentProject;
-const navigationQuery = computed(() => withoutAccessState(route.query));
+const navigationQuery = computed(() => withoutCatalogFilters(route.query));
 const canDownload = computed(() => projectContext.browseScope.value
   ? projectContext.scopedProjects.value.some(p => p.permissions.includes("artifact:download"))
   : projectContext.can("artifact:download"));
 const downloading = ref(false);
-const daCenter = ref(false);
-const downloadError = ref("");
-const filters = ref<ReactionQueryFilters>({});
+const downloadError = useMessage("");
+const expression = computed(() => readFilter(route, "reaction"));
+const filters = computed<ReactionQueryFilters>(() => ({
+  ...reactionControls(route.query),
+  reactionSmarts: typeof route.query.reaction_smarts === "string" ? route.query.reaction_smarts : undefined,
+  filterExpression: expression.value ?? undefined,
+}));
 const quickReactionInput = ref("");
 const hasActivationGibbsFreeEnergy = ref(false);
 const hasReactionGibbsFreeEnergy = ref(false);
 const reactantProductChanged = ref<boolean | null>(null);
 const advancedQueryOpen = ref(false);
-const filterError = ref("");
+const filterError = useMessage("");
 const validatingQuickFilter = ref(false);
 const hoveredScatterDatum = ref<ScatterDatum | null>(null);
 
+watch(filters, value => {
+  quickReactionInput.value = value.reactionSmarts ?? "";
+  hasActivationGibbsFreeEnergy.value = value.hasActivationGibbsFreeEnergy ?? false;
+  hasReactionGibbsFreeEnergy.value = value.hasReactionGibbsFreeEnergy ?? false;
+  reactantProductChanged.value = value.reactantProductChanged ?? null;
+  filterError.value = "";
+}, { immediate: true });
+
 const appliedFilters = computed<ReactionQueryFilters>(() => ({
   ...filters.value,
-  daReactionCenter: daCenter.value,
   ...(currentProjectId.value ? { projectId: currentProjectId.value } : {}),
 }));
 const activeFilterCount = computed(() => (
-  (filters.value.reactionSmarts ? 1 : 0)
+  (filters.value.profileLevel ? 1 : 0)
+  + (filters.value.reactionSmarts ? 1 : 0)
   + (filters.value.filterExpression?.conditions.length ?? 0)
   + (filters.value.hasActivationGibbsFreeEnergy ? 1 : 0)
   + (filters.value.hasReactionGibbsFreeEnergy ? 1 : 0)
@@ -90,12 +104,13 @@ const statistics = useQuery({
     appliedFilters.value,
     signal,
   ),
-  enabled: computed(() => Boolean(projectContext.browseScope.value || currentProjectId.value)),
+  enabled: computed(() => expression.value !== null && Boolean(projectContext.browseScope.value || currentProjectId.value)),
   staleTime: 60_000,
 
 });
 
 const errorMessage = computed(() => {
+  if (expression.value === null) return invalidFilterMessage();
   if (downloadError.value) return downloadError.value;
   return statistics.error.value instanceof Error ? statistics.error.value.message : "";
 });
@@ -117,7 +132,7 @@ function histogramOption(
       data: bins.map((bin) => `${bin.lower.toFixed(1)}–${bin.upper.toFixed(1)}`),
       axisLabel: { rotate: bins.length > 8 ? 36 : 0, fontSize: 10 },
     },
-    yAxis: { type: "value", name: "profile 数", minInterval: 1 },
+    yAxis: { type: "value", name: ui("profiles"), minInterval: 1 },
     series: [{
       name: title,
       type: "bar",
@@ -129,13 +144,13 @@ function histogramOption(
 }
 
 const activationOption = computed(() => histogramOption(
-  "活化自由能 ΔG‡",
+  ui("activationFreeEnergyG"),
   statistics.data.value?.activation_gibbs_free_energy_kcal_mol ?? [],
   "#a63e35",
 ));
 
 const reactionOption = computed(() => histogramOption(
-  "反应自由能 ΔG",
+  ui("reactionFreeEnergyG"),
   statistics.data.value?.reaction_gibbs_free_energy_kcal_mol ?? [],
   "#15736c",
 ));
@@ -198,14 +213,14 @@ function scatterTooltip(params: unknown): string {
   const [reaction, activation] = data.value;
   return [
     '<div class="thermo-point-tooltip">',
-    '<span class="thermo-point-tooltip-label">Mapped reaction</span>',
+    `<span class="thermo-point-tooltip-label">${ui("mappedReactionTitle")}</span>`,
     `<code>${escapeHtml(data.mappedReactionSmiles)}</code>`,
     '<dl>',
     `<div><dt>ΔG</dt><dd>${reaction.toFixed(2)} kcal/mol</dd></div>`,
     `<div><dt>ΔG‡</dt><dd>${activation.toFixed(2)} kcal/mol</dd></div>`,
     `<div><dt>ID</dt><dd>${escapeHtml(shortId(data.mappedReactionId))}</dd></div>`,
     '</dl>',
-    `<a href="${escapeHtml(data.detailHref)}">映射反应详情 ↗</a>`,
+    `<a href="${escapeHtml(data.detailHref)}">${ui("mappedReactionDetailsLink")}</a>`,
     '</div>',
   ].join("");
 }
@@ -328,24 +343,27 @@ const temperatureOption = computed<EChartsOption>(() => {
 });
 
 function formatCoverage(value: number, denominator: number): string {
-  if (!denominator) return "暂无数据";
-  return `${value} / ${denominator}（${((value / denominator) * 100).toFixed(1)}%）`;
+  if (!denominator) return ui("noData");
+  return ui("ratioPercent", value, denominator, ((value / denominator) * 100).toFixed(1));
 }
 
-function selectedOuterFilters(): ReactionQueryFilters {
-  return {
-    ...(hasActivationGibbsFreeEnergy.value ? { hasActivationGibbsFreeEnergy: true } : {}),
-    ...(hasReactionGibbsFreeEnergy.value ? { hasReactionGibbsFreeEnergy: true } : {}),
-    ...(reactantProductChanged.value === null
-      ? {}
-      : { reactantProductChanged: reactantProductChanged.value }),
-  };
+function updateFilters({ reactionSmarts, filterExpression, profileLevel }: ReactionQueryFilters): void {
+  filterError.value = "";
+  void router.push(filterLocation(route, {
+    ...reactionControlQuery({
+      profileLevel,
+      hasActivationGibbsFreeEnergy: hasActivationGibbsFreeEnergy.value || undefined,
+      hasReactionGibbsFreeEnergy: hasReactionGibbsFreeEnergy.value || undefined,
+      reactantProductChanged: reactantProductChanged.value ?? undefined,
+    }),
+    reaction_smarts: reactionSmarts || undefined,
+  }, filterExpression));
 }
 
 async function applyQuickFilter(): Promise<void> {
   const reactionSmarts = quickReactionInput.value.trim();
   if (reactionSmarts && !reactionSmarts.includes(">>")) {
-    filterError.value = "请输入“反应物>>产物”格式的反应 SMILES";
+    filterError.value = () => ui("reactionSmilesRequired");
     return;
   }
   if (reactionSmarts) {
@@ -356,57 +374,41 @@ async function applyQuickFilter(): Promise<void> {
         value: reactionSmarts,
       });
       if (!validation.valid) {
-        filterError.value = validation.error ?? "反应格式无法解析";
+        filterError.value = () => validation.error ?? ui("couldNotParseTheReaction");
         return;
       }
     } catch (error) {
-      filterError.value = error instanceof Error ? error.message : "反应格式校验失败";
+      filterError.value = () => error instanceof Error ? error.message : ui("reactionValidationFailed");
       return;
     } finally {
       validatingQuickFilter.value = false;
     }
   }
-  filterError.value = "";
-  filters.value = {
-    ...selectedOuterFilters(),
-    ...(reactionSmarts ? { reactionSmarts } : {}),
-  };
+  updateFilters({ reactionSmarts, profileLevel: filters.value.profileLevel });
 }
 
 function applyOuterFilters(): void {
-  filterError.value = "";
-  filters.value = { ...filters.value, ...selectedOuterFilters() };
-  if (!hasActivationGibbsFreeEnergy.value) {
-    delete filters.value.hasActivationGibbsFreeEnergy;
-  }
-  if (!hasReactionGibbsFreeEnergy.value) {
-    delete filters.value.hasReactionGibbsFreeEnergy;
-  }
-  if (reactantProductChanged.value === null) {
-    delete filters.value.reactantProductChanged;
-  }
+  updateFilters(filters.value);
 }
 
 function applyAdvancedFilter(nextFilters: ReactionQueryFilters): void {
   quickReactionInput.value = "";
-  filterError.value = "";
   advancedQueryOpen.value = false;
-  filters.value = { ...nextFilters, ...selectedOuterFilters() };
+  updateFilters({ ...nextFilters, profileLevel: filters.value.profileLevel });
 }
 
 function clearFilters(): void {
-  daCenter.value = false;
   quickReactionInput.value = "";
   hasActivationGibbsFreeEnergy.value = false;
   hasReactionGibbsFreeEnergy.value = false;
   reactantProductChanged.value = null;
   advancedQueryOpen.value = false;
   filterError.value = "";
-  filters.value = {};
+  updateFilters({});
 }
 
 async function downloadExport(): Promise<void> {
-  if (!canDownload.value || (!currentProjectId.value && !projectContext.browseScope.value) || downloading.value) return;
+  if (expression.value === null || !canDownload.value || (!currentProjectId.value && !projectContext.browseScope.value) || downloading.value) return;
   downloading.value = true;
   downloadError.value = "";
   try {
@@ -420,7 +422,7 @@ async function downloadExport(): Promise<void> {
     link.remove();
     URL.revokeObjectURL(url);
   } catch (error) {
-    downloadError.value = error instanceof Error ? error.message : "导出失败";
+    downloadError.value = () => error instanceof Error ? error.message : ui("exportFailed");
   } finally {
     downloading.value = false;
   }
@@ -431,108 +433,111 @@ async function downloadExport(): Promise<void> {
   <main class="analytics-page">
     <section class="analytics-heading">
       <div>
-        <span class="eyebrow">REACTION PATH ANALYTICS</span>
-        <h1>反应路径分布统计</h1>
-        <p>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? "当前项目" }} · 按可见 MappedReaction 物化热力学 profile 汇总</p>
+        <span class="eyebrow">{{ ui('analyticsSection') }}</span>
+        <h1>{{ ui('reactionPathDistributions') }}</h1>
+        <p>{{ projectContext.browseScope.value ? projectContext.scopeLabel.value : currentProject?.project_name ?? ui('currentProject') }} {{ ui('statisticsScope') }}</p>
       </div>
-      <button v-if="canDownload" class="command-button" type="button" :disabled="downloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadExport">
+      <button v-if="canDownload" class="command-button" type="button" :disabled="expression === null || downloading || (!currentProjectId && !projectContext.browseScope.value)" @click="downloadExport">
         <Download :size="15" aria-hidden="true" />
-        <span>{{ downloading ? "正在导出" : "导出筛选结果 CSV" }}</span>
+        <span>{{ downloading ? ui('exportingLabel') : ui('exportResultsAsCsv') }}</span>
       </button>
     </section>
 
-    <section class="analytics-filters" aria-label="反应路径统计筛选">
+    <section class="analytics-filters" :aria-label="ui('reactionStatisticsFilters')">
       <form class="analytics-filter-form" @submit.prevent="applyQuickFilter">
         <label class="search-field is-wide">
           <Search :size="15" aria-hidden="true" />
-          <span class="sr-only">映射反应 SMILES 快速查询</span>
+          <span class="sr-only">{{ ui('quickReactionSearch') }}</span>
           <input
             v-model="quickReactionInput"
             type="search"
-            placeholder="映射反应物>>产物，例如 C=C>>CC"
-            aria-label="映射反应 SMILES 快速查询"
+            :placeholder="ui('mappedReactantsProductsEGCC')"
+            :aria-label="ui('quickReactionSearch')"
           >
         </label>
         <button class="command-button" type="submit" :disabled="validatingQuickFilter">
           <RefreshCw v-if="validatingQuickFilter" class="is-spinning" :size="15" aria-hidden="true" />
           <Search v-else :size="15" aria-hidden="true" />
-          {{ validatingQuickFilter ? "正在校验" : "查询统计" }}
+          {{ validatingQuickFilter ? ui('validating') : ui('queryStatistics') }}
         </button>
         <button class="command-button command-button-muted" type="button" @click="advancedQueryOpen = true">
-          <ListFilter :size="15" aria-hidden="true" />高级查询
+          <ListFilter :size="15" aria-hidden="true" />{{ ui('advancedSearch') }}
         </button>
-        <button class="icon-button" type="button" title="清空筛选" aria-label="清空筛选" @click="clearFilters">
+        <button class="icon-button" type="button" :title="ui('clearFiltersLabel')" :aria-label="ui('clearFiltersLabel')" @click="clearFilters">
           <RotateCcw :size="15" aria-hidden="true" />
         </button>
       </form>
       <div class="analytics-filter-options">
-        <label class="analytics-filter-toggle"><input v-model="daCenter" type="checkbox">DA 反应中心</label>
         <label class="analytics-filter-toggle">
-          <input v-model="hasActivationGibbsFreeEnergy" type="checkbox" aria-label="仅显示含有活化自由能的反应路径" @change="applyOuterFilters">
-          <span>含有活化自由能</span>
+          <input v-model="hasActivationGibbsFreeEnergy" type="checkbox" :aria-label="ui('requireActivationEnergy')" @change="applyOuterFilters">
+          <span>{{ ui('hasActivationFreeEnergy') }}</span>
         </label>
         <label class="analytics-filter-toggle">
-          <input v-model="hasReactionGibbsFreeEnergy" type="checkbox" aria-label="仅显示含有反应自由能的反应路径" @change="applyOuterFilters">
-          <span>含有反应自由能</span>
+          <input v-model="hasReactionGibbsFreeEnergy" type="checkbox" :aria-label="ui('requireReactionEnergy')" @change="applyOuterFilters">
+          <span>{{ ui('hasReactionFreeEnergy') }}</span>
         </label>
+        <ReactionProfileLevelFilter
+          :scope="projectContext.catalogScope.value" :project-id="currentProjectId" :level="filters.profileLevel"
+          @change="updateFilters({ ...filters, profileLevel: $event })"
+        />
         <label class="filter-select-field analytics-change-filter">
-          <span>前后体拓扑</span>
-          <select v-model="reactantProductChanged" aria-label="前后体拓扑是否发生变化" @change="applyOuterFilters">
-            <option :value="null">全部反应</option>
-            <option :value="true">发生变化</option>
-            <option :value="false">未发生变化</option>
+          <span>{{ ui('endpointTopology') }}</span>
+          <select v-model="reactantProductChanged" :aria-label="ui('reactantAndProductTopologyChange')" @change="applyOuterFilters">
+            <option :value="null">{{ ui('allReactions') }}</option>
+            <option :value="true">{{ ui('changed') }}</option>
+            <option :value="false">{{ ui('unchanged') }}</option>
           </select>
         </label>
-        <span v-if="activeFilterCount" class="analytics-active-filter-count">{{ activeFilterCount }} 个筛选条件</span>
+        <span v-if="activeFilterCount" class="analytics-active-filter-count">{{ ui('filters', activeFilterCount) }}</span>
       </div>
       <p v-if="filterError" class="filter-error" role="alert">{{ filterError }}</p>
       <div class="analytics-query-status" aria-live="polite">
         <span v-if="statistics.isFetching.value && !statistics.isLoading.value">
-          <RefreshCw class="is-spinning" :size="14" aria-hidden="true" />正在更新筛选统计
+          <RefreshCw class="is-spinning" :size="14" aria-hidden="true" />{{ ui('updatingFilteredStatistics') }}
         </span>
       </div>
     </section>
 
     <div v-if="errorMessage" class="notice analytics-notice" role="alert">{{ errorMessage }}</div>
-    <div v-if="statistics.isLoading.value" class="analytics-state">
+    <div v-else-if="statistics.isLoading.value" class="analytics-state">
       <RefreshCw :size="18" class="is-spinning" aria-hidden="true" />
-      <span>正在计算统计...</span>
+      <span>{{ ui('calculatingStatistics') }}</span>
     </div>
     <template v-else-if="statistics.data.value">
-      <section class="analytics-kpis" aria-label="热力学数据覆盖概览">
-        <div><span>映射反应</span><strong>{{ statistics.data.value.mapped_reaction_count }}</strong></div>
-        <div><span>热力学 profile</span><strong>{{ statistics.data.value.profile_count }}</strong></div>
-        <div><span>含 ΔG‡</span><strong>{{ formatCoverage(statistics.data.value.activation_profile_count, statistics.data.value.profile_count) }}</strong></div>
-        <div><span>含 ΔG</span><strong>{{ formatCoverage(statistics.data.value.reaction_profile_count, statistics.data.value.profile_count) }}</strong></div>
+      <section class="analytics-kpis" :aria-label="ui('thermodynamicDataCoverage')">
+        <div><span>{{ ui('mappedReactionTitle') }}</span><strong>{{ statistics.data.value.mapped_reaction_count }}</strong></div>
+        <div><span>{{ ui('thermodynamicProfiles') }}</span><strong>{{ statistics.data.value.profile_count }}</strong></div>
+        <div><span>{{ ui('withActivationEnergy') }}</span><strong>{{ formatCoverage(statistics.data.value.activation_profile_count, statistics.data.value.profile_count) }}</strong></div>
+        <div><span>{{ ui('withReactionEnergy') }}</span><strong>{{ formatCoverage(statistics.data.value.reaction_profile_count, statistics.data.value.profile_count) }}</strong></div>
         <div><span>ΔG‡ + ΔG</span><strong>{{ formatCoverage(statistics.data.value.complete_profile_count, statistics.data.value.profile_count) }}</strong></div>
       </section>
 
-      <section class="analytics-grid" aria-label="热力学分布图表">
+      <section class="analytics-grid" :aria-label="ui('thermodynamicDistributions')">
         <article class="analytics-panel">
-          <div class="analytics-panel-heading"><div><span class="eyebrow">KINETIC</span><h2>活化自由能分布</h2></div><span>ΔG‡ / kcal/mol</span></div>
+          <div class="analytics-panel-heading"><div><span class="eyebrow">{{ ui('kineticsSection') }}</span><h2>{{ ui('activationFreeEnergyDistribution') }}</h2></div><span>ΔG‡ / kcal/mol</span></div>
           <VChart class="analytics-chart" :option="activationOption" autoresize />
         </article>
         <article class="analytics-panel">
-          <div class="analytics-panel-heading"><div><span class="eyebrow">THERMODYNAMIC</span><h2>反应自由能分布</h2></div><span>ΔG / kcal/mol</span></div>
+          <div class="analytics-panel-heading"><div><span class="eyebrow">{{ ui('thermalSection') }}</span><h2>{{ ui('reactionFreeEnergyDistribution') }}</h2></div><span>ΔG / kcal/mol</span></div>
           <VChart class="analytics-chart" :option="reactionOption" autoresize />
         </article>
         <article class="analytics-panel analytics-panel-wide">
-          <div class="analytics-panel-heading"><div><span class="eyebrow">RELATIONSHIP</span><h2>动力学与热力学关系</h2></div><span>最多显示 1000 个 profile</span></div>
+          <div class="analytics-panel-heading"><div><span class="eyebrow">{{ ui('relationshipSection') }}</span><h2>{{ ui('kineticsAndThermodynamics') }}</h2></div><span>{{ ui('upToProfiles') }}</span></div>
           <div class="analytics-scatter-chart-shell" @click="openHoveredScatterPoint">
             <VChart class="analytics-chart analytics-chart-tall analytics-scatter-chart" :option="scatterOption" autoresize />
           </div>
         </article>
         <article class="analytics-panel">
-          <div class="analytics-panel-heading"><div><span class="eyebrow">METHOD</span><h2>计算层级构成</h2></div><span>profile 数</span></div>
+          <div class="analytics-panel-heading"><div><span class="eyebrow">{{ ui('methodSection') }}</span><h2>{{ ui('levelsOfTheory') }}</h2></div><span>{{ ui('profiles') }}</span></div>
           <VChart class="analytics-chart analytics-chart-level" :option="levelOption" autoresize />
         </article>
         <article class="analytics-panel">
-          <div class="analytics-panel-heading"><div><span class="eyebrow">CONDITION</span><h2>温度条件</h2></div><span>profile 数</span></div>
+          <div class="analytics-panel-heading"><div><span class="eyebrow">{{ ui('conditionSection') }}</span><h2>{{ ui('temperatureConditions') }}</h2></div><span>{{ ui('profiles') }}</span></div>
           <VChart class="analytics-chart" :option="temperatureOption" autoresize />
         </article>
       </section>
     </template>
-    <div v-else class="analytics-state">当前项目暂无可统计的热力学 profile。</div>
+    <div v-else class="analytics-state">{{ ui('noProjectProfiles') }}</div>
 
     <ReactionAdvancedQueryModal
       :open="advancedQueryOpen"

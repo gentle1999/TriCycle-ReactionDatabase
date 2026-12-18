@@ -14,7 +14,7 @@ interface PaginatedQueryOptions<TPage extends Page<unknown>> {
   queryKeyForOffset: (offset: number) => QueryKey;
   staleTime: number;
   prefetchRadius?: number;
-  refetchInterval?: number | false;
+  refetchInterval?: (result: TPage | undefined) => number | false;
 }
 
 /** Keep the active page visible and warm a bounded window on either side. */
@@ -25,7 +25,7 @@ export function usePaginatedQuery<TPage extends Page<unknown>>(options: Paginate
     queryFn: ({ signal }) => options.fetchPage(options.offset.value, signal),
     enabled: options.enabled,
     staleTime: options.staleTime,
-    refetchInterval: options.refetchInterval,
+    refetchInterval: query => options.refetchInterval?.(query.state.data) ?? false,
     placeholderData: keepPreviousData,
   });
 

@@ -1,13 +1,16 @@
 <script setup lang="ts">
+import { ui, useMessage } from "@/i18n";
 import { nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { CircleHelp, Plus, Search, Trash2, X } from "@lucide/vue";
 import { RouterLink } from "vue-router";
 
+import { filterTooLarge } from "@/catalogFilterUrl";
 import { api, type ChemistryValidationKind } from "@/api";
 import ChemDoodleReactionEditor from "@/components/ChemDoodleReactionEditor.vue";
 import ChemDoodleTopologyEditor from "@/components/ChemDoodleTopologyEditor.vue";
 import QueryValidationIndicator from "@/components/QueryValidationIndicator.vue";
 import {
+  REACTION_QUERY_EXAMPLE,
   reactionQueryFieldOption,
   reactionQueryFieldOptions,
   type ReactionQueryCondition,
@@ -32,7 +35,7 @@ const emit = defineEmits<{
 const dialog = ref<HTMLElement | null>(null);
 const conditions = ref<ReactionQueryCondition[]>([]);
 const nextConditionId = ref(1);
-const validationError = ref("");
+const validationError = useMessage("");
 const logicalOperator = ref<ReactionQueryLogicalOperator>("and");
 type QueryValidationStatus = "idle" | "pending" | "valid" | "invalid";
 interface ConditionValidationState {
@@ -89,20 +92,20 @@ async function validateCondition(condition: ReactionQueryCondition): Promise<boo
   validationControllers.get(condition.id)?.abort();
   const controller = new AbortController();
   validationControllers.set(condition.id, controller);
-  validationStates.value = { ...validationStates.value, [condition.id]: { status: "pending", message: "正在校验格式…" } };
+  validationStates.value = { ...validationStates.value, [condition.id]: { status: "pending", get message() { return ui("validatingFormat"); } } };
   try {
     const result = await api.validateChemistryRepresentation(input, controller.signal);
     if (validationControllers.get(condition.id) !== controller) return false;
     validationStates.value = {
       ...validationStates.value,
       [condition.id]: result.valid
-        ? { status: "valid", message: "格式有效" }
-        : { status: "invalid", message: result.error ?? "格式无法解析" },
+        ? { status: "valid", get message() { return ui("validFormat"); } }
+        : { status: "invalid", get message() { return result.error ?? ui("couldNotParseInput"); } },
     };
     return result.valid;
   } catch {
     if (controller.signal.aborted) return false;
-    validationStates.value = { ...validationStates.value, [condition.id]: { status: "invalid", message: "校验服务暂时不可用" } };
+    validationStates.value = { ...validationStates.value, [condition.id]: { status: "invalid", get message() { return ui("validationTemporarilyUnavailable"); } } };
     return false;
   } finally {
     if (validationControllers.get(condition.id) === controller) validationControllers.delete(condition.id);
@@ -118,7 +121,7 @@ function scheduleConditionValidation(condition: ReactionQueryCondition): void {
     validationStates.value = { ...validationStates.value, [condition.id]: { status: "idle", message: "" } };
     return;
   }
-  validationStates.value = { ...validationStates.value, [condition.id]: { status: "pending", message: "等待校验…" } };
+  validationStates.value = { ...validationStates.value, [condition.id]: { status: "pending", get message() { return ui("waitingToValidate"); } } };
   validationTimers.set(condition.id, window.setTimeout(() => {
     validationTimers.delete(condition.id);
     void validateCondition(condition);
@@ -201,8 +204,8 @@ function fieldKind(condition: ReactionQueryCondition): string {
   return reactionQueryFieldOption(condition.field).kind;
 }
 
-function parseNumber(value: string): number | null {
-  if (!value.trim()) return null;
+function parseNumber(value: string | number): number | null {
+  if (typeof value === "string" && !value.trim()) return null;
   const parsed = Number(value);
   return Number.isFinite(parsed) ? parsed : null;
 }
@@ -222,48 +225,48 @@ function buildFilters(): ReactionQueryFilters | null {
     if (fieldKind(condition) === "reaction") {
       expressionValue = condition.value.trim();
       if (!expressionValue) {
-        validationError.value = "请绘制反应或填写反应 SMILES";
+        validationError.value = () => ui("reactionInputRequired");
         return null;
       }
     } else if (fieldKind(condition) === "mol_block") {
       expressionValue = condition.molfile.trim();
       if (!expressionValue) {
-        validationError.value = `请绘制“${reactionQueryFieldOption(condition.field).label}”结构`;
+        validationError.value = () => ui("drawTheStructureFor", reactionQueryFieldOption(condition.field).label);
         return null;
       }
     } else if (fieldKind(condition) === "number") {
       const parsed = parseNumber(condition.value);
       if (parsed === null) {
-        validationError.value = `“${reactionQueryFieldOption(condition.field).label}”必须是有限数字`;
+        validationError.value = () => ui("mustBeAFiniteNumber", reactionQueryFieldOption(condition.field).label);
         return null;
       }
       expressionValue = parsed;
     } else if (fieldKind(condition) === "datetime") {
       const parsed = parseDatetime(condition.value);
       if (parsed === null) {
-        validationError.value = `“${reactionQueryFieldOption(condition.field).label}”必须是有效时间`;
+        validationError.value = () => ui("mustBeAValidDateAndTime", reactionQueryFieldOption(condition.field).label);
         return null;
       }
       expressionValue = parsed;
     } else if (fieldKind(condition) === "boolean") {
       if (condition.value !== "true" && condition.value !== "false") {
-        validationError.value = `请选择“${reactionQueryFieldOption(condition.field).label}”的布尔值`;
+        validationError.value = () => ui("selectTrueOrFalseFor", reactionQueryFieldOption(condition.field).label);
         return null;
       }
       expressionValue = condition.value === "true";
     } else {
       expressionValue = condition.value.trim();
       if (!expressionValue) {
-        validationError.value = `请填写“${reactionQueryFieldOption(condition.field).label}”`;
+        validationError.value = () => ui("enterAValueFor", reactionQueryFieldOption(condition.field).label);
         return null;
       }
     }
     if (structureInput && structureValidation?.status === "invalid") {
-      validationError.value = structureValidation.message;
+      validationError.value = () => structureValidation.message;
       return null;
     }
     if (structureInput && structureValidation?.status === "pending") {
-      validationError.value = "请等待结构格式校验完成";
+      validationError.value = () => ui("waitForValidation");
       return null;
     }
     expressionConditions.push({
@@ -287,12 +290,16 @@ async function apply(): Promise<void> {
   for (const condition of conditions.value) cancelValidationTimer(condition.id);
   const validationResults = await Promise.all(conditions.value.map((condition) => validateCondition(condition)));
   if (!validationResults.every(Boolean)) {
-    validationError.value = conditions.value
-      .map((condition) => validationStates.value[condition.id]?.message)
-      .find((message) => Boolean(message) && message !== "格式有效") ?? "请修正无效的结构条件";
+    validationError.value = () => conditions.value
+      .map((condition) => validationStates.value[condition.id])
+      .find((state) => state?.status === "invalid")?.message ?? ui("invalidStructureConditions");
     return;
   }
   const filters = buildFilters();
+  if (filters?.filterExpression && filterTooLarge(filters.filterExpression)) {
+    validationError.value = () => ui("queryTooLong");
+    return;
+  }
   if (filters) emit("apply", filters);
 }
 
@@ -339,7 +346,7 @@ watch(
         v-if="open"
         class="advanced-query-backdrop"
         type="button"
-        aria-label="关闭高级查询"
+        :aria-label="ui('closeAdvancedSearch')"
         @click="close"
       ></button>
     </Transition>
@@ -354,14 +361,14 @@ watch(
       >
         <header class="advanced-query-header">
           <div>
-            <span class="eyebrow">MappedReaction → LogicalReaction query builder</span>
-            <h2 id="reaction-advanced-query-title">高级查询</h2>
+            <span class="eyebrow">{{ ui('mappedSearchBuilder') }}</span>
+            <h2 id="reaction-advanced-query-title">{{ ui('advancedSearch') }}</h2>
           </div>
           <div class="advanced-query-header-actions">
-            <RouterLink class="icon-button" :to="{ name: 'reaction-query-help' }" title="查看反应查询帮助" aria-label="查看反应查询帮助">
+            <RouterLink class="icon-button" :to="{ name: 'reaction-query-help' }" :title="ui('viewReactionSearchHelp')" :aria-label="ui('viewReactionSearchHelp')">
               <CircleHelp :size="17" aria-hidden="true" />
             </RouterLink>
-            <button class="icon-button" type="button" title="关闭高级查询" aria-label="关闭高级查询" @click="close">
+            <button class="icon-button" type="button" :title="ui('closeAdvancedSearch')" :aria-label="ui('closeAdvancedSearch')" @click="close">
               <X :size="18" aria-hidden="true" />
             </button>
           </div>
@@ -370,14 +377,14 @@ watch(
         <div class="advanced-query-content">
           <div class="advanced-query-toolbar">
             <label class="advanced-query-logic">
-              <span>条件组合</span>
-              <select v-model="logicalOperator" aria-label="反应高级查询逻辑运算">
-                <option value="and">全部满足（AND）</option>
-                <option value="or">任一满足（OR）</option>
+              <span>{{ ui('combineConditions') }}</span>
+              <select v-model="logicalOperator" :aria-label="ui('advancedReactionSearchLogic')">
+                <option value="and">{{ ui('matchAllAnd') }}</option>
+                <option value="or">{{ ui('matchAnyOr') }}</option>
               </select>
             </label>
             <button class="command-button command-button-muted" type="button" @click="addCondition">
-              <Plus :size="15" aria-hidden="true" />添加条件
+              <Plus :size="15" aria-hidden="true" />{{ ui('addCondition') }}
             </button>
           </div>
 
@@ -385,7 +392,7 @@ watch(
             <div v-for="condition in conditions" :key="condition.id" class="advanced-query-row">
               <div class="advanced-query-row-header">
                 <span class="advanced-query-index">{{ String(condition.id).padStart(2, "0") }}</span>
-                <label :for="`reaction-advanced-query-field-${condition.id}`">字段</label>
+                <label :for="`reaction-advanced-query-field-${condition.id}`">{{ ui('field') }}</label>
                 <select
                   :id="`reaction-advanced-query-field-${condition.id}`"
                   v-model="condition.field"
@@ -397,13 +404,13 @@ watch(
                 </select>
                 <label class="advanced-query-negation">
                   <input v-model="condition.negated" type="checkbox">
-                  <span>排除（NOT）</span>
+                  <span>{{ ui('excludeNot') }}</span>
                 </label>
                 <button
                   class="icon-button advanced-query-remove"
                   type="button"
-                  title="删除条件"
-                  aria-label="删除条件"
+                  :title="ui('removeCondition')"
+                  :aria-label="ui('removeCondition')"
                   :disabled="conditions.length === 1"
                   @click="removeCondition(condition.id)"
                 >
@@ -437,21 +444,21 @@ watch(
                     />
                   </template>
                 </ChemDoodleTopologyEditor>
-                <select v-else-if="fieldKind(condition) === 'class'" v-model="condition.value" aria-label="反应类型条件">
-                  <option value="" disabled>请选择反应类型</option>
-                  <option value="cycloaddition">环加成</option>
+                <select v-else-if="fieldKind(condition) === 'class'" v-model="condition.value" :aria-label="ui('reactionClassCondition')">
+                  <option value="" disabled>{{ ui('selectReactionClass') }}</option>
+                  <option value="cycloaddition">{{ ui('cycloaddition') }}</option>
                 </select>
-                <select v-else-if="fieldKind(condition) === 'boolean'" v-model="condition.value" :aria-label="`${reactionQueryFieldOption(condition.field).label}条件值`">
-                  <option value="true">是</option>
-                  <option value="false">否</option>
+                <select v-else-if="fieldKind(condition) === 'boolean'" v-model="condition.value" :aria-label="ui('conditionValue', reactionQueryFieldOption(condition.field).label)">
+                  <option value="true">{{ ui('yes') }}</option>
+                  <option value="false">{{ ui('no') }}</option>
                 </select>
                 <div v-else class="query-input-with-validation">
                   <input
                     v-model="condition.value"
                     :type="fieldKind(condition) === 'number' ? 'number' : fieldKind(condition) === 'datetime' ? 'datetime-local' : 'text'"
                     :step="fieldKind(condition) === 'number' ? '0.1' : undefined"
-                    :placeholder="fieldKind(condition) === 'smarts' ? '[C;H2]=[C;H2]' : fieldKind(condition) === 'text' ? '输入条件值' : undefined"
-                    :aria-label="`${reactionQueryFieldOption(condition.field).label}条件值`"
+                    :placeholder="fieldKind(condition) === 'smarts' ? '[C;H2]=[C;H2]' : fieldKind(condition) === 'text' ? ui('enterAValue') : undefined"
+                    :aria-label="ui('conditionValue', reactionQueryFieldOption(condition.field).label)"
                     :aria-invalid="validationStates[condition.id]?.status === 'invalid'"
                   >
                   <QueryValidationIndicator
@@ -460,18 +467,24 @@ watch(
                     :message="validationStates[condition.id]?.message ?? ''"
                   />
                 </div>
+                <button
+                  v-if="fieldKind(condition) === 'reaction' && !condition.value"
+                  type="button"
+                  class="text-button"
+                  @click="condition.value = REACTION_QUERY_EXAMPLE"
+                >{{ ui('insertReactionExample') }}</button>
               </div>
             </div>
           </div>
 
           <p v-if="validationError" class="advanced-query-error" role="alert">{{ validationError }}</p>
-          <p v-if="projectId" class="advanced-query-context">当前项目：<code>{{ projectId }}</code></p>
+          <p v-if="projectId" class="advanced-query-context">{{ ui('currentProjectLabel') }}<code>{{ projectId }}</code></p>
         </div>
 
         <footer class="advanced-query-footer">
-          <button class="command-button command-button-muted" type="button" @click="close">取消</button>
+          <button class="command-button command-button-muted" type="button" @click="close">{{ ui('cancel') }}</button>
           <button class="command-button" type="button" @click="apply">
-            <Search :size="15" aria-hidden="true" />应用高级查询
+            <Search :size="15" aria-hidden="true" />{{ ui('applyAdvancedSearch') }}
           </button>
         </footer>
       </section>
