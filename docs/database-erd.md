@@ -1,9 +1,9 @@
 # 数据库实体关系图
 
-> 当前 schema：Alembic `0074_frame_search_counts`
+> 当前 schema：Alembic `0079_conformer_candidates`
 > 生成来源：NexusX `ErDiagram.from_sqlmodel(...)`（实体来自 SQLModel 导出注册表）
-> 完整性：82 张表、927 个列、
-> 117 条外键约束，未省略物理表、列或 FK。
+> 完整性：83 张表、933 个列、
+> 118 条外键约束，未省略物理表、列或 FK。
 
 本文区分物理持久化后端和进程内对象。RustFS 与 PostgreSQL 不共享事务；
 `artifact_file` 只保存 RustFS locator、内容 hash 和状态，原始逻辑字节不进入
@@ -78,6 +78,7 @@ flowchart TB
                 geometry["geometry<br/>RDKit mol + NPY BYTEA"]
                 project_geometry_catalog["project_geometry_catalog"]
                 project_geometry_catalog_count["project_geometry_catalog_count"]
+                topology_geometry_count["topology_geometry_count"]
             end
             subgraph PG_GROUP_5["逐帧科学结果"]
                 frame_energy_result["frame_energy_result"]
@@ -139,14 +140,14 @@ flowchart TB
     classDef postgres fill:#eaf2ff,stroke:#0969da,color:#1f2328
     classDef memory fill:#f1f3f5,stroke:#57606a,color:#1f2328,stroke-dasharray: 5 5
     class rustfs_object rustfs
-    class user_account,auth_session,mcp_access_token,external_identity,organization,organization_membership,project,project_membership,project_invitation,audit_event,derived_data_isolation_quarantine,artifact_file,artifact_ingestion,upload_batch,upload_batch_item,calculation_protocol,parse_revision,frame_catalog_epoch,frame_catalog_rank,frame_catalog_slice,frame_number_pattern,frame_search_block,frame_search_directory,frame_search_partition,frame_search_rank,parse_revision_frame_bucket,parse_revision_frame_count,shared_parse_result,shared_parse_claim,shared_parse_snapshot,shared_parse_snapshot_array,shared_parse_array,calculation_segment,calculation_frame,storage_garbage_collection_state,storage_garbage_collection_run,molecular_formula,molecular_topology,molecular_topology_abstraction,molecular_topology_derivation,geometry,project_geometry_catalog,project_geometry_catalog_count,frame_energy_result,energy_observation,geometry_optimization_result,vibration_result,calculation_status_result,scientific_array,thermochemistry_result,molecular_orbital_result,charge_spin_population_result,atomic_population_series,polarizability_result,nmr_result,nmr_shielding_tensor,bond_order_result,total_spin_result,single_point_property_result,electronic_state_set,electronic_state,electronic_configuration,multireference_result,implicit_solvation_result,scientific_array_assignment,workflow_manifest,manifest_artifact_binding,logical_reaction,logical_reaction_participant,logical_participant_concrete_topology,mapped_reaction,mapped_reaction_thermodynamic_profile,mapped_reaction_thermodynamic_profile_source,mapped_reaction_thermodynamic_profile_refresh_job,units_ts_dataset_export_job,mapped_reaction_participant,mapped_reaction_node,mapped_reaction_node_geometry,mapped_reaction_node_geometry_mapping,mapped_reaction_edge,transition_state_inference,transition_state_endpoint postgres
+    class user_account,auth_session,mcp_access_token,external_identity,organization,organization_membership,project,project_membership,project_invitation,audit_event,derived_data_isolation_quarantine,artifact_file,artifact_ingestion,upload_batch,upload_batch_item,calculation_protocol,parse_revision,frame_catalog_epoch,frame_catalog_rank,frame_catalog_slice,frame_number_pattern,frame_search_block,frame_search_directory,frame_search_partition,frame_search_rank,parse_revision_frame_bucket,parse_revision_frame_count,shared_parse_result,shared_parse_claim,shared_parse_snapshot,shared_parse_snapshot_array,shared_parse_array,calculation_segment,calculation_frame,storage_garbage_collection_state,storage_garbage_collection_run,molecular_formula,molecular_topology,molecular_topology_abstraction,molecular_topology_derivation,geometry,project_geometry_catalog,project_geometry_catalog_count,topology_geometry_count,frame_energy_result,energy_observation,geometry_optimization_result,vibration_result,calculation_status_result,scientific_array,thermochemistry_result,molecular_orbital_result,charge_spin_population_result,atomic_population_series,polarizability_result,nmr_result,nmr_shielding_tensor,bond_order_result,total_spin_result,single_point_property_result,electronic_state_set,electronic_state,electronic_configuration,multireference_result,implicit_solvation_result,scientific_array_assignment,workflow_manifest,manifest_artifact_binding,logical_reaction,logical_reaction_participant,logical_participant_concrete_topology,mapped_reaction,mapped_reaction_thermodynamic_profile,mapped_reaction_thermodynamic_profile_source,mapped_reaction_thermodynamic_profile_refresh_job,units_ts_dataset_export_job,mapped_reaction_participant,mapped_reaction_node,mapped_reaction_node_geometry,mapped_reaction_node_geometry_mapping,mapped_reaction_edge,transition_state_inference,transition_state_endpoint postgres
     class molop_models,runtime_objects memory
 ```
 
 | 数据形态 | 持久化后端 | 权威内容 |
 | --- | --- | --- |
 | 原始 Gaussian/ORCA/input/manifest bytes | RustFS | object bytes 和 object-store version/ETag |
-| Artifact 索引、解析、化学、反应与结果实体 | PostgreSQL | 82 张关系表及其约束 |
+| Artifact 索引、解析、化学、反应与结果实体 | PostgreSQL | 83 张关系表及其约束 |
 | 用户、外部身份、组织、项目与成员关系 | PostgreSQL | 本地授权主体、OIDC 映射和角色权限边界 |
 | `molecular_topology.mol`、`geometry.mol` | PostgreSQL + RDKit cartridge | 分子图与带坐标 mol |
 | `geometry.internal_coordinates`、`shared_parse_array.payload` | PostgreSQL `BYTEA` | `allow_pickle=False` 的 NPY bytes |
@@ -156,7 +157,7 @@ flowchart TB
 
 ## 全量物理 ERD
 
-下图由 NexusX 从全部 82 个 SQLModel 实体生成；实体字段和 ORM 关系来自模型注册表，不在脚本中重复维护。
+下图由 NexusX 从全部 83 个 SQLModel 实体生成；实体字段和 ORM 关系来自模型注册表，不在脚本中重复维护。
 物理 FK、UNIQUE、CHECK 和 index 的逐表计数在后续清单中列出，并以 SQLModel/Alembic
 定义为权威。
 
@@ -780,6 +781,7 @@ erDiagram
     MolecularTopology {
         string id
         string created_at
+        string retired_at
         string project_id
         string formula_id
         string mol
@@ -947,6 +949,7 @@ erDiagram
         string created_by_user_id
         string slug
         string name
+        string is_public
         string data_source
         string model_checkpoint
         string calculation_protocol
@@ -957,6 +960,7 @@ erDiagram
         string geometry_id
         string frame_count
         string geometry_created_at
+        string conformer_candidate_topology_id
         string has_frequency_data
         string has_imaginary_frequency
         string has_thermodynamic_property
@@ -1097,6 +1101,11 @@ erDiagram
         string molecular_mass_amu
         string rotational_symmetry_number
         string source_schema_version
+    }
+    TopologyGeometryCount {
+        string topology_id
+        string geometry_count
+        string thermodynamic_geometry_count
     }
     TotalSpinResult {
         string id
@@ -1425,12 +1434,12 @@ erDiagram
 
 ## Schema 完整性清单
 
-- `82` tables；
-- `927` columns；
-- `117` FK；
+- `83` tables；
+- `933` columns；
+- `118` FK；
 - `79` UNIQUE；
-- `220` CHECK；
-- `199` indexes。
+- `221` CHECK；
+- `200` indexes。
 
 | table | columns | FK constraints | UNIQUE constraints | CHECK constraints | indexes |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -1443,7 +1452,7 @@ erDiagram
 | `frame_search_directory` | 2 | 0 | 0 | 0 | 0 |
 | `frame_search_partition` | 4 | 0 | 0 | 0 | 0 |
 | `organization` | 5 | 0 | 1 | 2 | 1 |
-| `project_geometry_catalog` | 7 | 0 | 0 | 1 | 7 |
+| `project_geometry_catalog` | 8 | 0 | 0 | 1 | 8 |
 | `project_geometry_catalog_count` | 2 | 0 | 0 | 1 | 0 |
 | `shared_parse_array` | 2 | 0 | 0 | 0 | 0 |
 | `shared_parse_claim` | 3 | 0 | 0 | 0 | 0 |
@@ -1470,7 +1479,7 @@ erDiagram
 | `upload_batch` | 19 | 2 | 0 | 8 | 5 |
 | `artifact_ingestion` | 16 | 1 | 1 | 7 | 2 |
 | `mapped_reaction` | 20 | 2 | 2 | 3 | 12 |
-| `molecular_topology` | 23 | 2 | 1 | 9 | 8 |
+| `molecular_topology` | 24 | 2 | 1 | 9 | 8 |
 | `parse_revision` | 40 | 3 | 1 | 11 | 5 |
 | `workflow_manifest` | 12 | 2 | 3 | 6 | 2 |
 | `calculation_segment` | 23 | 2 | 2 | 12 | 2 |
@@ -1484,6 +1493,7 @@ erDiagram
 | `molecular_topology_derivation` | 9 | 2 | 2 | 1 | 2 |
 | `parse_revision_frame_bucket` | 4 | 1 | 0 | 0 | 0 |
 | `parse_revision_frame_count` | 3 | 1 | 0 | 1 | 0 |
+| `topology_geometry_count` | 3 | 1 | 0 | 1 | 0 |
 | `upload_batch_item` | 27 | 3 | 2 | 10 | 9 |
 | `calculation_frame` | 71 | 4 | 3 | 38 | 9 |
 | `logical_participant_concrete_topology` | 7 | 2 | 1 | 1 | 2 |

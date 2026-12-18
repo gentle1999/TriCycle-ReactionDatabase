@@ -62,9 +62,19 @@ CalculationFrame 保留源 Cartesian 坐标、打印精度、source-to-geometry 
 变换；振动、梯度和 Hessian 始终解释为该帧源原子顺序下的数组。XYZ 下载在 comment 行写出
 Geometry 的全局电荷和多重度。
 
-Geometry 匹配先固定 topology、canonicalization version、总电荷和自旋多重度，再比较版本化
-内部坐标。多个候选都满足等价容差时，按几何距离选择确定性的最近候选；这个选择只解决
-Geometry 归属歧义，不修改拓扑、E/Z、R/S、显式氢或 atom mapping。
+分子拓扑卡片的几何结构总数（`geometry_count`）按可见的 Geometry 去重。
+其中有热力学数据的几何计入 `thermodynamic_geometry_count`。构象数（`conformer_count`）
+还要求至少有一份非空频谱，且所有可见非空频谱的虚频数一致。绑定到 TS 节点时须恰有
+1 个虚频，其他情况须有 0 个虚频。仅有反应物或产物绑定不算 TS。
+
+Geometry 匹配限定在同一项目、拓扑、规范化版本、总电荷和自旋多重度内。v5 按坐标打印精度
+筛选内坐标。若二面角任一平面的键角距 0° 或 180° 不足 30°，则按两个平面中较小的
+正弦值加权周期角差。共线时忽略未定义的扭转角，距离和键角仍须匹配。
+
+对于不同哈希的候选，按拓扑原子顺序做平移和正旋转对齐。坐标分量的均方根误差不得
+超过精度容差，最大绝对误差不得超过该容差的 2.2 倍。通过校验后优先使用具有非空频率
+数据的几何，即使另一候选的哈希完全相同。同优先级按精确哈希、均方根误差、最大误差
+和几何 ID 确定归属。此过程保留源坐标、拓扑、立体化学和原子映射。
 
 ### 立体拓扑抽象与具体成员
 
@@ -129,9 +139,9 @@ abstraction policy、匹配 schema、原子对应和被抽象的 feature，便�
 | `GEOMETRY_CANONICALIZATION_VERSION` | `geometry-internal-coordinates-v1` | Geometry 内坐标身份 |
 | `STEREO_ABSTRACTION_POLICY_VERSION` | `topology-stereo-abstraction-v1` | DAG 边和抽象投影策略 |
 | `STEREO_ABSTRACTION_MATCH_SCHEMA_VERSION` | `topology-stereo-abstraction-match-v1` | 抽象匹配证据格式 |
-| `INVERSION_STEREO_PROJECTION_POLICY_VERSION` | `reaction-inversion-stereo-projection-v2` | 反应级双侧 inversion 投影 |
+| `INVERSION_STEREO_PROJECTION_POLICY_VERSION` | `reaction-inversion-stereo-projection-v5` | 反应级双侧 inversion 投影 |
 | `LOGICAL_PARTICIPANT_CONCRETE_MATCH_POLICY_VERSION` | `logical-participant-concrete-match-v1` | 逻辑组分到具体拓扑匹配 |
-| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v4` | Geometry 匹配策略 |
+| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v5` | Geometry 匹配策略 |
 | `REACTION_GEOMETRY_LINK_METHOD` | `topology-identity` | 反应 Geometry 联系方法 |
 | `REACTION_GEOMETRY_LINK_POLICY_VERSION` | `reaction-geometry-link-v1` | 反应 Geometry 联系策略 |
 | `GEOMETRY_ENERGY_POLICY_VERSION` | `geometry-energy-view-v1` | Geometry 能量派生视图 |
@@ -251,6 +261,24 @@ graph hash 相等。
 前体/后体只是存储顺序约定，不是 inversion 规则的化学方向。虚频正负号本身也不决定化学
 方向；方向规则和所有拒绝原因必须保留在 inference evidence 中。
 
+### 已核验的双向 IRC
+
+没有登记 IRC 证据的文件继续按虚频振型推断。对已独立核验的双向 IRC，受信任的入库程序
+可用 `verified_irc.register_verified_irc` 登记。登记时需要原始解析结果、同一项目的
+辅助 ZIP 文件及其内容、两条轨迹在归档内的路径和摘要、按 TS 源原子顺序对齐的首步和
+端点坐标，以及核验过的带映射立体反应。审核者须先确认两条轨迹从同一个 TS 出发并正常
+结束。函数会校验归档和两份独立轨迹的 SHA-256。文件名、标题或上传元数据不能触发登记。
+
+登记结果按源文件内帧号保存在 `ArtifactIngestion.verified_irc_evidence`。清理旧解析版本、
+重试和重置解析元数据均保留此字段。重新解析和离线重建会检查项目、文件 ID、内容摘要、
+附件可用性、TS 坐标、原子顺序、电荷、多重度及唯一虚频的模式和方向。两侧首步和端点
+都必须符合方向约定，MolGR 重建的两端立体图必须与审核记录完整匹配。校验失败时保留
+登记记录并报告错误，禁止用振型结果补齐其中一侧或覆盖该对端点。
+
+跨项目缓存只保存原始解析结果。写入项目时才在独立副本上恢复已核验的端点。
+`TransitionStateInference.inference_settings.endpoint_selection` 为 `verified_irc`，
+端点来源中记录证据文件、轨迹摘要、点号和投影。其他帧仍使用各自的推断结果。
+
 ### 严格反应、逻辑反应和可翻转中心
 
 `MappedReaction` 表示一条严格的具体反应：每个参与物都有 concrete topology、完整 atom
@@ -270,7 +298,8 @@ strict mapped endpoints
   -> create/reuse LogicalReaction
 ```
 
-当前登记的可翻转规则是上述三组原子 SMARTS。规则匹配的是**原子**而不是键；匹配原子后
+上述三组 SMARTS 不适用于桥头原子或亚砜硫。无论写作 `S=O` 还是 `[S+][O-]`，即使另一端的同一原子符合可翻转规则，当前端的亚砜硫和桥头构型仍须保留。
+对三条路径可区分且呈锥形的三价桥头氮，普通计算帧和 TS 位移端点都按各自的三维坐标确定构型，可信的 MolGR 帧也执行此步骤。匹配可翻转原子后
 检查其相邻键、相邻原子和 double-bond stereo reference atom。这样，后体或 TS 中符合规则
 的三价原子可以提供 labile atom map，即使前体中的对应原子处于另一种价态，也能清除该 map
 依赖的邻接 E/Z。规则同时覆盖前体和后体，不能只按“前体”或“后体”单向判断。
@@ -350,11 +379,16 @@ TS inference 引用的冗余派生项，并将已验证的几何证据保留在�
 必须从获得授权的 `ArtifactFile` 重新物化本项目的派生行；TS、端点、Geometry 和 reaction
 关系不得跨项目连接，也不会复制或伪造新的计算事实。
 
-具体化后的立体异构体继承同一逻辑反应模板的已验证 TS 关联。继承时按完整反应两侧的
-连接关系及原子对应重排 TS Geometry 的 atom maps，忽略具体端点的立体标记差异；不改变
-原始 Geometry、计算帧或端点拓扑。未经验证的 TS 映射及不等价的跨侧原子连接不得继承。
-批量和单文件导入都在 TS 推断持久化后完成具体化及证据传播；保留源原子顺序不会跳过
-这一处理。待传播的 TS 来源独立于热力学脏记录集合，热力学刷新不会提前丢失待传播证据。
+每个 TS Geometry 必须用自己的同一计算帧的两个位移端点独立重建目标映射反应。
+先用同一组原子映射严格核验源反应的前体和后体，再按完整原子对应比较目标反应。
+仅在共享 TS 时允许上述非桥头可翻转规则覆盖的立体差异，例如另一端非桥头三价氮所控制的
+C=N 构型。桥头氮、其他稳定立体中心、同位素和跨侧原子对应必须一致。具体反应及其
+前后体几何仍保留各自的严格构型。只匹配一侧、
+缺少端点或仅有同一逻辑反应的已验证关联时，均不得复制 TS。参与物拓扑未改变的端点
+Geometry 仍可复用。单文件、批量导入和回填均执行此约束。
+
+旧数据可用 `scripts/audit_mapped_reaction_atom_mappings.py` 只读核验。旧版丢失的桥头氮构型
+需要从原始计算重新推断并重建映射反应。仅更新 SMILES 或关联策略版本无法补全这些证据。
 
 ### Geometry 与反应的双向绑定
 
@@ -402,6 +436,11 @@ RDKit binary Mol、reaction 和 fingerprint 是查询投影，不替代权威 gr
 `GeometryEnergyView` 与反应热力学 profile 是版本化派生读模型，选择来源 Frame/Protocol 并
 标记 `selected`、`missing` 或 `ambiguous`；不会改写原始计算结果。
 
+映射反应详情中的 Gibbs 自由能图按计算方案分别绘制。只有同一方案内前体、TS、产物
+的自由能均可用时才形成一条曲线。每条曲线以各自前体为零点，标明计算级别、温度和压力。
+默认对比所有完整方案，也可单独查看。没有完整方案时，旧数据可显示单条完整反应边的
+节点能量，并明确标出来源。
+
 刷新热力学前，如果参与物仍引用没有计算帧的旧具体拓扑，而同一逻辑槽位中存在有计算帧
 的严格等价拓扑，会通过 canonical 原子顺序转换更新参与物引用及 atom maps。必须保留原有
 mapped stereo graph；不能把不同立体异构体当作替代来源。已有计算帧的参与物、原始几何、
@@ -417,8 +456,11 @@ mapped stereo graph；不能把不同立体异构体当作替代来源。已有�
 方法、基组、色散和溶剂等协议字段匹配。热化学假设本身不增加计算文件。Gaussian 优化和
 频率计算的原生级别只计入该级别的文件。使用 ORCA 单点校正时，还要加上 ORCA 单点文件。
 
-前后体按具体拓扑、过渡态按几何绑定和推断来源收集该级别的全部候选，包括未收敛和未入选
-最低能量的候选。每个阶段及全路径分别按 `ArtifactFile` 去重，读取匹配来源中最新修订的
+各阶段只统计该映射反应通过 `MappedReactionNodeGeometry` 实际绑定的全部构象所关联的
+计算文件，包括非主构象和未入选最低能量的构象。文件归属由绑定节点的角色确定。仅有拓扑
+匹配或推断记录不会计入。例如，过渡态优化的中间帧即使与后体拓扑相同，也不会因此产生
+后体用时。没有匹配文件的阶段留空，不影响其他阶段的合计。
+每个阶段及全路径分别按 `ArtifactFile` 去重，读取匹配来源中最新修订的
 `ParseRevision.cpu_time_seconds`。文件 CPU 时间缺失时，相应阶段及全路径保留空值。
 不累加帧时间，也不用墙钟时间补缺。CSV 导出按同一规则实时计算并除以 3600，输出
 `reactants_cpu_time_hours`、`transition_state_cpu_time_hours`、

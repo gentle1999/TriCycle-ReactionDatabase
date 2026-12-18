@@ -80,11 +80,27 @@ permutation, and rigid transform. Vibration, gradient, and Hessian arrays are
 always interpreted in source atom order. XYZ downloads write total charge and
 multiplicity in the comment line.
 
-Geometry matching first fixes topology, canonicalization version, total charge,
-and spin multiplicity, then compares the versioned internal coordinates. If
-several candidates satisfy the equivalence tolerance, a deterministic nearest
-geometry is selected. This resolves Geometry-assignment ambiguity only; it does
-not modify topology, E/Z, R/S, explicit hydrogens, or atom mapping.
+Topology cards count each visible Geometry once in `geometry_count`. Those
+with thermodynamic data contribute to `thermodynamic_geometry_count`.
+The `conformer_count` subset also requires at least one nonempty spectrum.
+All visible nonempty spectra must agree on the imaginary frequency count.
+A geometry bound to a TS node requires exactly one imaginary frequency.
+All other geometries, including those bound only to endpoints, require zero.
+
+Geometry matching requires the same project, topology, canonicalization version,
+total charge and spin multiplicity. Policy v5 uses printing precision to filter
+internal coordinates. If either plane has an angle within 30° of 0° or 180°,
+the periodic torsion difference is weighted by the smaller sine of the two
+angles. Undefined torsions at collinearity are ignored. Distances and bond
+angles must still match.
+
+For different hashes, a proper rotation and translation align atoms in topology
+order. The component RMS error must be within the coordinate tolerance and the
+maximum absolute error within 2.2 times that tolerance. Verified geometries with
+nonempty frequency data take priority even over an exact hash without such
+evidence. Ties favor an exact hash, then smaller RMS and maximum errors, then
+geometry ID. This preserves source coordinates, topology, stereochemistry and
+atom mapping.
 
 ### Stereo topology abstraction and concrete membership
 
@@ -168,9 +184,9 @@ Chemistry policies are code-owned and versioned in
 | `GEOMETRY_CANONICALIZATION_VERSION` | `geometry-internal-coordinates-v1` | Geometry internal-coordinate identity |
 | `STEREO_ABSTRACTION_POLICY_VERSION` | `topology-stereo-abstraction-v1` | DAG edge and projection policy |
 | `STEREO_ABSTRACTION_MATCH_SCHEMA_VERSION` | `topology-stereo-abstraction-match-v1` | abstraction evidence format |
-| `INVERSION_STEREO_PROJECTION_POLICY_VERSION` | `reaction-inversion-stereo-projection-v2` | reaction-level dual-sided inversion projection |
+| `INVERSION_STEREO_PROJECTION_POLICY_VERSION` | `reaction-inversion-stereo-projection-v5` | reaction-level dual-sided inversion projection |
 | `LOGICAL_PARTICIPANT_CONCRETE_MATCH_POLICY_VERSION` | `logical-participant-concrete-match-v1` | logical-to-concrete participant matching |
-| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v4` | Geometry matching policy |
+| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v5` | Geometry matching policy |
 | `REACTION_GEOMETRY_LINK_METHOD` | `topology-identity` | reaction/Geometry linking method |
 | `REACTION_GEOMETRY_LINK_POLICY_VERSION` | `reaction-geometry-link-v1` | reaction/Geometry linking policy |
 | `GEOMETRY_ENERGY_POLICY_VERSION` | `geometry-energy-view-v1` | Geometry energy read model |
@@ -306,6 +322,16 @@ TS frame + imaginary mode
   -> strict MappedReaction and mapped_reaction_smiles
 ```
 
+One local valence projection is applied before endpoint topology creation.
+For a verified Diels–Alder center, a single reacting
+`[S+]=[C-]-[C-]=[S+]` fragment can be represented as `S-C#C-S` when the
+same four source atoms give `S-C=C-S` in the adduct. Both carbon atoms must
+participate in the two new bonds, with no other connection change. The
+projection preserves atom order, coordinates and net charge. The signed
+endpoint provenance retains the original mapped reaction and source indices
+under `da_sulfur_alkyne`. The ordinary exact-topology rule then applies to
+substrate thermochemistry.
+
 `mapped_reaction_smiles` is an explicit-H, isomeric, atom-mapped serialization
 of the strict endpoint 3D graphs. It is a query/persistence projection, not the
 source of topology or Geometry. A normal 2D SMILES must not be used to project
@@ -317,6 +343,33 @@ explicit-H SMILES, radical-stripped SMILES, and graph hashes need not match.
 Reactant/product order is a storage convention, not the direction of an
 inversion rule. The sign of the imaginary mode does not itself define chemical
 direction; direction policy and all rejection reasons remain inference evidence.
+
+### Verified bidirectional IRC evidence
+
+Files without a registered review continue to use imaginary-mode inference. A
+trusted intake can register a reviewed pair through
+`verified_irc.register_verified_irc`. The reviewer must first verify that both
+trajectories originate at the same TS and terminate normally. Supply the parsed
+source, the bytes of an auxiliary ZIP in the same project, each trajectory's
+member name and digest, its first step and endpoint aligned in TS atom order,
+and the reviewed stereospecific mapped reaction. Registration verifies the
+archive and the two independent trajectory digests. An upload title, filename
+or metadata cannot register evidence.
+
+`ArtifactIngestion.verified_irc_evidence` stores reviews by source frame index
+and survives revision cleanup, retries and parser metadata resets. Reparse and
+offline rebuilds verify the project, file IDs, digests, attachment availability,
+TS coordinates, atom order, charge, multiplicity and single imaginary mode.
+Both first steps and endpoints must agree with their signed projections.
+MolGR must reproduce the reviewed mapped stereochemistry on both sides. A
+mismatch raises an error and preserves the review. The service never fills in
+one side of a reviewed pair with a harmonic displacement.
+
+Shared snapshots contain only the initial parse. The service restores reviewed
+frames on a project-local copy during persistence. It records `verified_irc`
+as `inference_settings.endpoint_selection`, with the attachment, trajectory
+digests, point numbers and projections in endpoint provenance. Other frames
+retain their own inference results.
 
 ### Strict reactions, logical reactions, and inversion-labile centres
 
@@ -340,8 +393,11 @@ strict mapped endpoints
   -> create/reuse LogicalReaction
 ```
 
-The registered rules are the three patterns above. Each rule matches an
-**atom**, not a bond; after matching it, the service examines adjacent bonds,
+The three patterns exclude bridgeheads and sulfinyl sulfur in both `S=O` and
+`[S+][O-]` representations. Each protected center retains its
+configuration even if the same atom is labile on the opposite side. Both ordinary frames (including trusted MolGR graphs) and
+displaced TS endpoints use their own coordinates to determine handedness for pyramidal trivalent bridgehead nitrogen
+with three distinguishable paths. For labile atoms the service examines adjacent bonds,
 neighboring atoms, and double-bond stereo reference atoms. Thus a matching
 trivalent atom in a product or TS can supply the labile atom map even when the
 corresponding reactant atom has another valence state, allowing dependent
@@ -422,6 +478,14 @@ those correspondences yields complete target atom maps. The target SMILES is
 serialized from the target 3D topology only after mapping is complete and is
 never used as the mapping source.
 
+Policy `canonical-reactant-joint-correspondence-v3` resolves ties around
+stereocentres using both endpoints. It applies each candidate permutation to
+both original graphs and selects the lexicographically smallest fully labelled
+reaction, preserving bridgehead nitrogen and sulfinyl sulfur configurations.
+The search rejects inputs requiring more than 4096 states. A repeated import
+can reuse historical numbering after checking all concrete participant slots
+and the complete correspondence. The source witness then uses the saved labels.
+
 Symmetric atoms use the representative selected by canonical traversal. The
 composed correspondence must preserve both complete reaction graphs; if it cannot
 be validated, transfer fails without searching alternative subgraph embeddings.
@@ -445,15 +509,21 @@ project must materialize its own derived rows from an authorized `ArtifactFile`;
 TS/endpoint/Geometry/reaction rows never cross that project boundary, and the
 process does not invent or duplicate new calculation facts.
 
-Concrete stereochemical variants inherit verified TS associations from their
-logical reaction template. Inheritance rebases TS Geometry atom maps using both
-complete reaction graphs and their atom correspondence, disregarding endpoint
-stereo differences. It preserves the raw Geometry, frames, and endpoint topologies.
-Unverified TS maps or different cross-side atom links cannot be inherited.
-Both batch and single-file imports expand concrete mappings and propagate evidence
-after persisting TS inferences, including imports that preserve source atom order.
-Pending TS sources are tracked separately from thermodynamic dirty records so a
-profile refresh cannot discard evidence before propagation.
+Each TS Geometry must independently reconstruct the target mapping from both
+displaced endpoints of its own calculation frame. First verify the exact source
+reaction on both sides. Use one atom correspondence to compare both sides of
+the target. Only stereo differences covered by the non-bridgehead inversion
+rules may be ignored when sharing TS evidence. Bridgehead nitrogen, other stable
+stereocenters and isotopes must agree. Concrete reactions and their endpoint
+geometries retain their full stereochemistry. A match
+on one side, missing endpoints or a verified sibling binding alone cannot
+establish the association. Unchanged participants may still reuse endpoint
+geometries. This applies to single-file imports, batch imports and backfills.
+
+Use `scripts/audit_mapped_reaction_atom_mappings.py` to check historical rows
+without writing data. Recovering lost bridgehead nitrogen stereo requires
+reprocessing the source calculations and rebuilding the affected reactions.
+Updating SMILES or a policy version alone cannot restore that evidence.
 
 ### Bidirectional Geometry/reaction binding
 
@@ -517,6 +587,13 @@ thermodynamic profiles are versioned derived read models that select a source
 Frame/Protocol and report `selected`, `missing`, or `ambiguous`; they never
 rewrite original observations.
 
+The mapped reaction Gibbs diagram draws one curve per profile with finite
+reactant, TS and product Gibbs energies. Each curve uses its own reactants
+as zero and identifies its level of theory, temperature and pressure. The
+default view compares all complete profiles. Selecting a profile isolates
+its curve. When none is complete, a labelled fallback can show node energies
+from one complete reaction edge for older records.
+
 Before profile refresh, a participant still referencing a no-frame legacy topology
 may switch to a calculation-backed, strictly equivalent member of the same logical
 slot. Canonical atom-order composition must preserve its labelled stereo graph.
@@ -540,9 +617,12 @@ separate calculation. For example, a native Gaussian profile excludes ORCA
 single points. A corrected profile includes both the Gaussian optimization and
 frequency files and the ORCA single points.
 
-Endpoints use the exact concrete participant topologies. TS files come from
-mapping bindings and inference sources. All candidates at the required levels
-count, including non-converged attempts and candidates above the minimum.
+Each stage includes files from all conformers bound to that mapped reaction
+through `MappedReactionNodeGeometry`, including non-primary conformers and
+those above the energy minimum. The node role determines the stage. A topology
+match or an inference alone cannot add a file. For example, a TS optimization
+frame matching a product topology does not add product time. A stage with no
+matching files stays blank and contributes nothing to the total.
 Each stage and the full path independently deduplicate files by `ArtifactFile`
 and read `ParseRevision.cpu_time_seconds` from the latest represented revision.
 Missing file CPU time leaves that stage and the path total unknown. Wall time
