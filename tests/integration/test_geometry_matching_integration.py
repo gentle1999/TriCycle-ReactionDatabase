@@ -54,7 +54,7 @@ def _database_internal_coordinate_match(
                 connection.execute(
                     text(
                         """
-                        SELECT geometry_internal_coordinates_candidate_v5(
+                        SELECT geometry_internal_coordinates_candidate_v6(
                             CAST(:candidate_distances AS double precision[]),
                             CAST(:candidate_angles AS double precision[]),
                             CAST(:candidate_dihedrals AS double precision[]),
@@ -194,7 +194,7 @@ def test_printing_precision_observation_reuses_one_geometry() -> None:
                 source.geometry.internal_coordinates,
                 rotated.geometry.internal_coordinates,
             )
-            assert GEOMETRY_MATCH_POLICY_VERSION == "geometry-internal-coordinate-match-v5"
+            assert GEOMETRY_MATCH_POLICY_VERSION == "geometry-internal-coordinate-match-v6"
     finally:
         transaction.rollback()
         connection.close()
@@ -505,6 +505,11 @@ def test_exact_geometry_preload_does_not_issue_per_row_field_queries():
     "angle,delta,expected",
     [
         (179.95, 0.020319, True),
+        (147.01785, 0.000291343, True),
+        (149.07550, 0.000251411, True),
+        (30.0, 0.00035, True),
+        (30.0, 0.00050, False),
+        (90.0, 0.000291343, False),
         (171.25, 0.000438, True),
         (0.05, 0.020319, True),
         (110.0, 0.000438, False),

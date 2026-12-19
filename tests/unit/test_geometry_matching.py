@@ -216,6 +216,11 @@ def test_nearest_geometry_candidate_uses_aligned_cartesian_rmsd() -> None:
 @pytest.mark.parametrize(
     "angle,delta",
     [
+        (147.01785, 0.000291343),
+        (149.07550, 0.000251411),
+        (29.99999, 0.00035),
+        (30.0, 0.00035),
+        (30.00001, 0.00035),
         (178.60, 0.001490),
         (177.69, 0.002862),
         (171.25, 0.000438),

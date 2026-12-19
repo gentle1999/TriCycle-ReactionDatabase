@@ -423,8 +423,8 @@ def _internal_coordinate_arrays_equivalent(
         return True
 
     # Each plane normal scales with sin(theta). Use the worse of both
-    # adjacent angles in both structures. Keep the ordinary tolerance until
-    # the angular amplification exceeds 2 (within 30 degrees of collinearity).
+    # adjacent angles in both structures, continuously across all angles.
+    # The Cartesian residual gate remains mandatory for every candidate.
     linear_distance = np.minimum.reduce(
         (
             np.abs(candidate_angle_values),
@@ -435,7 +435,7 @@ def _internal_coordinate_arrays_equivalent(
     )
     delta[linear_distance <= angular_tolerance] = 0.0
     plane_angle = np.minimum(linear_distance[2:-1], linear_distance[3:])
-    weight = np.where(plane_angle < 30.0, np.sin(np.deg2rad(plane_angle)), 1.0)
+    weight = np.sin(np.deg2rad(plane_angle))
     delta[3:] *= np.where(plane_angle <= angular_tolerance, 0.0, weight)
     return bool(np.all(delta <= angular_tolerance))
 
@@ -1433,7 +1433,7 @@ def _load_geometry_candidates(
         LEFT JOIN project_geometry_catalog AS catalog
           ON catalog.project_id = geometry.project_id AND catalog.geometry_id = geometry.id
         WHERE (NOT inputs.has_exact OR catalog.has_frequency_data)
-          AND geometry_internal_coordinates_candidate_v5(
+          AND geometry_internal_coordinates_candidate_v6(
                 geometry.internal_coordinate_distances_angstrom,
                 geometry.internal_coordinate_angles_degrees,
                 geometry.internal_coordinate_dihedrals_degrees,

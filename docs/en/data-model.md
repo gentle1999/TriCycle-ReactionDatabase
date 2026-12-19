@@ -88,10 +88,9 @@ A geometry bound to a TS node requires exactly one imaginary frequency.
 All other geometries, including those bound only to endpoints, require zero.
 
 Geometry matching requires the same project, topology, canonicalization version,
-total charge and spin multiplicity. Policy v5 uses printing precision to filter
-internal coordinates. If either plane has an angle within 30° of 0° or 180°,
-the periodic torsion difference is weighted by the smaller sine of the two
-angles. Undefined torsions at collinearity are ignored. Distances and bond
+total charge and spin multiplicity. Policy v6 uses printing precision to filter
+internal coordinates. The periodic torsion difference is weighted continuously
+by the smallest sine of either defining angle in both structures. Undefined torsions at collinearity are ignored. Distances and bond
 angles must still match.
 
 For different hashes, a proper rotation and translation align atoms in topology
@@ -186,7 +185,7 @@ Chemistry policies are code-owned and versioned in
 | `STEREO_ABSTRACTION_MATCH_SCHEMA_VERSION` | `topology-stereo-abstraction-match-v1` | abstraction evidence format |
 | `INVERSION_STEREO_PROJECTION_POLICY_VERSION` | `reaction-inversion-stereo-projection-v5` | reaction-level dual-sided inversion projection |
 | `LOGICAL_PARTICIPANT_CONCRETE_MATCH_POLICY_VERSION` | `logical-participant-concrete-match-v1` | logical-to-concrete participant matching |
-| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v5` | Geometry matching policy |
+| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v6` | Geometry matching policy |
 | `REACTION_GEOMETRY_LINK_METHOD` | `topology-identity` | reaction/Geometry linking method |
 | `REACTION_GEOMETRY_LINK_POLICY_VERSION` | `reaction-geometry-link-v1` | reaction/Geometry linking policy |
 | `GEOMETRY_ENERGY_POLICY_VERSION` | `geometry-energy-view-v1` | Geometry energy read model |

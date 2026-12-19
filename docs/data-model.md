@@ -67,9 +67,8 @@ Geometry 的全局电荷和多重度。
 还要求至少有一份非空频谱，且所有可见非空频谱的虚频数一致。绑定到 TS 节点时须恰有
 1 个虚频，其他情况须有 0 个虚频。仅有反应物或产物绑定不算 TS。
 
-Geometry 匹配限定在同一项目、拓扑、规范化版本、总电荷和自旋多重度内。v5 按坐标打印精度
-筛选内坐标。若二面角任一平面的键角距 0° 或 180° 不足 30°，则按两个平面中较小的
-正弦值加权周期角差。共线时忽略未定义的扭转角，距离和键角仍须匹配。
+Geometry 匹配限定在同一项目、拓扑、规范化版本、总电荷和自旋多重度内。v6 按坐标打印精度
+筛选内坐标。周期二面角差使用两个结构中两个定义平面的最小键角正弦值连续加权。共线时忽略未定义的扭转角，距离和键角仍须匹配。
 
 对于不同哈希的候选，按拓扑原子顺序做平移和正旋转对齐。坐标分量的均方根误差不得
 超过精度容差，最大绝对误差不得超过该容差的 2.2 倍。通过校验后优先使用具有非空频率
@@ -141,7 +140,7 @@ abstraction policy、匹配 schema、原子对应和被抽象的 feature，便�
 | `STEREO_ABSTRACTION_MATCH_SCHEMA_VERSION` | `topology-stereo-abstraction-match-v1` | 抽象匹配证据格式 |
 | `INVERSION_STEREO_PROJECTION_POLICY_VERSION` | `reaction-inversion-stereo-projection-v5` | 反应级双侧 inversion 投影 |
 | `LOGICAL_PARTICIPANT_CONCRETE_MATCH_POLICY_VERSION` | `logical-participant-concrete-match-v1` | 逻辑组分到具体拓扑匹配 |
-| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v5` | Geometry 匹配策略 |
+| `GEOMETRY_MATCH_POLICY_VERSION` | `geometry-internal-coordinate-match-v6` | Geometry 匹配策略 |
 | `REACTION_GEOMETRY_LINK_METHOD` | `topology-identity` | 反应 Geometry 联系方法 |
 | `REACTION_GEOMETRY_LINK_POLICY_VERSION` | `reaction-geometry-link-v1` | 反应 Geometry 联系策略 |
 | `GEOMETRY_ENERGY_POLICY_VERSION` | `geometry-energy-view-v1` | Geometry 能量派生视图 |
