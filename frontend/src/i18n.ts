@@ -40,6 +40,14 @@ const messages = {
         accountNav: "账户导航",
         dataViews: "数据视图",
       },
+      footer: {
+        label: "网站信息",
+        operator: "主办单位 {name}",
+        contact: "联系邮箱 {email}",
+        privacy: "隐私政策",
+        terms: "使用条款",
+        license: "软件许可",
+      },
       locale: {
         label: "界面语言",
         auto: "跟随系统",
@@ -172,6 +180,14 @@ const messages = {
         connecting: "Connecting",
         accountNav: "Account navigation",
         dataViews: "Data views",
+      },
+      footer: {
+        label: "Site information",
+        operator: "Operated by {name}",
+        contact: "Contact {email}",
+        privacy: "Privacy policy",
+        terms: "Terms of use",
+        license: "Software licenses",
       },
       locale: {
         label: "Language",

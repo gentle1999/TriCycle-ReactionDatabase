@@ -2,6 +2,7 @@
 import { computed, watch } from "vue";
 import { RouterView, useRoute, useRouter } from "vue-router";
 
+import AppFooter from "@/components/shell/AppFooter.vue";
 import AppNavigation from "@/components/shell/AppNavigation.vue";
 import WorkspaceSources from "@/components/WorkspaceSources.vue";
 import { provideProjectContext } from "@/composables/useProjectContext";
@@ -53,4 +54,5 @@ watch(
     <WorkspaceSources v-if="browseScope && route.name === 'calculation-detail'" resource="frames" :id="String(route.params.frameId)" />
     <RouterView :key="viewKey" />
   </div>
+  <AppFooter />
 </template>

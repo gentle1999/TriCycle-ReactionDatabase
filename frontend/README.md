@@ -14,6 +14,26 @@
 
 只验证上传流程时，运行 `npm --prefix frontend run test:e2e -- uploadQueue.spec.ts`。[上传测试](e2e/uploadQueue.spec.ts)覆盖文件夹拖放、并发限制、中断恢复、重试和取消。
 
+## 合规页脚
+
+所有字段默认留空。只显示已配置的项目，全部留空时不渲染页脚。配置值会随网页公开，请使用对外公布的信息。
+
+Docker Compose 部署在仓库根目录的 `.env` 中设置，直接运行 Vite 时在 `frontend/.env` 中设置。修改后重新构建并发布前端镜像，开发环境重启 Vite 即可。可复制 [环境变量模板](.env.example) 中的 `VITE_FOOTER_*` 字段。
+
+| 变量 | 显示内容 |
+| --- | --- |
+| `VITE_FOOTER_OPERATOR` | 主办单位名称，标签随界面语言切换 |
+| `VITE_FOOTER_COPYRIGHT` | 完整版权文字，按填写内容显示 |
+| `VITE_FOOTER_CONTACT_EMAIL` | 公开联系邮箱，点击可写邮件 |
+| `VITE_FOOTER_ICP_NUMBER` | ICP 备案号原文，链接到[工信部备案系统](https://beian.miit.gov.cn/) |
+| `VITE_FOOTER_PUBLIC_SECURITY_NUMBER` | 公安备案号原文，取其中的数字生成[公安备案查询链接](https://beian.mps.gov.cn/) |
+| `VITE_FOOTER_PUBLIC_SECURITY_ICON_URL` | 公安备案图标的站内路径，仅在配置公安备案号后出现 |
+| `VITE_FOOTER_PRIVACY_URL` | 隐私政策链接 |
+| `VITE_FOOTER_TERMS_URL` | 使用条款链接 |
+| `VITE_FOOTER_LICENSE_URL` | 软件许可链接 |
+
+政策、条款和许可可以使用 `https://`、`http://` 地址或以单个 `/` 开头的站内路径。站内文件需由网站提供，例如将文件放到 `frontend/public/legal/` 后引用 `/legal/privacy.pdf`。页脚不会自动生成政策、图标或备案号。
+
 ## 状态从哪里来
 
 - [App.vue](src/App.vue) 提供会话和项目上下文。页面通过 `useSession()` 和 `useProjectContext()` 读取同一份权限与浏览范围。[路由表](src/router.ts) 按需加载页面。路由元数据 `requiresAuth` 和 `projectScoped` 控制访问检查，`catalog` 和 `detail` 决定导航归属与详情链接的资源所有者。

@@ -7,6 +7,15 @@ interface ImportMetaEnv {
   readonly VITE_BRAND_NAME?: string;
   readonly VITE_APP_TAGLINE?: string;
   readonly VITE_MCP_SERVER_NAME?: string;
+  readonly VITE_FOOTER_OPERATOR?: string;
+  readonly VITE_FOOTER_COPYRIGHT?: string;
+  readonly VITE_FOOTER_CONTACT_EMAIL?: string;
+  readonly VITE_FOOTER_ICP_NUMBER?: string;
+  readonly VITE_FOOTER_PUBLIC_SECURITY_NUMBER?: string;
+  readonly VITE_FOOTER_PUBLIC_SECURITY_ICON_URL?: string;
+  readonly VITE_FOOTER_PRIVACY_URL?: string;
+  readonly VITE_FOOTER_TERMS_URL?: string;
+  readonly VITE_FOOTER_LICENSE_URL?: string;
   readonly VITE_CSRF_COOKIE_NAME?: string;
   readonly VITE_CSRF_HEADER_NAME?: string;
   readonly VITE_REACTION_PAGE_SIZE_MAX?: string;

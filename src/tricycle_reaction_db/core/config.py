@@ -616,6 +616,15 @@ class FrontendBuildSettings(BaseSettings):
     brand_name: str = Field(default="Example Research Platform", min_length=1)
     app_tagline: str = Field(default="Computational data browser", min_length=1)
     mcp_server_name: str = Field(default="example-chemistry-database", min_length=1)
+    footer_operator: str = ""
+    footer_copyright: str = ""
+    footer_contact_email: str = ""
+    footer_icp_number: str = ""
+    footer_public_security_number: str = ""
+    footer_public_security_icon_url: str = ""
+    footer_privacy_url: str = ""
+    footer_terms_url: str = ""
+    footer_license_url: str = ""
     csrf_cookie_name: str = Field(default="example_csrf", pattern=r"^[A-Za-z0-9_-]+$")
     csrf_header_name: str = Field(default="x-csrf-token", pattern=r"^[A-Za-z0-9-]+$")
     reaction_page_size_max: int = Field(default=12, ge=1, le=10_000)

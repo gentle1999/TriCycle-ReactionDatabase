@@ -93,6 +93,22 @@ code {
   min-height: 100vh;
 }
 
+/* Keep the footer below short pages without covering long catalogs. */
+#app:has(> .site-footer) {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+}
+
+#app:has(> .site-footer) > .app-shell {
+  flex: 1;
+  min-height: 0;
+}
+
+#app:has(> .site-footer) .auth-page {
+  min-height: auto;
+}
+
 .topbar {
   position: sticky;
   top: 0;

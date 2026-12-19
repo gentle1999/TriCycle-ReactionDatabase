@@ -75,8 +75,15 @@ NOTES = {
         "Separate RustFS and storage-GC settings classes read their own prefixes; `TRICYCLE_ENVIRONMENT` also controls production RustFS TLS checks.",
     ),
     "frontend": (
-        "`VITE_*` 在构建时注入，修改后重新构建前端。`make frontend-build` 会用 `FrontendBuildSettings` 校验分页值及默认值与上限的关系；`VITE_PAGE_PREFETCH_RADIUS=0` 关闭邻页预取。",
-        "`VITE_*` values are injected at build time; rebuild the frontend after changes. `make frontend-build` validates pagination values and their limits with `FrontendBuildSettings`; `VITE_PAGE_PREFETCH_RADIUS=0` disables adjacent-page prefetch.",
+        "`VITE_*` 在构建时注入，修改后重新构建前端。`make frontend-build` 会用 `FrontendBuildSettings` 校验分页值及默认值与上限的关系。`VITE_PAGE_PREFETCH_RADIUS=0` 关闭邻页预取。\n\n"
+        "`VITE_FOOTER_*` 均为公开的可选字段。留空的项目不会显示，全部留空时不显示页脚。"
+        "请填写完整的备案显示文字。公安备案图标使用站内绝对路径。政策和许可链接支持站内绝对路径或 HTTP、HTTPS 地址。",
+        "`VITE_*` values are injected at build time. Rebuild the frontend after changes. "
+        "`make frontend-build` validates pagination values and their limits with `FrontendBuildSettings`. "
+        "`VITE_PAGE_PREFETCH_RADIUS=0` disables adjacent-page prefetch.\n\n"
+        "All `VITE_FOOTER_*` fields are public and optional. Blank entries are hidden. "
+        "The footer is absent when all fields are blank. Enter each filing number as it should appear. "
+        "Use a root-relative path for the public security icon. Policy and license links accept root-relative paths or HTTP(S) URLs.",
     ),
     "deployment": (
         "`TRICYCLE_COMPOSE_DATABASE_URL` 和 `TRICYCLE_COMPOSE_RUSTFS_ENDPOINT_URL` 是容器内覆盖地址；宿主机进程分别使用应用设置中的地址。`make validate-config` 用独立的 `ComposeBuildSettings` 校验端口、worker 超时和连接地址。`.env.example` 中的密钥仅为开发示例。",
@@ -129,6 +136,7 @@ def application_group(name: str) -> str:
             "transaction_retry_",
             "reconcile_",
             "profile_refresh_",
+            "topology_retirement_",
             "fast_copy_",
             "ts_endpoint_",
         )
