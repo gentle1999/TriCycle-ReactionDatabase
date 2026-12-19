@@ -12,7 +12,7 @@ import { filterLocation, invalidFilterMessage, readFilter } from "@/catalogFilte
 import { useCatalogSort } from "@/composables/useCatalogSort";
 import type { CatalogScope } from "@/browseScope";
 import { useGeometryQueries } from "@/composables/useGeometryQueries";
-import { withoutAccessState } from "@/routeAccessState";
+import { useCatalogPagination } from "@/composables/useCatalogPagination";
 import {
   CATALOG_PAGE_SIZE_MAX,
   DEFAULT_CATALOG_PAGE_SIZE,
@@ -20,11 +20,8 @@ import {
   GEOMETRY_PAGE_SIZE_STORAGE_KEY,
   TOPOLOGY_CARD_PAGE_SIZE_MAX,
   TOPOLOGY_GEOMETRY_PAGE_SIZE_STORAGE_KEY,
-  loadPageSize,
-  normalizePageSize,
-  savePageSize,
 } from "@/pagination";
-import { GEOMETRY_SORT_FIELDS, geometryQueryFieldOptions, type GeometryQueryFilters, type GeometrySortBy } from "@/geometryQuery";
+import { GEOMETRY_SORT_FIELDS, geometryQueryFieldOptions, type GeometryQueryFilters } from "@/geometryQuery";
 
 const route = useRoute();
 const router = useRouter();
@@ -42,27 +39,16 @@ const emit = defineEmits<{ open: [id: string, owner?: string | null] }>();
 const prefix = props.topologyId ? "geometry_" : "";
 const pageSizeKey = props.topologyId ? TOPOLOGY_GEOMETRY_PAGE_SIZE_STORAGE_KEY : GEOMETRY_PAGE_SIZE_STORAGE_KEY;
 const pageSizeMax = props.topologyId ? TOPOLOGY_CARD_PAGE_SIZE_MAX : CATALOG_PAGE_SIZE_MAX;
-const pageSize = ref(loadPageSize(
-  pageSizeKey,
-  props.topologyId ? DEFAULT_TOPOLOGY_CARD_PAGE_SIZE : DEFAULT_CATALOG_PAGE_SIZE,
-  pageSizeMax,
-));
-const offset = computed(() => {
-  const page = Number(route.query[prefix + "page"]);
-  return Number.isSafeInteger(page) && page > 0 ? (page - 1) * pageSize.value : 0;
+const { pageSize, offset, jumpPage, updatePageSize } = useCatalogPagination({
+  storageKey: pageSizeKey,
+  defaultSize: props.topologyId ? DEFAULT_TOPOLOGY_CARD_PAGE_SIZE : DEFAULT_CATALOG_PAGE_SIZE,
+  maxSize: pageSizeMax,
+  prefix,
 });
 const {
-  sort: geometrySort, updateSort: updateGeometrySort,
+  sort: geometrySort, sortBy, sortDirection,
   search: topologySmiles, searchQuery: geometrySearchQuery,
 } = useCatalogSort(GEOMETRY_SORT_FIELDS, { sortBy: "default", sortDirection: "asc" }, "topology", prefix);
-const sortBy = computed({
-  get: () => geometrySort.value.sortBy,
-  set: (value: GeometrySortBy) => updateGeometrySort({ ...geometrySort.value, sortBy: value }),
-});
-const sortDirection = computed({
-  get: () => geometrySort.value.sortDirection,
-  set: (value: "asc" | "desc") => updateGeometrySort({ ...geometrySort.value, sortDirection: value }),
-});
 const quickSmilesInput = ref(topologySmiles.value);
 const advancedQueryOpen = ref(false);
 const expression = computed(() => readFilter(route, "geometry", prefix));
@@ -93,11 +79,7 @@ const listError = computed(() => {
   const error = list.error.value;
   return error instanceof Error ? error.message : "";
 });
-const catalogLoading = computed(() => list.isLoading.value);
-const catalogQuerying = computed(() =>
-  list.isFetching.value
-  && (list.isLoading.value || list.isPlaceholderData.value),
-);
+const { isLoading: catalogLoading, querying: catalogQuerying } = list;
 const advancedConditionCount = computed(() => advancedFilters.value?.filterExpression?.conditions.length ?? 0);
 
 watch(topologySmiles, value => {
@@ -123,25 +105,6 @@ function applyAdvancedQuery(filters: GeometryQueryFilters): void {
 }
 function clearAdvancedQuery(): void {
   syncRouteQuery();
-}
-function jumpPage(nextOffset: number, replace = false): void {
-  const page = Math.floor(nextOffset / pageSize.value) + 1;
-  const navigate = replace ? router.replace : router.push;
-  void navigate({ query: { ...withoutAccessState(route.query), [prefix + "page"]: page > 1 ? page : undefined }, hash: route.hash });
-}
-function nextPage(): void {
-  if (page.value.offset + page.value.limit < page.value.total) jumpPage(page.value.offset + page.value.limit);
-}
-function previousPage(): void {
-  if (page.value.offset > 0) jumpPage(Math.max(0, page.value.offset - page.value.limit));
-}
-
-function updatePageSize(value: number): void {
-  const nextPageSize = normalizePageSize(value, pageSize.value, pageSizeMax);
-  if (nextPageSize === pageSize.value) return;
-  pageSize.value = nextPageSize;
-  savePageSize(pageSizeKey, nextPageSize, pageSizeMax);
-  jumpPage(0, true);
 }
 </script>
 
@@ -190,7 +153,7 @@ function updatePageSize(value: number): void {
               </select>
             </label>
           </div>
-          <PaginationControls :page="page" :page-size="pageSize" :max-page-size="pageSizeMax" :label="topologyId ? ui('relatedGeometryPages') : ui('geometryPages')" @previous="previousPage" @next="nextPage" @jump="jumpPage" @page-size-change="updatePageSize" />
+          <PaginationControls :page="page" :page-size="pageSize" :max-page-size="pageSizeMax" :label="topologyId ? ui('relatedGeometryPages') : ui('geometryPages')" @jump="jumpPage" @page-size-change="updatePageSize" />
         </div>
       </header>
       <div class="catalog-query-status-slot" aria-live="polite">
@@ -213,7 +176,7 @@ function updatePageSize(value: number): void {
           @open="emit('open', $event, geometry.project_id)"
         />
       </div>
-      <PaginationControls :page="page" :page-size="pageSize" :max-page-size="pageSizeMax" :label="ui('geometryPagesBottom')" @previous="previousPage" @next="nextPage" @jump="jumpPage" @page-size-change="updatePageSize" />
+      <PaginationControls :page="page" :page-size="pageSize" :max-page-size="pageSizeMax" :label="ui('geometryPagesBottom')" @jump="jumpPage" @page-size-change="updatePageSize" />
       <p class="table-summary">{{ ui('showingOfGeometries', geometries.length, page.total) }}</p>
     </section>
     <StructureAdvancedQueryModal :open="advancedQueryOpen" :project-id="projectId" catalog="geometry"

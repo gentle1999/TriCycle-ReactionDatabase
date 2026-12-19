@@ -5,7 +5,7 @@ import { RouterLink, useRoute, useRouter } from "vue-router";
 
 import { ArrowUpRight } from "@lucide/vue";
 import GeometryBrowser from "@/components/GeometryBrowser.vue";
-import DatabaseTotals from "@/components/DatabaseTotals.vue";
+import CatalogWorkspace from "@/components/CatalogWorkspace.vue";
 import GeometryDetailContent from "@/components/GeometryDetailContent.vue";
 import FrameDrawer from "@/components/FrameDrawer.vue";
 import { UiDrawer } from "@/components/ui";
@@ -45,8 +45,7 @@ function closeFrame(): void { selectedFrameId.value = null; }
 </script>
 
 <template>
-  <main class="workspace-main" aria-labelledby="geometry-view-title">
-    <DatabaseTotals :project-id="currentProjectId" :scope="scope" />
+  <CatalogWorkspace labelled-by="geometry-view-title">
 
     <GeometryBrowser
       :project-id="currentProjectId"
@@ -80,5 +79,5 @@ function closeFrame(): void { selectedFrameId.value = null; }
       <GeometryDetailContent v-else-if="selectedGeometry" :geometry="selectedGeometry" :project-id="currentProjectId ?? undefined" @open-frame="openFrame" />
     </UiDrawer>
     <FrameDrawer :open="selectedFrameId !== null" :loading="frameLoading" :error="frameError" :frame="frame" :project-id="currentProjectId ?? undefined" @close="closeFrame" />
-  </main>
+  </CatalogWorkspace>
 </template>

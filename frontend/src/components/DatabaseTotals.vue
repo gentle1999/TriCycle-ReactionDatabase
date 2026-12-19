@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/vue-query";
 import { computed } from "vue";
 
 import { api } from "@/api";
+import { catalogKey } from "@/catalogCache";
 import type { CatalogScope } from "@/browseScope";
 
 const props = defineProps<{
@@ -12,19 +13,13 @@ const props = defineProps<{
   overview?: boolean;
 }>();
 
-// A preview's owning project must not narrow the cross-project totals.
-const target = computed(() => {
-  if (props.scope) return { scope: props.scope.scope };
-  return props.projectId ? { projectId: props.projectId } : null;
-});
 const totals = useQuery({
-  queryKey: computed(() => ["catalog", "totals", {
-    projectId: props.scope ? null : props.projectId, scope: props.scope?.key,
-  }]),
-  enabled: computed(() => target.value !== null),
-  queryFn: ({ signal }) => {
-    if (!target.value) throw new Error(ui("noBrowseScopeSelected"));
-    return api.workspaceTotals(target.value, signal);
+  queryKey: computed(() => catalogKey("totals", props.projectId, props.scope)),
+  enabled: computed(() => Boolean(props.scope || props.projectId)),
+  queryFn: ({ signal, queryKey: [, , target] }) => {
+    if (target.scope) return api.workspaceTotals({ scope: target.scope }, signal);
+    if (target.projectId) return api.workspaceTotals({ projectId: target.projectId }, signal);
+    throw new Error(ui("noBrowseScopeSelected"));
   },
   staleTime: 30_000,
 });

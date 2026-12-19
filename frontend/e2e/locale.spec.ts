@@ -116,8 +116,8 @@ test("English covers catalogs, dialogs, help and account pages at desktop and mo
       await page.getByRole("button", { name: /^Advanced (search|filters)$/ }).click();
       await expect(page.getByRole("dialog")).toBeVisible();
     }
-    const copy = await page.locator("body").evaluate(body => [
-      body.innerText, ...Array.from(body.querySelectorAll("[title], [placeholder], [aria-label]"), el =>
+    const copy = await page.evaluate(() => [
+      document.body.innerText, ...Array.from(document.body.querySelectorAll("[title], [placeholder], [aria-label]"), el =>
         ["title", "placeholder", "aria-label"].map(key => el.getAttribute(key)).join(" ")),
     ].join(" ").replaceAll("中文", ""));
     expect(copy, path).not.toMatch(/\p{Script=Han}|\bui\.\w+/u);

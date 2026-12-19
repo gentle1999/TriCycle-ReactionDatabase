@@ -202,3 +202,66 @@ test("project file lists fetch only the requested page and poll while parsing", 
   await page.clock.fastForward(10_000);
   expect(offsets).toEqual([0, 0]);
 });
+
+test("an organization switch clears the previous file selection while its new list is loading", async ({ page }) => {
+  const { org } = await mockWorkspace(page);
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/api/workspace/artifacts?organization_id=*", async route => {
+    await delayed;
+    return route.fallback();
+  });
+  await page.goto("/artifacts?scope=all&original_filename_contains=original&storage_status=available");
+  const box = page.locator(".artifact-select-checkbox");
+  await box.check();
+  const loading = page.waitForRequest("**/api/workspace/artifacts?organization_id=*");
+  await page.getByRole("combobox", { name: "当前项目" }).selectOption("org:" + org);
+  await loading;
+  await expect(page.locator(".artifact-row")).toHaveCount(0);
+  release();
+  await expect(box).toBeVisible();
+  await expect(box).not.toBeChecked();
+  await expect(page).toHaveURL(/original_filename_contains=original/);
+  await page.getByRole("button", { name: "反应路径", exact: true }).click();
+  await expect(page).toHaveURL(/\/reactions\?scope=org/);
+  expect(new URL(page.url()).searchParams.get("scope")).toBe("org:" + org);
+  expect(new URL(page.url()).searchParams.has("storage_status")).toBe(false);
+  expect(new URL(page.url()).searchParams.has("original_filename_contains")).toBe(false);
+});
+
+test("a late batch response cannot reselect the previous project after switching", async ({ page }) => {
+  const { projects } = await mockWorkspace(page);
+  const batchId = "00000000-0000-7000-8000-000000000771";
+  const batch = {
+    id: batchId, project_id: projects[0], status: "active", artifact_kind: "input",
+    created_at: "2026-08-20T08:00:00Z", total_count: 1, succeeded_count: 0,
+  };
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  let responded!: () => void;
+  const finished = new Promise<void>(resolve => { responded = resolve; });
+  await page.route("**/api/upload-batches**", async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/upload-batches/" + batchId) {
+      await delayed;
+      await route.fulfill({ json: batch });
+      responded();
+      return;
+    }
+    const items = url.searchParams.get("project_id") === projects[0] ? [batch] : [];
+    await route.fulfill({ json: { items, total: items.length, limit: 8, offset: 0 } });
+  });
+  const opening = page.waitForRequest("**/api/upload-batches/" + batchId + "?*");
+  await page.goto("/uploads?project_id=" + projects[0] + "&batch=" + batchId);
+  await opening;
+  const selector = page.getByRole("combobox", { name: "当前项目" });
+  await selector.selectOption(projects[1]);
+  await expect(page).toHaveURL(new RegExp("project_id=" + projects[1]));
+  release();
+  await finished;
+  const destination = page.getByRole("combobox", { name: "上传项目" });
+  await expect(destination).toBeEnabled();
+  await expect(destination).toHaveValue(projects[1]);
+  await expect(selector).toHaveValue(projects[1]);
+  await expect(page).not.toHaveURL(/batch=/);
+});

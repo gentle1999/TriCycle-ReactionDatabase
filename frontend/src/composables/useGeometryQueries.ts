@@ -2,39 +2,10 @@ import { computed, type Ref } from "vue";
 
 import type { CatalogScope } from "@/browseScope";
 import { api } from "@/api";
+import { catalogKey } from "@/catalogCache";
 import type { GeometryQueryFilters, GeometrySort } from "@/geometryQuery";
 
 import { usePaginatedQuery } from "./usePaginatedQuery";
-
-function geometryPageQueryKey(
-  filters: GeometryQueryFilters,
-  sort: GeometrySort,
-  pageSize: number,
-  offset: number,
-  scope?: string,
-) {
-  return ["geometries", { scope, filters, sort, offset, limit: pageSize }] as const;
-}
-
-function fetchGeometryPage(
-  filters: GeometryQueryFilters,
-  sort: GeometrySort,
-  pageSize: number,
-  offset: number,
-  signal: AbortSignal,
-  scope?: string,
-) {
-  return api.geometries(
-    {
-      ...filters,
-      scope,
-      ...sort,
-      limit: pageSize,
-      offset,
-    },
-    signal,
-  );
-}
 
 export function useGeometryQueries({
   projectId, topologyId, scope, offset, pageSize, sort, topologySmiles, advancedFilters, thermodynamicOnly, disabled,
@@ -65,13 +36,22 @@ export function useGeometryQueries({
     };
   });
   return usePaginatedQuery({
-    queryKey: computed(() => geometryPageQueryKey(activeFilters.value, sort.value, pageSize.value, offset.value, scope.value?.key)),
-    enabled: computed(() => !disabled.value && (scope.value !== null || projectId.value !== null)),
-    prefetchRadius: scope.value ? 0 : undefined,
+    enabled: () => !disabled.value && (scope.value !== null || projectId.value !== null),
+    prefetchRadius: () => scope.value ? 0 : undefined,
     offset,
-    fetchPage: (pageOffset, signal) =>
-      fetchGeometryPage(activeFilters.value, sort.value, pageSize.value, pageOffset, signal, scope.value?.scope),
-    queryKeyForOffset: (pageOffset) => geometryPageQueryKey(activeFilters.value, sort.value, pageSize.value, pageOffset, scope.value?.key),
+    pageOptions(pageOffset) {
+      const params = {
+        ...activeFilters.value,
+        ...sort.value,
+        scope: scope.value?.scope,
+        limit: pageSize.value,
+        offset: pageOffset,
+      };
+      return {
+        queryKey: catalogKey("geometries", projectId.value, scope.value, params),
+        queryFn: ({ signal }) => api.geometries(params, signal),
+      };
+    },
     staleTime: 30_000,
   });
 }

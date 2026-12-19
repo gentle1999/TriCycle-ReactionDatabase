@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { ui, currentLocale, useMessage } from "@/i18n";
 import { ArrowLeft, Download, FileText, LoaderCircle, RotateCcw, Save, Trash2 } from "@lucide/vue";
-import { useQuery } from "@tanstack/vue-query";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import { computed, ref, watch } from "vue";
 import { RouterLink, useRoute, useRouter } from "vue-router";
 
+import { invalidateCatalogs } from "@/catalogCache";
 import { clearArtifactDetails, useArtifactFrames, useArtifactPreview, useFrameDetail } from "@/composables/useEntityQueries";
 import { api, artifactDownloadUrl, downloadCalculationInfo } from "@/api";
 import ArtifactParseDiagnostics from "@/components/ArtifactParseDiagnostics.vue";
@@ -15,21 +16,21 @@ import ChemDoodleFrameMovie3D from "@/components/ChemDoodleFrameMovie3D.vue";
 import FrameDrawer from "@/components/FrameDrawer.vue";
 import { useProjectContext } from "@/composables/useProjectContext";
 import { formatBytes, formatProtocolLevel, labelFor, shortId, statusTone } from "@/format";
-import { queryClient } from "@/queryClient";
+import { useArtifactActions, type ArtifactOperation } from "@/composables/useArtifactActions";
 import { withoutAccessState } from "@/routeAccessState";
-import type { ArtifactSummary, Page } from "@/types";
 
 const route = useRoute();
 const router = useRouter();
 const projectContext = useProjectContext();
+const client = useQueryClient();
 const currentProjectId = projectContext.currentProjectId;
 const artifactId = computed(() => typeof route.params.artifactId === "string" ? route.params.artifactId : null);
 const navigationQuery = computed(() => withoutAccessState(route.query));
 const selectedFrameId = ref<string | null>(null);
 
 const artifactQuery = useQuery({
-  queryKey: computed(() => ["artifact-detail", { id: artifactId.value, projectId: currentProjectId.value }]),
-  queryFn: ({ signal }) => api.artifact(artifactId.value ?? "", { projectId: currentProjectId.value ?? undefined }, signal),
+  queryKey: computed(() => ["artifact-detail", { id: artifactId.value, projectId: currentProjectId.value }] as const),
+  queryFn: ({ signal, queryKey: [, key] }) => api.artifact(key.id!, { projectId: key.projectId! }, signal),
   enabled: computed(() => artifactId.value !== null && currentProjectId.value !== null),
   staleTime: 60_000,
   refetchInterval: 5_000,
@@ -37,9 +38,9 @@ const artifactQuery = useQuery({
 
 const artifact = computed(() => artifactQuery.data.value ?? null);
 const parseRevisionsQuery = useQuery({
-  queryKey: computed(() => ["artifact-detail-parse-revisions", { artifactId: artifactId.value, projectId: currentProjectId.value }]),
-  queryFn: ({ signal }) => api.parseRevisions({
-    artifactFileId: artifactId.value ?? "", projectId: currentProjectId.value ?? undefined,
+  queryKey: computed(() => ["artifact-detail-parse-revisions", { artifactId: artifactId.value, projectId: currentProjectId.value }] as const),
+  queryFn: ({ signal, queryKey: [, key] }) => api.parseRevisions({
+    artifactFileId: key.artifactId!, projectId: key.projectId!,
     newestFirst: true, includeProtocols: true, limit: 1,
   }, signal),
   enabled: computed(() => artifact.value !== null && currentProjectId.value !== null),
@@ -50,20 +51,10 @@ const latestParseRevision = computed(() => parseRevisionsQuery.data.value?.items
 const protocols = computed(() => latestParseRevision.value?.segment_protocols ?? []);
 const fileComments = computed(() => latestParseRevision.value?.comments?.items ?? []);
 const canManageNotes = computed(() => projectContext.can("artifact:manage"));
-const canDownloadArtifact = computed(() => Boolean(
-  artifact.value
-  && artifact.value.storage_status === "available"
-  && projectContext.can("artifact:download"),
-));
-const canReparseArtifact = computed(() => Boolean(
-  artifact.value
-  && artifact.value.artifact_kind === "calculation_output"
-  && artifact.value.storage_status === "available"
-  && !["pending", "processing"].includes(artifact.value.ingestion_status ?? "")
-  && projectContext.can("artifact:upload"),
-));
-const canDeleteArtifact = computed(() => projectContext.can("artifact:delete"));
-type ArtifactOperation = "delete" | "reparse";
+const { canDownload, canDelete, canReparse, saveNotes, runSingle } = useArtifactActions();
+const canDownloadArtifact = computed(() => !!artifact.value && canDownload(artifact.value));
+const canReparseArtifact = computed(() => !!artifact.value && canReparse(artifact.value));
+const canDeleteArtifact = computed(() => !!artifact.value && canDelete(artifact.value));
 const artifactOperation = ref<ArtifactOperation | null>(null);
 const operationError = ref("");
 const operationResult = useMessage("");
@@ -89,25 +80,10 @@ async function saveArtifactNotes(): Promise<void> {
   noteError.value = "";
   noteSaved.value = "";
   try {
-    const updated = await api.updateArtifactNotes(
-      artifact.value.id,
-      noteDraft.value.trim() || null,
-    );
-    noteDraft.value = updated.notes ?? "";
-    queryClient.setQueryData(
-      ["artifact-detail", { id: updated.id, projectId: currentProjectId.value }],
-      updated,
-    );
-    queryClient.setQueriesData<Page<ArtifactSummary>>(
-      { queryKey: ["catalog", "artifacts"] },
-      (page) => {
-        if (!page) return page;
-        const items = page.items.map((item) => item.id === updated.id ? updated : item);
-        return items.some((item, index) => item !== page.items[index])
-          ? { ...page, items }
-          : page;
-      },
-    );
+    const current = artifact.value;
+    const notes = await saveNotes(current, noteDraft.value);
+    if (artifact.value?.id !== current.id) return;
+    noteDraft.value = notes ?? "";
     noteSaved.value = () => ui("noteSaved");
   } catch (error) {
     noteError.value = () => error instanceof Error ? error.message : ui("couldNotSaveNote");
@@ -116,93 +92,25 @@ async function saveArtifactNotes(): Promise<void> {
   }
 }
 
-function operationErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : ui("operationFailed");
-}
+async function operate(operation: ArtifactOperation) {
+  const current = artifact.value;
+  if (!current || operationBusy.value) return;
+  if (operation === "delete" ? !canDelete(current) : !canReparse(current)) return;
+  if (!window.confirm(ui(operation === "delete" ? "confirmDelete" : "confirmReparse", current.original_filename))) return;
 
-function applyAcceptedReparse(item: { status?: string | null; ingestion_status?: string | null }): void {
-  if (!artifact.value) return;
-  const ingestionStatus: ArtifactSummary["ingestion_status"] =
-    item.status === "processing" || item.ingestion_status === "processing"
-      ? "processing"
-      : "pending";
-  const updated: ArtifactSummary = {
-    ...artifact.value,
-    ingestion_status: ingestionStatus,
-    latest_parse_at: null,
-    source_frame_count: null,
-    transition_state_frame_count: null,
-    running_time_seconds: null,
-    ingestion_error_code: null,
-    ingestion_error_message: null,
-  };
-  queryClient.setQueryData(
-    ["artifact-detail", { id: updated.id, projectId: currentProjectId.value }],
-    updated,
-  );
-  queryClient.setQueriesData<Page<ArtifactSummary>>(
-    { queryKey: ["catalog", "artifacts"] },
-    (page) => {
-      if (!page) return page;
-      const items = page.items.map((item) => item.id === updated.id ? updated : item);
-      return items.some((item, index) => item !== page.items[index]) ? { ...page, items } : page;
-    },
-  );
-  clearArtifactDetails([updated.id]);
-  queryClient.invalidateQueries({
-    queryKey: ["artifact-detail-parse-revisions", { artifactId: updated.id, projectId: currentProjectId.value }],
-  });
-  queryClient.invalidateQueries({
-    queryKey: ["catalog", "artifact-frames", { artifactId: updated.id, projectId: updated.project_id }],
-  });
-}
-
-async function reparseArtifact(): Promise<void> {
-  if (!artifact.value || !canReparseArtifact.value || operationBusy.value) return;
-  const currentArtifact = artifact.value;
-  const confirmed = window.confirm(
-    ui("confirmReparse", currentArtifact.original_filename),
-  );
-  if (!confirmed) return;
-
-  artifactOperation.value = "reparse";
+  artifactOperation.value = operation;
   operationError.value = "";
   operationResult.value = "";
   try {
-    const accepted = await api.reparseArtifact(currentArtifact.id);
-    applyAcceptedReparse(accepted.item);
-    operationResult.value = () => ui("queuedForReparsing", currentArtifact.original_filename);
+    await runSingle(current, operation);
+    if (artifactId.value !== current.id) return;
+    if (operation === "delete") {
+      await router.push({ name: "artifacts", query: navigationQuery.value });
+    } else {
+      operationResult.value = () => ui("queuedForReparsing", current.original_filename);
+    }
   } catch (error) {
-    operationError.value = operationErrorMessage(error);
-  } finally {
-    artifactOperation.value = null;
-  }
-}
-
-async function deleteArtifact(): Promise<void> {
-  if (!artifact.value || !canDeleteArtifact.value || operationBusy.value) return;
-  const currentArtifact = artifact.value;
-  const confirmed = window.confirm(
-    ui("confirmDelete", currentArtifact.original_filename),
-  );
-  if (!confirmed) return;
-
-  artifactOperation.value = "delete";
-  operationError.value = "";
-  operationResult.value = "";
-  try {
-    await api.deleteArtifact(currentArtifact.id);
-    clearArtifactDetails([currentArtifact.id]);
-    queryClient.removeQueries({ queryKey: ["artifact-detail", { id: currentArtifact.id }] });
-    queryClient.removeQueries({ queryKey: ["catalog", "artifact-preview", { id: currentArtifact.id }] });
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["catalog", "artifacts"] }),
-      queryClient.invalidateQueries({ queryKey: ["catalog", "totals"] }),
-      queryClient.invalidateQueries({ queryKey: ["catalog", "artifact-frames"] }),
-    ]);
-    await router.push({ name: "artifacts", query: navigationQuery.value });
-  } catch (error) {
-    operationError.value = operationErrorMessage(error);
+    operationError.value = error instanceof Error ? error.message : ui("operationFailed");
   } finally {
     artifactOperation.value = null;
   }
@@ -234,7 +142,8 @@ watch(
     if (id === previousId && !["pending", "processing"].includes(status ?? "")
       && (completedAt !== previousCompletedAt || ["pending", "processing"].includes(previousStatus ?? ""))) {
       selectedFrameId.value = null;
-      if (id) clearArtifactDetails([id]);
+      if (id) clearArtifactDetails(client, [id]);
+      if (ownerId.value) void invalidateCatalogs(client, [ownerId.value]);
       void framesQuery.refetch();
       void parseRevisionsQuery.refetch();
     }
@@ -281,7 +190,7 @@ const frameError = computed(() => frameQuery.error.value instanceof Error ? fram
           type="button"
           :disabled="operationBusy"
           :aria-label="ui('reparseFileLabel', artifact.original_filename)"
-          @click="reparseArtifact"
+          @click="operate('reparse')"
         >
           <LoaderCircle v-if="artifactOperation === 'reparse'" class="is-spinning" :size="15" aria-hidden="true" />
           <RotateCcw v-else :size="15" aria-hidden="true" />
@@ -293,7 +202,7 @@ const frameError = computed(() => frameQuery.error.value instanceof Error ? fram
           type="button"
           :disabled="operationBusy"
           :aria-label="ui('deleteFileLabel', artifact.original_filename)"
-          @click="deleteArtifact"
+          @click="operate('delete')"
         >
           <LoaderCircle v-if="artifactOperation === 'delete'" class="is-spinning" :size="15" aria-hidden="true" />
           <Trash2 v-else :size="15" aria-hidden="true" />

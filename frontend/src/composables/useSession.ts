@@ -1,4 +1,4 @@
-import { computed } from "vue";
+import { computed, inject, provide, type InjectionKey } from "vue";
 import { useQuery } from "@tanstack/vue-query";
 
 import { api } from "@/api";
@@ -14,7 +14,7 @@ export const sessionQuery = {
   staleTime: 60_000,
 };
 
-export function useSession() {
+function createSession() {
   const query = useQuery({
     ...sessionQuery,
     retry: (failureCount, error) => {
@@ -29,8 +29,10 @@ export function useSession() {
   const projects = computed(() => query.data.value?.projects ?? []);
   const isAuthenticated = computed(() => user.value !== null);
 
+  const accessByProject = computed(() => new Map(projects.value.map(project => [project.project_id, project])));
+
   function projectAccess(projectId: string) {
-    return projects.value.find((project) => project.project_id === projectId) ?? null;
+    return accessByProject.value.get(projectId) ?? null;
   }
 
   function can(projectId: string | null, permission: string): boolean {
@@ -52,3 +54,18 @@ export function useSession() {
 }
 
 export { SESSION_KEY };
+export type Session = ReturnType<typeof createSession>;
+const sessionKey: InjectionKey<Session> = Symbol("session");
+
+// The shell owns the single query observer and its outage recovery timer.
+export function provideSession(): Session {
+  const session = createSession();
+  provide(sessionKey, session);
+  return session;
+}
+
+export function useSession(): Session {
+  const session = inject(sessionKey);
+  if (!session) throw new Error("useSession requires provideSession in the application shell");
+  return session;
+}

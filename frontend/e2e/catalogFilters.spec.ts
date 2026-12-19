@@ -395,3 +395,33 @@ test("topology reaction and geometry cards have independent page sizes and separ
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   }
 });
+
+test("applying during validation reuses the request and closing discards its result", async ({ page }) => {
+  const requests = await mockSearch(page);
+  const url = "**/api/chemistry/reactions/validate";
+  let count = 0;
+  let release!: () => void;
+  const delayed = new Promise<void>(resolve => { release = resolve; });
+  await page.route(url, async route => {
+    count++;
+    await delayed;
+    await route.fulfill({ json: { valid: true } });
+  });
+
+  await page.goto("/reactions?scope=all");
+  const opener = page.getByRole("button", { name: "高级查询", exact: true });
+  await opener.click();
+  const dialog = page.getByRole("dialog", { name: "高级查询" });
+  await expect(dialog.getByLabel("反应高级查询逻辑运算")).toBeFocused();
+  await dialog.locator(".reaction-editor-field .topology-smiles-input input").fill("C=C>>CC");
+  await expect.poll(() => count).toBe(1);
+  await dialog.getByRole("button", { name: "应用高级查询" }).click();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(opener).toBeFocused();
+  release();
+  await page.unrouteAll({ behavior: "wait" });
+  expect(count).toBe(1);
+  expect(requests.every(body => !body.filter_expression)).toBe(true);
+  await expect(page).not.toHaveURL(/filter=/);
+});

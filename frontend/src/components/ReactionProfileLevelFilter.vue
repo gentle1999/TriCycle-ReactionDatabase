@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/vue-query";
 import { computed } from "vue";
 
 import { api } from "@/api";
+import { catalogKey } from "@/catalogCache";
 import type { CatalogScope } from "@/browseScope";
 import { ui } from "@/i18n";
 
@@ -13,8 +14,8 @@ const props = defineProps<{
 }>();
 const emit = defineEmits<{ change: [level: string | undefined] }>();
 const levels = useQuery({
-  queryKey: computed(() => ["reaction-profile-levels", props.scope?.key ?? props.projectId]),
-  queryFn: ({ signal }) => api.reactionProfileLevels(props.projectId, props.scope?.scope, signal),
+  queryKey: computed(() => catalogKey("levels", props.projectId, props.scope)),
+  queryFn: ({ signal, queryKey: [, , target] }) => api.reactionProfileLevels(target.projectId, target.scope, signal),
   enabled: computed(() => Boolean(props.scope || props.projectId)),
   staleTime: 60_000,
 });

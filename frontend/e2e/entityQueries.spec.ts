@@ -1,6 +1,6 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
-test("reuses frame and geometry details across drawers and standalone pages", async ({ page }) => {
+async function mockFrameDetails(page: Page) {
   const project = "00000000-0000-7000-8000-000000000301";
   const geometry = "00000000-0000-7000-8000-000000000302";
   const frame = {
@@ -37,6 +37,35 @@ test("reuses frame and geometry details across drawers and standalone pages", as
     return route.fulfill({ status: 404 });
   });
 
+  return {
+    project, geometry,
+    get geometryRequests() { return geometryRequests; },
+    get frameRequests() { return frameRequests; },
+  };
+}
+
+test("Escape closes the nested frame first and restores focus and scrolling in order", async ({ page }) => {
+  const { project, geometry } = await mockFrameDetails(page);
+  await page.goto(`/geometries?project_id=${project}&preview_geometry=${geometry}`);
+  const geometryDrawer = page.locator(".geometry-detail-drawer");
+  const frameButton = geometryDrawer.locator(".frame-list-row");
+  await frameButton.click();
+  await expect(page.locator(".detail-drawer")).toHaveCount(2);
+  await expect(page.locator("body")).toHaveClass(/drawer-open/);
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".detail-drawer")).toHaveCount(1);
+  await expect(frameButton).toBeFocused();
+  await expect(page.locator("body")).toHaveClass(/drawer-open/);
+  await expect(page).toHaveURL(/preview_geometry=/);
+  await page.keyboard.press("Escape");
+  await expect(geometryDrawer).toHaveCount(0);
+  await expect(page.locator("body")).not.toHaveClass(/drawer-open/);
+  await expect(page).not.toHaveURL(/preview_geometry=/);
+});
+
+test("reuses frame and geometry details across drawers and standalone pages", async ({ page }) => {
+  const data = await mockFrameDetails(page);
+  const { project, geometry } = data;
   await page.setViewportSize({ width: 1920, height: 960 });
   await page.goto(`/geometries/${geometry}?project_id=${project}`);
   await expect(page.getByRole("main")).toHaveCSS("width", "1800px");
@@ -50,8 +79,8 @@ test("reuses frame and geometry details across drawers and standalone pages", as
   await expect(detail.locator(".drawer-metrics")).not.toContainText("负频数");
   await detail.getByRole("link", { name: "查看几何构象" }).click();
   await expect(page.locator(".geometry-detail-page-content")).toBeVisible();
-  expect(frameRequests).toBe(1);
-  expect(geometryRequests).toBe(1);
+  expect(data.frameRequests).toBe(1);
+  expect(data.geometryRequests).toBe(1);
 });
 
 test("reuses artifact data across pages and refreshes frames on reparse", async ({ page }) => {

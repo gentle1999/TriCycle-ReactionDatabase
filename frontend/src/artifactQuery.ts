@@ -1,11 +1,7 @@
 import { ui } from "@/i18n";
-export type ArtifactQueryField =
-  | "artifact_id"
-  | "content_sha256"
-  | "original_filename_contains"
-  | "artifact_kind"
-  | "storage_status"
-  | "ingestion_status";
+import type { ArtifactQueryField } from "./artifactFilters";
+
+export { emptyArtifactFilters, type ArtifactFilterValues, type ArtifactQueryField } from "./artifactFilters";
 
 export const ARTIFACT_SORT_FIELDS = [
   "latest_parse_at", "created_at", "original_filename", "size_bytes",
@@ -17,15 +13,6 @@ export type ArtifactSortBy = typeof ARTIFACT_SORT_FIELDS[number];
 export interface ArtifactSort {
   sortBy: ArtifactSortBy;
   sortDirection: "asc" | "desc";
-}
-
-export interface ArtifactFilterValues {
-  artifactId: string | null;
-  contentSha256: string | null;
-  originalFilenameContains: string | null;
-  artifactKind: string | null;
-  storageStatus: string | null;
-  ingestionStatus: string | null;
 }
 
 export interface ArtifactQueryCondition {
@@ -75,14 +62,3 @@ export const ingestionStatusOptions = [
   { value: "pending", get label() { return ui("waitingToParse"); } },
   { value: "failed", get label() { return ui("failed"); } },
 ] as const;
-
-export function emptyArtifactFilters(): ArtifactFilterValues {
-  return {
-    artifactId: null,
-    contentSha256: null,
-    originalFilenameContains: null,
-    artifactKind: null,
-    storageStatus: null,
-    ingestionStatus: null,
-  };
-}

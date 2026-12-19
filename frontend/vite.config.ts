@@ -103,7 +103,11 @@ export default defineConfig(({ mode }) => {
         "@": fileURLToPath(new URL("./src", import.meta.url)),
       },
     },
-    build: { sourcemap: true },
+    build: {
+      sourcemap: true,
+      // Merge tiny shared icon and control modules without eagerly loading whole views.
+      rollupOptions: { output: { experimentalMinChunkSize: 6 * 1024 } },
+    },
     server: {
       host: "0.0.0.0",
       port: 5173,

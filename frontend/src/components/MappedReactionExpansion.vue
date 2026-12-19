@@ -224,16 +224,6 @@ function mappedParticipantRole(logicalParticipantId: string, side: string): stri
   return logicalParticipantsById.value.get(logicalParticipantId)?.role ?? side;
 }
 
-function previousGeometryPage(): void {
-  geometryPageOffset.value = Math.max(0, geometryPageOffset.value - GEOMETRY_PAGE_LIMIT);
-}
-
-function nextGeometryPage(): void {
-  if (geometryPageOffset.value + GEOMETRY_PAGE_LIMIT < selectedGeometryTotal.value) {
-    geometryPageOffset.value += GEOMETRY_PAGE_LIMIT;
-  }
-}
-
 function jumpGeometryPage(offset: number): void {
   const maxOffset = selectedGeometryTotal.value > 0
     ? Math.floor((selectedGeometryTotal.value - 1) / GEOMETRY_PAGE_LIMIT) * GEOMETRY_PAGE_LIMIT
@@ -321,7 +311,7 @@ watch(selectedGeometryTotal, (total) => {
               <div class="geometry-grid"><article v-for="geometry in row.geometries" :key="geometry.id" class="geometry-item"><header><div><strong>{{ geometry.participant_role ? labelFor(geometry.participant_role) : geometry.component_key }}</strong><span>{{ ui('coordinates', geometry.coordinate_index + 1) }}</span></div><span v-if="geometry.is_primary" class="primary-tag">{{ ui('primaryGeometry') }}</span><RouterLink class="geometry-direct-link" :to="{ name: 'geometry-detail', params: { geometryId: geometry.geometry_id }, query: navigationQuery }" :title="ui('viewGeometry')" :aria-label="ui('viewGeometryLabel', geometry.geometry_id)"><ArrowUpRight :size="15" aria-hidden="true" /></RouterLink></header><ChemDoodleGeometry3D :geometry-id="geometry.geometry_id" :project-id="projectId ?? undefined" :label="geometry.canonical_isomeric_smiles ?? undefined" :height="220" /><code class="smiles-line">{{ geometry.canonical_isomeric_smiles ?? ui('smilesUnavailable') }}</code><dl class="property-grid"><div><dt>{{ ui('electronicStructureLevel') }}</dt><dd :title="formatProtocolLevel(geometry.energy_view.electronic_level)">{{ formatProtocolLevel(geometry.energy_view.electronic_level) }}</dd></div><div><dt>{{ ui('thermochemistryLevel') }}</dt><dd :title="formatProtocolLevel(geometry.energy_view.thermochemistry_level)">{{ formatProtocolLevel(geometry.energy_view.thermochemistry_level) }}</dd></div><div><dt>{{ ui('electronicEnergyEh') }}</dt><dd>{{ formatReactionNumber(geometry.energy_view.electronic_energy_hartree) }}</dd></div><div><dt>Gibbs / Eh</dt><dd>{{ formatReactionNumber(geometry.energy_view.gibbs_free_energy_hartree) }}</dd></div><div><dt>{{ ui('entropyCalMolK') }}</dt><dd>{{ formatReactionNumber(geometry.energy_view.entropy_cal_mol_k) }}</dd></div></dl><div class="frame-links"><div v-for="calculation in geometry.calculations" :key="calculation.id" class="frame-link-item"><button type="button" @click="emit('openFrame', calculation.id)"><span>{{ labelFor(calculation.frame_role) }}</span><code>{{ formatReactionNumber(calculation.selected_energy_hartree) }}</code><code class="frame-link-level" :title="ui('calculationLevel', formatProtocolLevel(calculation.protocol_level))">{{ formatProtocolLevel(calculation.protocol_level) }}</code><code class="frame-link-runtime" :title="ui('frameRuntime', formatDurationSeconds(calculation.running_time_seconds))">{{ formatDurationSeconds(calculation.running_time_seconds) }}</code><ChevronRight :size="15" aria-hidden="true" /></button><RouterLink :to="{ name: 'calculation-detail', params: { frameId: calculation.id }, query: navigationQuery }" :title="ui('openOnASeparatePage')" :aria-label="ui('openFrameById', calculation.id)"><ArrowUpRight :size="15" aria-hidden="true" /></RouterLink></div></div></article></div>
             </section>
           </div>
-          <PaginationControls class="mapped-geometry-pagination" :page="selectedGeometryPage" :label="ui('nodeGeometryPages')" @previous="previousGeometryPage" @next="nextGeometryPage" @jump="jumpGeometryPage" />
+          <PaginationControls class="mapped-geometry-pagination" :page="selectedGeometryPage" :label="ui('nodeGeometryPages')" @jump="jumpGeometryPage" />
         </section>
       </template>
     </section>

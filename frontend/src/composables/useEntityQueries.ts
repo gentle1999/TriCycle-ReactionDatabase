@@ -1,8 +1,7 @@
-import { useQuery } from "@tanstack/vue-query";
+import { useQuery, type QueryClient } from "@tanstack/vue-query";
 import { computed, type Ref } from "vue";
 
 import { api } from "@/api";
-import { queryClient } from "@/queryClient";
 import type { CalculationFrameSummary, GeometryDetail, Page } from "@/types";
 
 type EntityId = Readonly<Ref<string | null | undefined>>;
@@ -45,7 +44,7 @@ export function useArtifactFrames(projectId: EntityId, artifactId: EntityId) {
 }
 
 // A reparse can replace frame IDs and their geometry associations.
-export function clearArtifactDetails(artifactIds: string[]) {
+export function clearArtifactDetails(queryClient: QueryClient, artifactIds: string[]) {
   const ids = new Set(artifactIds);
   queryClient.removeQueries({
     queryKey: ["catalog", "frame"],

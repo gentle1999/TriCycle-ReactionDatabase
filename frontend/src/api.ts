@@ -2,7 +2,6 @@ import { scopeOrganization } from "@/browseScope";
 import type {
   ArtifactPreview,
   WorkspaceSource,
-  ArtifactBatchUploadAccepted,
   ArtifactSummary,
   CalculationFrameDetail,
   CalculationFrameSummary,
@@ -21,7 +20,6 @@ import type {
   MolecularTopologyDetail,
   TopologyCatalogItem,
   Page,
-  ArtifactUploadResult,
   ArtifactUploadAccepted,
   AuditEventView,
   ReactionEnergyProfile,
@@ -35,12 +33,7 @@ import type {
   TransitionStateInferenceSummary,
   SessionView,
   UserPage,
-  UploadBatch,
-  UploadBatchCreate,
-  UploadBatchItem,
-  UploadBatchItemPage,
   UploadBatchPage,
-  UploadBatchStatus,
   UnitsTsDatasetExportCreated,
   UnitsTsDatasetExportStatus,
 } from "./types";
@@ -50,187 +43,14 @@ import {
   type ReactionQueryFilters,
   type ReactionSort,
 } from "./reactionQuery";
-import type { ArtifactSort } from "./artifactQuery";
+import type { ArtifactFilterValues, ArtifactSort } from "./artifactQuery";
 
-const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
-const csrfCookieName = import.meta.env.VITE_CSRF_COOKIE_NAME?.trim() || "example_csrf";
-const csrfHeaderName = import.meta.env.VITE_CSRF_HEADER_NAME?.trim() || "x-csrf-token";
+import { apiUrl, checkResponse, request, requestCsv, requestEmpty, requestJson, requestMutation } from "./client/http";
+import { submitArtifactBatchDownload } from "./client/downloads";
+import { uploadApi } from "./client/uploads";
 
-export class ApiError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-    readonly retryAfterSeconds: number | null = null,
-  ) {
-    super(`${status} ${message}`);
-    this.name = "ApiError";
-  }
-}
-
-function retryAfterSeconds(value: string | null): number | null {
-  if (!value) return null;
-  const seconds = Number(value);
-  return Number.isFinite(seconds) && seconds >= 0 ? seconds : null;
-}
-
-export function apiUrl(path: string): string {
-  return `${apiBaseUrl}${path}`;
-}
-
-function csrfHeaders(): Record<string, string> {
-  const cookiePrefix = `${csrfCookieName}=`;
-  const token = document.cookie
-    .split("; ")
-    .find((item) => item.startsWith(cookiePrefix))
-    ?.slice(cookiePrefix.length);
-  return token ? { [csrfHeaderName]: decodeURIComponent(token) } : {};
-}
-
-type CalculationExportOptions = {
-  projectId?: string;
-  organizationId?: string;
-} & (
-  | { dataset: "files" | "frames"; selection: "scope" }
-  | { dataset: "files" | "frames"; selection: "files"; ids: string[] }
-  | { dataset: "frames"; selection: "frames"; ids: string[] }
-);
-
-// A native attachment response streams directly to disk, including for large projects.
-export function downloadCalculationInfo(options: CalculationExportOptions): void {
-  if (options.selection !== "scope" && !options.ids.length) return;
-  const form = document.createElement("form");
-  form.method = "post";
-  form.action = apiUrl("/api/workspace/calculations.jsonl");
-  form.hidden = true;
-  function add(name: string, value: string) {
-    const input = document.createElement("input");
-    input.type = "hidden";
-    input.name = name;
-    input.value = value;
-    form.append(input);
-  }
-  for (const [name, value] of Object.entries(csrfHeaders())) add(name, value);
-  add("dataset", options.dataset);
-  add("selection", options.selection);
-  if (options.projectId) add("project_id", options.projectId);
-  if (options.organizationId) add("organization_id", options.organizationId);
-  if (options.selection !== "scope") {
-    for (const id of new Set(options.ids)) add("record_ids", id);
-  }
-  document.body.append(form);
-  try {
-    form.submit();
-  } finally {
-    form.remove();
-  }
-}
-
-export type ArtifactBatchDownloadPhase = "preparing" | "downloading" | "complete";
-
-export interface ArtifactBatchDownloadProgress {
-  phase: ArtifactBatchDownloadPhase;
-  receivedBytes: number;
-  totalBytes: number | null;
-}
-
-function archiveFilename(response: Response): string {
-  const disposition = response.headers.get("content-disposition") ?? "";
-  const encodedFilename = disposition.match(/filename\*=(?:UTF-8'')?([^;]+)/i)?.[1];
-  if (encodedFilename) {
-    try {
-      return decodeURIComponent(encodedFilename.trim().replace(/^"|"$/g, ""));
-    } catch {
-      // Fall through to the plain filename when the header is malformed.
-    }
-  }
-  const plainFilename = disposition.match(/filename="([^"]+)"|filename=([^;]+)/i);
-  return plainFilename?.[1] ?? plainFilename?.[2]?.trim() ?? "artifacts.zip";
-}
-
-function triggerBlobDownload(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  link.download = filename;
-  link.rel = "noopener";
-  document.body.append(link);
-  link.click();
-  link.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 0);
-}
-
-export async function submitArtifactBatchDownload(
-  ids: string[],
-  projectId: string,
-  onProgress?: (progress: ArtifactBatchDownloadProgress) => void,
-): Promise<void> {
-  onProgress?.({ phase: "preparing", receivedBytes: 0, totalBytes: null });
-
-  const body = new URLSearchParams();
-  for (const id of ids) body.append("artifact_ids", id);
-  const response = await fetch(
-    apiUrl(
-      `/api/artifacts/batch-download/form?project_id=${encodeURIComponent(projectId)}`,
-    ),
-    {
-      method: "POST",
-      headers: {
-        accept: "application/zip",
-        "content-type": "application/x-www-form-urlencoded",
-        ...csrfHeaders(),
-      },
-      body,
-      credentials: "include",
-    },
-  );
-
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const payload = (await response.json()) as { detail?: string };
-      detail = payload.detail ?? detail;
-    } catch {
-      // Preserve the HTTP status when the server did not return JSON.
-    }
-    throw new ApiError(response.status, detail);
-  }
-
-  const contentLength = response.headers.get("content-length");
-  const parsedTotalBytes = contentLength === null ? Number.NaN : Number(contentLength);
-  const totalBytes = Number.isFinite(parsedTotalBytes) && parsedTotalBytes >= 0
-    ? parsedTotalBytes
-    : null;
-  onProgress?.({ phase: "downloading", receivedBytes: 0, totalBytes });
-
-  const chunks: BlobPart[] = [];
-  let receivedBytes = 0;
-  if (response.body) {
-    const reader = response.body.getReader();
-    while (true) {
-      const result = await reader.read();
-      if (result.done) break;
-      if (!result.value) continue;
-      chunks.push(result.value);
-      receivedBytes += result.value.byteLength;
-      onProgress?.({ phase: "downloading", receivedBytes, totalBytes });
-    }
-  } else {
-    const blob = await response.blob();
-    chunks.push(blob);
-    receivedBytes = blob.size;
-    onProgress?.({ phase: "downloading", receivedBytes, totalBytes: totalBytes ?? blob.size });
-  }
-
-  triggerBlobDownload(
-    new Blob(chunks, { type: response.headers.get("content-type") ?? "application/zip" }),
-    archiveFilename(response),
-  );
-  onProgress?.({
-    phase: "complete",
-    receivedBytes,
-    totalBytes: totalBytes ?? receivedBytes,
-  });
-}
+export { apiUrl, ApiError } from "./client/http";
+export * from "./client/downloads";
 
 export interface ChemistryRepresentation {
   smiles: string;
@@ -251,84 +71,6 @@ export interface ChemistryValidationResult {
   error: string | null;
 }
 
-async function request<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(apiUrl(path), {
-    headers: { accept: "application/json" },
-    credentials: "include",
-    signal,
-  });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const body = (await response.json()) as { detail?: string };
-      detail = body.detail ?? detail;
-    } catch {
-      // A non-JSON error still carries a useful HTTP status.
-    }
-    throw new ApiError(response.status, detail);
-  }
-  return (await response.json()) as T;
-}
-
-async function requestJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(apiUrl(path), {
-    method: "POST",
-    headers: {
-      accept: "application/json",
-      "content-type": "application/json",
-      ...csrfHeaders(),
-    },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const payload = (await response.json()) as { detail?: string };
-      detail = payload.detail ?? detail;
-    } catch {
-      // A non-JSON error still carries a useful HTTP status.
-    }
-    throw new ApiError(response.status, detail);
-  }
-  return (await response.json()) as T;
-}
-
-async function requestBlob(
-  path: string,
-  body: unknown,
-  accept: string,
-  signal?: AbortSignal,
-): Promise<Blob> {
-  const response = await fetch(apiUrl(path), {
-    method: "POST",
-    headers: {
-      accept,
-      "content-type": "application/json",
-      ...csrfHeaders(),
-    },
-    body: JSON.stringify(body),
-    credentials: "include",
-    signal,
-  });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const payload = (await response.json()) as { detail?: string };
-      detail = payload.detail ?? detail;
-    } catch {
-      // Preserve the HTTP status when the server did not return JSON.
-    }
-    throw new ApiError(response.status, detail);
-  }
-  return response.blob();
-}
-
-async function requestBlobJson(path: string, body: unknown, signal?: AbortSignal): Promise<Blob> {
-  return requestBlob(path, body, "text/csv", signal);
-}
-
 function reactionAnalyticsPayload(options: ReactionQueryFilters): Record<string, unknown> {
   const filterExpression = reactionFilterExpression(options);
   return {
@@ -340,238 +82,20 @@ function reactionAnalyticsPayload(options: ReactionQueryFilters): Record<string,
   };
 }
 
-async function requestMutation<T>(
-  path: string,
-  method: "POST" | "PATCH" | "DELETE",
-  body?: unknown,
-  signal?: AbortSignal,
-): Promise<T | undefined> {
-  const response = await fetch(apiUrl(path), {
-    method,
-    headers: body === undefined
-      ? { accept: "application/json", ...csrfHeaders() }
-      : {
-        accept: "application/json",
-        "content-type": "application/json",
-        ...csrfHeaders(),
-      },
-    ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-    credentials: "include",
-    signal,
-  });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const payload = (await response.json()) as { detail?: string };
-      detail = payload.detail ?? detail;
-    } catch {
-      // Preserve the HTTP status when the server did not return JSON.
-    }
-    throw new ApiError(response.status, detail);
-  }
-  if (response.status === 204) return undefined;
-  return (await response.json()) as T;
-}
-
 async function requestCurrentUser(signal?: AbortSignal): Promise<CurrentUser | null> {
   const response = await fetch(apiUrl("/api/auth/me"), {
     headers: { accept: "application/json" },
     credentials: "include",
     signal,
   });
-  if (response.status === 401) return null;
-  if (!response.ok) throw new ApiError(response.status, response.statusText);
+  if (response.status === 401) {
+    // Guest sessions are expected. Drain the small authentication challenge
+    // so browsers can finish the request before public queries start.
+    await response.text();
+    return null;
+  }
+  await checkResponse(response);
   return (await response.json()) as CurrentUser;
-}
-
-async function uploadArtifact(
-  file: File,
-  projectId: string,
-  artifactKind: ArtifactUploadResult["artifact_kind"],
-  signal?: AbortSignal,
-): Promise<ArtifactUploadAccepted> {
-  const form = new FormData();
-  form.set("project_id", projectId);
-  form.set("file", file);
-  form.set("artifact_kind", artifactKind);
-  const response = await fetch(apiUrl("/api/artifacts"), {
-    method: "POST",
-    headers: csrfHeaders(),
-    body: form,
-    credentials: "include",
-    signal,
-  });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const body = (await response.json()) as { detail?: string };
-      detail = body.detail ?? detail;
-    } catch {
-      // Preserve the HTTP status when the server did not return JSON.
-    }
-    throw new ApiError(response.status, detail);
-  }
-  return (await response.json()) as ArtifactUploadAccepted;
-}
-
-async function uploadArtifacts(
-  files: File[],
-  projectId: string,
-  artifactKind: ArtifactUploadResult["artifact_kind"],
-  signal?: AbortSignal,
-): Promise<ArtifactBatchUploadAccepted> {
-  const form = new FormData();
-  form.set("project_id", projectId);
-  for (const file of files) form.append("files", file);
-  form.set("artifact_kind", artifactKind);
-  const response = await fetch(apiUrl("/api/artifacts/batch"), {
-    method: "POST",
-    headers: csrfHeaders(),
-    body: form,
-    credentials: "include",
-    signal,
-  });
-  if (!response.ok) throw new ApiError(response.status, response.statusText);
-  return (await response.json()) as ArtifactBatchUploadAccepted;
-}
-
-function uploadBatchFile(
-  batchId: string,
-  clientFileId: string,
-  file: File,
-  onProgress: (loaded: number, total: number) => void,
-  signal?: AbortSignal,
-): Promise<UploadBatchItem> {
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    const abort = () => request.abort();
-    request.open(
-      "POST",
-      apiUrl(`/api/upload-batches/${encodeURIComponent(batchId)}/files/${encodeURIComponent(clientFileId)}`),
-    );
-    request.withCredentials = true;
-    request.setRequestHeader("accept", "application/json");
-    for (const [name, value] of Object.entries(csrfHeaders())) request.setRequestHeader(name, value);
-    request.upload.addEventListener("progress", (event) => {
-      onProgress(event.loaded, event.lengthComputable ? event.total : file.size);
-    });
-    request.addEventListener("load", () => {
-      signal?.removeEventListener("abort", abort);
-      let body: { detail?: string } | UploadBatchItem | null = null;
-      try {
-        body = JSON.parse(request.responseText) as { detail?: string } | UploadBatchItem;
-      } catch {
-        // Preserve status text when an upstream proxy does not return JSON.
-      }
-      if (request.status < 200 || request.status >= 300) {
-        const detail = body && "detail" in body ? body.detail : request.statusText;
-        reject(new ApiError(
-          request.status,
-          detail || "upload failed",
-          retryAfterSeconds(request.getResponseHeader("retry-after")),
-        ));
-        return;
-      }
-      resolve(body as UploadBatchItem);
-    });
-    request.addEventListener("error", () => {
-      signal?.removeEventListener("abort", abort);
-      reject(new ApiError(request.status || 0, request.statusText || "network error"));
-    });
-    request.addEventListener("abort", () => {
-      signal?.removeEventListener("abort", abort);
-      reject(new DOMException("Upload aborted", "AbortError"));
-    });
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) {
-      abort();
-      return;
-    }
-    const form = new FormData();
-    form.set("file", file, file.name);
-    request.send(form);
-  });
-}
-
-function uploadBatchFiles(
-  batchId: string,
-  inputs: Array<{ clientFileId: string; file: File }>,
-  onProgress: (loaded: number, total: number) => void,
-  signal?: AbortSignal,
-): Promise<UploadBatchItem[]> {
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    const abort = () => request.abort();
-    request.open("POST", apiUrl(`/api/upload-batches/${encodeURIComponent(batchId)}/files`));
-    request.withCredentials = true;
-    request.setRequestHeader("accept", "application/json");
-    for (const [name, value] of Object.entries(csrfHeaders())) request.setRequestHeader(name, value);
-    request.upload.addEventListener("progress", (event) => {
-      onProgress(
-        event.loaded,
-        event.lengthComputable
-          ? event.total
-          : inputs.reduce((total, input) => total + input.file.size, 0),
-      );
-    });
-    request.addEventListener("load", () => {
-      signal?.removeEventListener("abort", abort);
-      let body: { detail?: string } | UploadBatchItem[] | null = null;
-      try {
-        body = JSON.parse(request.responseText) as { detail?: string } | UploadBatchItem[];
-      } catch {
-        // Preserve status text when an upstream proxy does not return JSON.
-      }
-      if (request.status < 200 || request.status >= 300) {
-        const detail = body && !Array.isArray(body) ? body.detail : request.statusText;
-        reject(new ApiError(
-          request.status,
-          detail || "upload failed",
-          retryAfterSeconds(request.getResponseHeader("retry-after")),
-        ));
-        return;
-      }
-      resolve(body as UploadBatchItem[]);
-    });
-    request.addEventListener("error", () => {
-      signal?.removeEventListener("abort", abort);
-      reject(new ApiError(request.status || 0, request.statusText || "network error"));
-    });
-    request.addEventListener("abort", () => {
-      signal?.removeEventListener("abort", abort);
-      reject(new DOMException("Upload aborted", "AbortError"));
-    });
-    signal?.addEventListener("abort", abort, { once: true });
-    if (signal?.aborted) {
-      abort();
-      return;
-    }
-    const form = new FormData();
-    for (const input of inputs) {
-      form.append("client_file_ids", input.clientFileId);
-      form.append("files", input.file, input.file.name);
-    }
-    request.send(form);
-  });
-}
-
-async function deleteArtifact(id: string, signal?: AbortSignal): Promise<void> {
-  const response = await fetch(apiUrl(`/api/artifacts/${encodeURIComponent(id)}`), {
-    method: "DELETE",
-    headers: { accept: "application/json", ...csrfHeaders() },
-    credentials: "include",
-    signal,
-  });
-  if (!response.ok) {
-    let detail = response.statusText;
-    try {
-      const body = (await response.json()) as { detail?: string };
-      detail = body.detail ?? detail;
-    } catch {
-      // Preserve the HTTP status when the server did not return JSON.
-    }
-    throw new ApiError(response.status, detail);
-  }
 }
 
 function workspaceUrl(resource: string, scope: string, params = new URLSearchParams()) {
@@ -612,7 +136,7 @@ export const api = {
   workspaceStatistics: (options: ReactionQueryFilters, organizationId?: string, signal?: AbortSignal) =>
     requestJson<MappedReactionThermodynamicStatistics>("/api/workspace/statistics", workspaceAnalyticsPayload(options, organizationId), signal),
   workspaceExport: (options: ReactionQueryFilters, organizationId?: string, signal?: AbortSignal) =>
-    requestBlobJson("/api/workspace/export.csv", workspaceAnalyticsPayload(options, organizationId), signal),
+    requestCsv("/api/workspace/export.csv", workspaceAnalyticsPayload(options, organizationId), signal),
   health: (signal?: AbortSignal) => request<HealthStatus>("/health/ready", signal),
   convertChemistryRepresentation: (
     body: { smiles?: string; molfile?: string },
@@ -635,14 +159,14 @@ export const api = {
       credentials: "include",
       headers: { Authorization: "Bearer " + token.trim() },
     });
-    if (!response.ok) throw new ApiError(response.status, response.statusText);
+    await checkResponse(response);
   },
   organizations: (signal?: AbortSignal) => request<OrganizationAccessView[]>("/api/organizations", signal),
   createOrganization: (body: { slug: string; name: string }, signal?: AbortSignal) =>
     requestMutation<OrganizationAccessView>("/api/organizations", "POST", body, signal),
   loginUrl: (returnTo = "/reactions") => apiUrl(`/api/auth/login?return_to=${encodeURIComponent(returnTo)}`),
   logoutUrl: (returnTo = "/") => apiUrl(`/api/auth/logout?return_to=${encodeURIComponent(returnTo)}`),
-  logout: (signal?: AbortSignal) => requestMutation<void>("/api/auth/logout", "POST", undefined, signal),
+  logout: (signal?: AbortSignal) => requestEmpty("/api/auth/logout", "POST", signal),
   updateProfile: (body: { display_name: string }, signal?: AbortSignal) =>
     requestMutation<CurrentUser>("/api/auth/me", "PATCH", body, signal),
   sessions: (signal?: AbortSignal) => request<SessionView[]>("/api/auth/sessions", signal),
@@ -650,10 +174,10 @@ export const api = {
   createMcpToken: (body: { name: string }, signal?: AbortSignal) =>
     requestMutation<McpAccessTokenCreateResult>("/api/auth/mcp-tokens", "POST", body, signal),
   revokeMcpToken: (id: string, signal?: AbortSignal) =>
-    requestMutation<void>(`/api/auth/mcp-tokens/${encodeURIComponent(id)}`, "DELETE", undefined, signal),
+    requestEmpty(`/api/auth/mcp-tokens/${encodeURIComponent(id)}`, "DELETE", signal),
   revokeSession: (id: string, signal?: AbortSignal) =>
-    requestMutation<void>(`/api/auth/sessions/${encodeURIComponent(id)}`, "DELETE", undefined, signal),
-  revokeAllSessions: (signal?: AbortSignal) => requestMutation<void>("/api/auth/sessions/revoke-all", "POST", undefined, signal),
+    requestEmpty(`/api/auth/sessions/${encodeURIComponent(id)}`, "DELETE", signal),
+  revokeAllSessions: (signal?: AbortSignal) => requestEmpty("/api/auth/sessions/revoke-all", "POST", signal),
   accountAudit: (options: { limit?: number; offset?: number } = {}, signal?: AbortSignal) =>
     request<AuditEventView[]>(`/api/auth/audit?limit=${options.limit ?? 50}&offset=${options.offset ?? 0}`, signal),
   users: (options: { projectId?: string; query?: string; limit?: number; offset?: number } = {}, signal?: AbortSignal) =>
@@ -681,10 +205,9 @@ export const api = {
       signal,
     ),
   removeProjectMember: (projectId: string, userId: string, signal?: AbortSignal) =>
-    requestMutation<void>(
+    requestEmpty(
       `/api/projects/${encodeURIComponent(projectId)}/members/${encodeURIComponent(userId)}`,
       "DELETE",
-      undefined,
       signal,
     ),
   projectInvitations: (id: string, signal?: AbortSignal) =>
@@ -697,10 +220,9 @@ export const api = {
       signal,
     ),
   revokeProjectInvitation: (projectId: string, invitationId: string, signal?: AbortSignal) =>
-    requestMutation<void>(
+    requestEmpty(
       `/api/projects/${encodeURIComponent(projectId)}/invitations/${encodeURIComponent(invitationId)}`,
       "DELETE",
-      undefined,
       signal,
     ),
   resendProjectInvitation: (projectId: string, invitationId: string, signal?: AbortSignal) =>
@@ -802,7 +324,7 @@ export const api = {
       signal,
     ),
   mappedReactionThermodynamicExport: (options: ReactionQueryFilters = {}, signal?: AbortSignal) =>
-    requestBlobJson(
+    requestCsv(
       "/api/mapped-reactions/thermodynamics/export.csv",
       reactionAnalyticsPayload(options),
       signal,
@@ -814,7 +336,7 @@ export const api = {
     hasReactionGibbsFreeEnergy?: boolean;
   }, signal?: AbortSignal) => {
     const reactionSmarts = options.reactionSmarts?.trim();
-    return requestBlobJson(
+    return requestCsv(
       "/api/mapped-reactions/thermodynamics/export.csv",
       {
         project_id: options.projectId,
@@ -973,7 +495,7 @@ export const api = {
       })}`,
       signal,
     ),
-  artifacts: (options: Partial<ArtifactSort> & { scope?: string; artifactId?: string; artifactKind?: string; contentSha256?: string; originalFilenameContains?: string; projectId?: string; storageStatus?: string; ingestionStatus?: string; limit?: number; offset?: number; cursor?: string } = {}, signal?: AbortSignal) => {
+  artifacts: (options: Partial<ArtifactSort & ArtifactFilterValues> & { scope?: string; projectId?: string; limit?: number; offset?: number; cursor?: string } = {}, signal?: AbortSignal) => {
     const params = {
         limit: String(options.limit ?? 50),
         offset: String(options.offset ?? 0),
@@ -1008,7 +530,7 @@ export const api = {
       "PATCH",
       { notes },
       signal,
-    ) as Promise<ArtifactSummary>,
+    ),
   geometries: (
     options: GeometryQueryFilters & Partial<GeometrySort> & { scope?: string; limit?: number; offset?: number } = {},
     signal?: AbortSignal,
@@ -1073,97 +595,18 @@ export const api = {
       "POST",
       undefined,
       signal,
-    ) as Promise<ArtifactUploadAccepted>,
-  deleteArtifact,
-  uploadArtifact,
-  uploadArtifacts,
-  createUploadBatch: (payload: UploadBatchCreate, signal?: AbortSignal) =>
-    requestJson<UploadBatch>("/api/upload-batches", payload, signal),
-  uploadBatches: (options: { projectId: string; limit?: number; offset?: number }, signal?: AbortSignal) =>
-    request<UploadBatchPage>(
-      `/api/upload-batches?${new URLSearchParams({
-        limit: String(options.limit ?? 25),
-        offset: String(options.offset ?? 0),
-        ...(options.projectId ? { project_id: options.projectId } : {}),
-      })}`,
-      signal,
     ),
-  uploadBatch: (batchId: string, projectId: string, signal?: AbortSignal) =>
-    request<UploadBatch>(
-      `/api/upload-batches/${encodeURIComponent(batchId)}?project_id=${encodeURIComponent(projectId)}`,
-      signal,
-    ),
-  recoverUploadBatch: (batchId: string, signal?: AbortSignal) =>
-    requestMutation<UploadBatch>(
-      `/api/upload-batches/${encodeURIComponent(batchId)}/recover`,
-      "POST",
-      undefined,
-      signal,
-    ) as Promise<UploadBatch>,
-  uploadBatchItems: (
-    batchId: string,
-    options: { projectId: string; status?: string; updatedAfter?: string; limit?: number; offset?: number },
-    signal?: AbortSignal,
-  ) => request<UploadBatchItemPage>(
-    `/api/upload-batches/${encodeURIComponent(batchId)}/items?${new URLSearchParams({
-      limit: String(options.limit ?? 100),
-      offset: String(options.offset ?? 0),
-      project_id: options.projectId,
-      ...(options.status ? { item_status: options.status } : {}),
-      ...(options.updatedAfter ? { updated_after: options.updatedAfter } : {}),
-    })}`,
-    signal,
-  ),
-  updateUploadBatchStatus: (batchId: string, status: Extract<UploadBatchStatus, "active" | "paused">, signal?: AbortSignal) =>
-    requestMutation<UploadBatch>(
-      `/api/upload-batches/${encodeURIComponent(batchId)}`,
-      "PATCH",
-      { status },
-      signal,
-    ) as Promise<UploadBatch>,
-  cancelUploadBatch: (batchId: string, signal?: AbortSignal) =>
-    requestMutation<UploadBatch>(
-      `/api/upload-batches/${encodeURIComponent(batchId)}`,
-      "DELETE",
-      undefined,
-      signal,
-    ) as Promise<UploadBatch>,
-  retryFailedUploadBatchItems: (batchId: string, signal?: AbortSignal) =>
-    requestMutation<UploadBatch>(
-      `/api/upload-batches/${encodeURIComponent(batchId)}/retry-failed`,
-      "POST",
-      undefined,
-      signal,
-    ) as Promise<UploadBatch>,
-  retryUploadBatchItem: (batchId: string, clientFileId: string, signal?: AbortSignal) =>
-    requestMutation<UploadBatchItem>(
-      `/api/upload-batches/${encodeURIComponent(batchId)}/items/${encodeURIComponent(clientFileId)}/retry`,
-      "POST",
-      undefined,
-      signal,
-    ) as Promise<UploadBatchItem>,
-  uploadBatchFile,
-  uploadBatchFiles,
+  deleteArtifact: (id: string, signal?: AbortSignal) =>
+    requestEmpty(`/api/artifacts/${encodeURIComponent(id)}`, "DELETE", signal),
+  ...uploadApi,
 };
-
-export function artifactDownloadUrl(id: string, projectId?: string): string {
-  return apiUrl(
-    `/api/artifacts/${encodeURIComponent(id)}/download${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`,
-  );
-}
-
-export function scientificArrayDownloadUrl(id: string, projectId?: string): string {
-  return apiUrl(
-    `/api/scientific-arrays/${encodeURIComponent(id)}.npy${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`,
-  );
-}
 
 async function getDepictionMolfile(path: string, projectId?: string, signal?: AbortSignal): Promise<string> {
   const query = projectId ? `?project_id=${encodeURIComponent(projectId)}` : "";
   const response = await fetch(apiUrl(`/api/depictions/${path}.mol${query}`), {
     headers: { accept: "text/plain" }, credentials: "include", signal,
   });
-  if (!response.ok) throw new ApiError(response.status, response.statusText);
+  await checkResponse(response);
   return response.text();
 }
 

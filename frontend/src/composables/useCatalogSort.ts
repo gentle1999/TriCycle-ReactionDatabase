@@ -62,5 +62,13 @@ export function useCatalogSort<T extends string>(
     return { ...input, [sortKey]: previous?.sortBy, [directionKey]: previous?.sortDirection };
   }
 
-  return { sort, updateSort, search, searchQuery };
+  const sortBy = computed({
+    get: () => sort.value.sortBy,
+    set: (sortBy: T) => updateSort({ ...sort.value, sortBy }),
+  });
+  const sortDirection = computed({
+    get: () => sort.value.sortDirection,
+    set: (sortDirection: Sort<T>["sortDirection"]) => updateSort({ ...sort.value, sortDirection }),
+  });
+  return { sort, sortBy, sortDirection, updateSort, search, searchQuery };
 }

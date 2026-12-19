@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { X } from "@lucide/vue";
-import { computed, onBeforeUnmount, onMounted, watch } from "vue";
+import { computed, useTemplateRef } from "vue";
 import { useI18n } from "vue-i18n";
 
+import { useDialog } from "@/composables/useDialog";
 import UiIconButton from "./UiIconButton.vue";
 
 const props = withDefaults(defineProps<{
@@ -11,6 +12,7 @@ const props = withDefaults(defineProps<{
   eyebrow?: string;
   titleId?: string;
   closeLabel?: string;
+  backdropLabel?: string;
   widthClass?: string;
 }>(), {
   titleId: "ui-drawer-title",
@@ -22,29 +24,17 @@ const emit = defineEmits<{ close: [] }>();
 const { t } = useI18n();
 const resolvedCloseLabel = computed(() => props.closeLabel || t("common.close"));
 
-function onKeydown(event: KeyboardEvent): void {
-  if (event.key === "Escape" && props.open) emit("close");
-}
-
-watch(
-  () => props.open,
-  (open) => document.body.classList.toggle("drawer-open", open),
-);
-
-onMounted(() => window.addEventListener("keydown", onKeydown));
-onBeforeUnmount(() => {
-  window.removeEventListener("keydown", onKeydown);
-  document.body.classList.remove("drawer-open");
-});
+const panel = useTemplateRef<HTMLElement>("panel");
+useDialog(panel, () => emit("close"));
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="drawer">
-      <button v-if="open" class="drawer-backdrop" type="button" :aria-label="resolvedCloseLabel" @click="emit('close')"></button>
+      <button v-if="open" class="drawer-backdrop" type="button" tabindex="-1" :aria-label="backdropLabel || resolvedCloseLabel" @click="emit('close')"></button>
     </Transition>
     <Transition name="drawer-panel">
-      <aside v-if="open" class="detail-drawer" :class="widthClass" role="dialog" aria-modal="true" :aria-labelledby="titleId">
+      <aside v-if="open" ref="panel" tabindex="-1" class="detail-drawer" :class="widthClass" role="dialog" aria-modal="true" :aria-labelledby="titleId">
         <header class="drawer-header">
           <div><span class="eyebrow">{{ eyebrow ?? t("ui.details") }}</span><h2 :id="titleId">{{ title }}</h2></div>
           <div class="drawer-actions">

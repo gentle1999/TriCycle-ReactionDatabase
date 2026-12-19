@@ -51,56 +51,43 @@ const topologyQuery = useQuery({
   staleTime: 60_000,
 });
 
-function reactionPageOptions(offset: number) {
-  return {
-    projectId: currentProjectId.value ?? undefined,
-    topologyId: topologyId.value ?? undefined,
-    sortBy: "created_at",
-    sortDirection: "desc",
-    limit: reactionPageSize.value,
-    offset,
-  } as const;
-}
-
-function reactionPageQueryKey(offset: number) {
-  return ["topology-reactions", reactionPageOptions(offset)] as const;
-}
-
+const relatedEnabled = computed(() => topologyId.value !== null && currentProjectId.value !== null);
 const reactionsQuery = usePaginatedQuery({
-  queryKey: computed(() => reactionPageQueryKey(reactionOffset.value)),
-  enabled: computed(() => topologyId.value !== null && currentProjectId.value !== null),
+  enabled: relatedEnabled,
   offset: reactionOffset,
-  fetchPage: (offset, signal) => api.reactions(reactionPageOptions(offset), signal),
-  queryKeyForOffset: reactionPageQueryKey,
+  pageOptions(offset) {
+    const params = {
+      projectId: currentProjectId.value ?? undefined,
+      topologyId: topologyId.value ?? undefined,
+      sortBy: "created_at",
+      sortDirection: "desc",
+      limit: reactionPageSize.value,
+      offset,
+    } as const;
+    return {
+      queryKey: ["topology-reactions", params],
+      queryFn: ({ signal }) => api.reactions(params, signal),
+    };
+  },
   staleTime: 60_000,
 });
 
-function transitionStateReactionPageQueryKey(offset: number) {
-  return ["topology-transition-state-reactions", {
-    topologyId: topologyId.value,
-    projectId: currentProjectId.value,
-    nodeRole: "transition_state",
-    limit: transitionStatePageLimit,
-    offset,
-  }] as const;
-}
-
-function fetchTransitionStateReactionPage(offset: number, signal: AbortSignal) {
-  return api.mappedReactions({
-    projectId: currentProjectId.value ?? undefined,
-    topologyId: topologyId.value ?? undefined,
-    nodeRole: "transition_state",
-    limit: transitionStatePageLimit,
-    offset,
-  }, signal);
-}
-
 const transitionStateReactionsQuery = usePaginatedQuery({
-  queryKey: computed(() => transitionStateReactionPageQueryKey(transitionStateReactionOffset.value)),
-  enabled: computed(() => topologyId.value !== null && currentProjectId.value !== null),
+  enabled: relatedEnabled,
   offset: transitionStateReactionOffset,
-  fetchPage: fetchTransitionStateReactionPage,
-  queryKeyForOffset: transitionStateReactionPageQueryKey,
+  pageOptions(offset) {
+    const params = {
+      topologyId: topologyId.value ?? undefined,
+      projectId: currentProjectId.value ?? undefined,
+      nodeRole: "transition_state",
+      limit: transitionStatePageLimit,
+      offset,
+    } as const;
+    return {
+      queryKey: ["topology-transition-state-reactions", params],
+      queryFn: ({ signal }) => api.mappedReactions(params, signal),
+    };
+  },
   staleTime: 60_000,
 });
 
@@ -162,46 +149,12 @@ watch([currentProjectId, topologyId], () => {
   transitionStateReactionOffset.value = 0;
 });
 
-function previousReactionPage(): void {
-  reactionOffset.value = Math.max(0, reactionOffset.value - reactionPage.value.limit);
-}
-
-function nextReactionPage(): void {
-  if (reactionOffset.value + reactionPage.value.limit < reactionPage.value.total) {
-    reactionOffset.value += reactionPage.value.limit;
-  }
-}
-
-function jumpReactionPage(offset: number): void {
-  reactionOffset.value = offset;
-}
-
 function updateReactionPageSize(value: number): void {
   const size = normalizePageSize(value, reactionPageSize.value, TOPOLOGY_CARD_PAGE_SIZE_MAX);
   if (size === reactionPageSize.value) return;
   reactionPageSize.value = size;
   reactionOffset.value = 0;
   savePageSize(TOPOLOGY_REACTION_PAGE_SIZE_STORAGE_KEY, size, TOPOLOGY_CARD_PAGE_SIZE_MAX);
-}
-
-function previousTransitionStateReactionPage(): void {
-  transitionStateReactionOffset.value = Math.max(
-    0,
-    transitionStateReactionOffset.value - transitionStateReactionPage.value.limit,
-  );
-}
-
-function nextTransitionStateReactionPage(): void {
-  if (
-    transitionStateReactionOffset.value + transitionStateReactionPage.value.limit
-    < transitionStateReactionPage.value.total
-  ) {
-    transitionStateReactionOffset.value += transitionStateReactionPage.value.limit;
-  }
-}
-
-function jumpTransitionStateReactionPage(offset: number): void {
-  transitionStateReactionOffset.value = offset;
 }
 
 function openGeometry(id: string): void {
@@ -304,9 +257,7 @@ onBeforeUnmount(() => {
           :page-size="reactionPageSize"
           :max-page-size="TOPOLOGY_CARD_PAGE_SIZE_MAX"
           :label="ui('relatedReactionPages')"
-          @previous="previousReactionPage"
-          @next="nextReactionPage"
-          @jump="jumpReactionPage"
+          @jump="reactionOffset = $event"
           @page-size-change="updateReactionPageSize"
         />
       </section>
@@ -322,7 +273,7 @@ onBeforeUnmount(() => {
             <code>{{ shortId(mappedReaction.id) }}</code><ArrowUpRight :size="15" aria-hidden="true" />
           </RouterLink>
         </div>
-        <PaginationControls :page="transitionStateReactionPage" :label="ui('tsMappedReactionPages')" @previous="previousTransitionStateReactionPage" @next="nextTransitionStateReactionPage" @jump="jumpTransitionStateReactionPage" />
+        <PaginationControls :page="transitionStateReactionPage" :label="ui('tsMappedReactionPages')" @jump="transitionStateReactionOffset = $event" />
       </section>
     </template>
   </main>

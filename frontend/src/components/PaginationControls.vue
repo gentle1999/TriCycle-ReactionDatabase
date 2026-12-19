@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { Check, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "@lucide/vue";
-import { computed, ref, watch } from "vue";
+import { computed, shallowRef, watch } from "vue";
 import { useI18n } from "vue-i18n";
 
 import { UiButton, UiIconButton } from "@/components/ui";
@@ -15,8 +15,6 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
-  previous: [];
-  next: [];
   jump: [offset: number];
   pageSizeChange: [pageSize: number];
 }>();
@@ -27,14 +25,14 @@ const pageSizeSettingsVisible = computed(() =>
   props.pageSize !== undefined && props.maxPageSize !== undefined,
 );
 const pageSizeMax = computed(() => Math.max(1, Math.trunc(props.maxPageSize ?? props.page.limit)));
-const pageSizeInput = ref<number | string>(props.pageSize ?? props.page.limit);
+const pageSizeInput = shallowRef<number | string>(props.pageSize ?? props.page.limit);
 const hasPrevious = computed(() => props.page.offset > 0);
 const hasNext = computed(() => cursorMode.value
   ? Boolean(props.page.next_cursor)
   : props.page.offset + props.page.limit < props.page.total);
 const currentPage = computed(() => Math.floor(props.page.offset / props.page.limit) + 1);
 const totalPages = computed(() => Math.ceil(props.page.total / props.page.limit));
-const pageInput = ref<string | number>(currentPage.value);
+const pageInput = shallowRef<string | number>(currentPage.value);
 const requestedPage = computed(() => {
   const value = Number(pageInput.value);
   return Number.isInteger(value) ? value : null;
@@ -102,7 +100,7 @@ function submitJump(): void {
       <UiIconButton v-if="!cursorMode" :label="t('common.first')" :disabled="currentPage <= 1" @click="emit('jump', 0)">
         <ChevronsLeft :size="16" aria-hidden="true" />
       </UiIconButton>
-      <UiIconButton :label="t('common.previous')" :disabled="!hasPrevious" @click="emit('previous')">
+      <UiIconButton :label="t('common.previous')" :disabled="!hasPrevious" @click="emit('jump', Math.max(0, page.offset - page.limit))">
         <ChevronLeft :size="16" aria-hidden="true" />
       </UiIconButton>
       <span>{{ range }}</span>
@@ -111,7 +109,7 @@ function submitJump(): void {
         <span aria-hidden="true">/ {{ totalPages }}</span>
         <UiButton class="pagination-jump-button" type="submit" :disabled="!canJump"><Check :size="14" aria-hidden="true" />{{ t("pagination.jump") }}</UiButton>
       </form>
-      <UiIconButton :label="t('common.next')" :disabled="!hasNext" @click="emit('next')">
+      <UiIconButton :label="t('common.next')" :disabled="!hasNext" @click="emit('jump', page.offset + page.limit)">
         <ChevronRight :size="16" aria-hidden="true" />
       </UiIconButton>
       <UiIconButton v-if="!cursorMode" :label="t('common.last')" :disabled="currentPage >= totalPages" @click="emit('jump', (totalPages - 1) * props.page.limit)">
