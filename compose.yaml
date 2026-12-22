@@ -32,6 +32,18 @@ x-api-service: &api-service
   tmpfs:
     - /tmp:size=512m,mode=1777
 
+x-worker-health: &worker-health
+  test: ["CMD", "python", "-m", "tricycle_reaction_db.core.worker_health"]
+  interval: 30s
+  timeout: 5s
+  start_period: 120s
+  start_interval: 5s
+  retries: 3
+
+x-maintenance-environment: &maintenance-environment
+  TRICYCLE_WORKER_HEARTBEAT_FILE: /tmp/tricycle-worker-progress
+  TRICYCLE_DATABASE_CONNECTION_BUDGET: ${TRICYCLE_MAINTENANCE_DATABASE_CONNECTION_BUDGET:-3}
+
 services:
   postgres:
     image: antonsiomchen/cheminfo-db:postgres18-rdkit2025.09.6
@@ -157,6 +169,8 @@ services:
     <<: *api-service
     environment:
       <<: *api-environment
+      PGAPPNAME: tricycle-api
+      TRICYCLE_DATABASE_CONNECTION_BUDGET: ${TRICYCLE_API_DATABASE_CONNECTION_BUDGET:-36}
       TRICYCLE_FRAME_INDEX_DIRECTORY: /var/cache/tricycle/frame-index
     volumes:
       - frame-index:/var/cache/tricycle/frame-index
@@ -174,6 +188,9 @@ services:
       - tricycle-upload-worker
     restart: unless-stopped
     environment:
+      PGAPPNAME: tricycle-upload-worker
+      TRICYCLE_WORKER_HEARTBEAT_FILE: /tmp/tricycle-worker-progress
+      TRICYCLE_DATABASE_CONNECTION_BUDGET: ${TRICYCLE_UPLOAD_DATABASE_CONNECTION_BUDGET:-32}
       # Record Python stacks for native faults in this worker and its spawned
       # parser processes; truncated native core dumps may omit their stacks.
       PYTHONFAULTHANDLER: "1"
@@ -181,8 +198,7 @@ services:
       # query budget. Keep the API's 15 s guard, but give the durable worker a
       # separately configurable database statement budget.
       TRICYCLE_QUERY_STATEMENT_TIMEOUT_MS: ${TRICYCLE_UPLOAD_WORKER_STATEMENT_TIMEOUT_MS:-120000}
-    healthcheck:
-      disable: true
+    healthcheck: *worker-health
     depends_on:
       bootstrap:
         condition: service_completed_successfully
@@ -198,10 +214,12 @@ services:
     <<: *api-service
     command:
       - tricycle-profile-refresh-worker
+    restart: unless-stopped
     environment:
+      <<: *maintenance-environment
+      PGAPPNAME: tricycle-profile-refresh-worker
       TRICYCLE_QUERY_STATEMENT_TIMEOUT_MS: ${TRICYCLE_PROFILE_REFRESH_STATEMENT_TIMEOUT_MS:-120000}
-    healthcheck:
-      disable: true
+    healthcheck: *worker-health
     depends_on:
       bootstrap:
         condition: service_completed_successfully
@@ -212,8 +230,10 @@ services:
     command:
       - tricycle-topology-retirement-worker
     restart: unless-stopped
-    healthcheck:
-      disable: true
+    environment:
+      <<: *maintenance-environment
+      PGAPPNAME: tricycle-topology-retirement-worker
+    healthcheck: *worker-health
     depends_on:
       bootstrap:
         condition: service_completed_successfully
@@ -224,9 +244,10 @@ services:
     command:
       - tricycle-units-ts-dataset-worker
     environment:
+      <<: *maintenance-environment
+      PGAPPNAME: tricycle-units-ts-dataset-worker
       TRICYCLE_QUERY_STATEMENT_TIMEOUT_MS: ${TRICYCLE_UNITS_DATASET_WORKER_STATEMENT_TIMEOUT_MS:-120000}
-    healthcheck:
-      disable: true
+    healthcheck: *worker-health
     depends_on:
       bootstrap:
         condition: service_completed_successfully

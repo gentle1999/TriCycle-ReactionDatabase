@@ -30,6 +30,11 @@ from tricycle_reaction_db.application.dtos import (
 from tricycle_reaction_db.application.dtos.query_views import TopologyCatalogPage
 from tricycle_reaction_db.application.query_cost import QueryBudgetExceeded
 from tricycle_reaction_db.application.services.additional_queries import GeometryQueryService
+from tricycle_reaction_db.application.services.artifact_counts import (
+    artifact_count_expression,
+    can_share_artifact_count,
+    workspace_artifact_count,
+)
 from tricycle_reaction_db.application.services.authentication import AuthenticatedPrincipal
 from tricycle_reaction_db.application.services.authorization import (
     AuthorizationService,
@@ -52,7 +57,6 @@ from tricycle_reaction_db.application.services.queries import (
     PageOffset,
     _frame_select,
     _frame_summary,
-    artifact_count_expression,
     visible_frame_count_statement,
 )
 from tricycle_reaction_db.application.services.query_visibility import (
@@ -369,8 +373,11 @@ async def totals(scope: CatalogScope, project_id: UUID | None = None) -> dict[st
 
     # Single-project counts match the original file and frame lists. Only the
     # cross-project view collapses identical file content and shared parses.
+    shared_count = can_share_artifact_count(scope)
     file_count = (
-        select(artifact_count_expression(scope))
+        literal(0)
+        if shared_count
+        else select(artifact_count_expression(scope))
         .select_from(ArtifactFile)
         .where(scope.artifact_predicate())
         .scalar_subquery()
@@ -401,7 +408,10 @@ async def totals(scope: CatalogScope, project_id: UUID | None = None) -> dict[st
     async with session_factory() as session:
         if scope.workspace:
             await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+        workspace_files = await workspace_artifact_count(session, scope) if shared_count else None
         logical, mapped, geometries, artifacts, frames = (await session.execute(statement)).one()
+        if workspace_files is not None:
+            artifacts = workspace_files
         if scope.workspace:
             frames = await workspace_frame_count(session, scope)
     return {

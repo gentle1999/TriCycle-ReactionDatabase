@@ -10,18 +10,20 @@ import logging
 import secrets
 import tempfile
 from collections import Counter
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
+import anyio
 import numpy as np
 import numpy.typing as npt
 from botocore.exceptions import BotoCoreError, ClientError
 from rdkit import Chem
 from sqlalchemy import delete, update
+from sqlalchemy.orm import load_only
 from sqlmodel import col, select
 
 from tricycle_reaction_db.application.services.authorization import (
@@ -34,7 +36,9 @@ from tricycle_reaction_db.application.services.mapped_geometry_atom_order import
     parse_mapped_reaction_smiles,
     validate_geometry_atom_map_elements,
 )
+from tricycle_reaction_db.application.services.units_npy import write_units_npy
 from tricycle_reaction_db.core.config import get_settings
+from tricycle_reaction_db.core.worker_health import record_progress
 from tricycle_reaction_db.db.models import (
     Geometry,
     MappedReaction,
@@ -760,31 +764,57 @@ async def claim_units_ts_dataset_export_job() -> ClaimedUnitsDatasetExportJob | 
         return ClaimedUnitsDatasetExportJob(job.id, job.project_id, lease_id)
 
 
+class _ExportLeaseLost(RuntimeError):
+    pass
+
+
 async def _save_job_progress(
     claimed: ClaimedUnitsDatasetExportJob,
-    sample_count: int,
-    skipped_count: int,
-    skip_reasons: dict[str, int],
+    sample_count: int | None = None,
+    skipped_count: int | None = None,
+    skip_reasons: dict[str, int] | None = None,
 ) -> None:
+    """Extend only our lease. Timer renewals must not overwrite page progress."""
     now = datetime.now(UTC)
-    async with session_factory() as session:
-        await session.exec(
-            update(UnitsTsDatasetExportJob)
-            .where(
-                col(UnitsTsDatasetExportJob.id) == claimed.job_id,
-                col(UnitsTsDatasetExportJob.lease_id) == claimed.lease_id,
-                col(UnitsTsDatasetExportJob.status) == UnitsDatasetExportJobStatus.PROCESSING,
-            )
-            .values(
-                sample_count=sample_count,
-                skipped_count=skipped_count,
-                skip_reasons=skip_reasons,
-                lease_expires_at=now
-                + timedelta(seconds=get_settings().mcp_export.units_ts_job_lease_seconds),
-                updated_at=now,
-            )
+    statement = (
+        update(UnitsTsDatasetExportJob)
+        .where(
+            col(UnitsTsDatasetExportJob.id) == claimed.job_id,
+            col(UnitsTsDatasetExportJob.lease_id) == claimed.lease_id,
+            col(UnitsTsDatasetExportJob.status) == UnitsDatasetExportJobStatus.PROCESSING,
         )
+        .values(
+            lease_expires_at=now
+            + timedelta(seconds=get_settings().mcp_export.units_ts_job_lease_seconds),
+            updated_at=now,
+        )
+    )
+    if sample_count is not None:
+        statement = statement.values(
+            sample_count=sample_count,
+            skipped_count=skipped_count,
+            skip_reasons=skip_reasons,
+        )
+    async with session_factory() as session:
+        result = await session.exec(statement)
         await session.commit()
+        if getattr(result, "rowcount", 0) != 1:
+            raise _ExportLeaseLost("UniTS export is no longer owned by this worker")
+    if sample_count is not None:
+        record_progress("busy")
+
+
+async def _renew_export_lease(claimed: ClaimedUnitsDatasetExportJob) -> None:
+    """Cover long pages, final serialization, hashing and RustFS upload."""
+    interval = min(60, get_settings().mcp_export.units_ts_job_lease_seconds / 3)
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            await _save_job_progress(claimed)
+        except _ExportLeaseLost:
+            return
+        except Exception:
+            logger.exception("could not renew UniTS export lease job_id=%s", claimed.job_id)
 
 
 async def _mark_job_failed(
@@ -855,112 +885,141 @@ async def _mark_job_completed(
         return int(getattr(result, "rowcount", 0) or 0) == 1
 
 
-async def build_units_ts_dataset_file(
+async def _read_units_page(
+    project_id: UUID,
+    last_binding_id: UUID | None,
+    verified_only: bool,
+) -> Sequence[
+    tuple[
+        MappedReactionNodeGeometry,
+        MappedReaction,
+        Geometry,
+        MappedReactionNodeGeometryMapping | None,
+    ]
+]:
+    binding = cast(Any, MappedReactionNodeGeometry)
+    reaction = cast(Any, MappedReaction)
+    geometry = cast(Any, Geometry)
+    mapping = cast(Any, MappedReactionNodeGeometryMapping)
+    statement = (
+        select(
+            MappedReactionNodeGeometry,
+            MappedReaction,
+            Geometry,
+            MappedReactionNodeGeometryMapping,
+        )
+        .join(
+            MappedReactionNode,
+            col(MappedReactionNode.id) == col(MappedReactionNodeGeometry.mapped_reaction_node_id),
+        )
+        .join(
+            MappedReaction,
+            col(MappedReaction.id) == col(MappedReactionNode.mapped_reaction_id),
+        )
+        .join(Geometry, col(Geometry.id) == col(MappedReactionNodeGeometry.geometry_id))
+        .outerjoin(
+            MappedReactionNodeGeometryMapping,
+            col(MappedReactionNodeGeometryMapping.mapped_reaction_node_geometry_id)
+            == col(MappedReactionNodeGeometry.id),
+        )
+        .options(
+            load_only(binding.id),
+            load_only(reaction.id, reaction.mapped_reaction_smiles),
+            load_only(geometry.id, geometry.mol, geometry.charge, geometry.multiplicity),
+            load_only(mapping.verified, mapping.geometry_atom_map_numbers),
+        )
+        .where(
+            col(MappedReaction.project_id) == project_id,
+            col(MappedReactionNode.role) == MappedReactionNodeRole.TRANSITION_STATE,
+            col(Geometry.project_id) == project_id,
+        )
+        .order_by(col(MappedReactionNodeGeometry.id))
+        .limit(get_settings().mcp_export.units_ts_export_page_size)
+    )
+    if last_binding_id is not None:
+        statement = statement.where(col(MappedReactionNodeGeometry.id) > last_binding_id)
+    if verified_only:
+        statement = statement.where(col(MappedReactionNodeGeometryMapping.verified).is_(True))
+    async with session_factory() as session:
+        return (await session.exec(statement)).all()
+
+
+def _write_units_dataset(
     claimed: ClaimedUnitsDatasetExportJob,
     destination: Path,
 ) -> tuple[int, int, dict[str, int]]:
-    """Page through project TS geometry bindings and write one object-array NPY."""
-
-    samples: list[tuple[Any, ...]] = []
+    """Run conversion and the incremental encoder in a worker thread."""
     skip_reasons: Counter[str] = Counter()
-    skipped_count = 0
-    last_binding_id: UUID | None = None
 
-    while True:
-        statement = (
-            select(
-                MappedReactionNodeGeometry,
-                MappedReaction,
-                Geometry,
-                MappedReactionNodeGeometryMapping,
+    def records() -> Iterator[tuple[Any, ...]]:
+        sample_count = 0
+        skipped_count = 0
+        last_binding_id: UUID | None = None
+        while True:
+            # Keep the async sessions on their original loop. Fetch the next
+            # page only once the previous records have been serialized.
+            rows = anyio.from_thread.run(
+                _read_units_page, claimed.project_id, last_binding_id, False
             )
-            .join(
-                MappedReactionNode,
-                col(MappedReactionNode.id)
-                == col(MappedReactionNodeGeometry.mapped_reaction_node_id),
-            )
-            .join(
-                MappedReaction,
-                col(MappedReaction.id) == col(MappedReactionNode.mapped_reaction_id),
-            )
-            .join(Geometry, col(Geometry.id) == col(MappedReactionNodeGeometry.geometry_id))
-            .outerjoin(
-                MappedReactionNodeGeometryMapping,
-                col(MappedReactionNodeGeometryMapping.mapped_reaction_node_geometry_id)
-                == col(MappedReactionNodeGeometry.id),
-            )
-            .where(
-                col(MappedReaction.project_id) == claimed.project_id,
-                col(MappedReactionNode.role) == MappedReactionNodeRole.TRANSITION_STATE,
-                col(Geometry.project_id) == claimed.project_id,
-            )
-            .order_by(col(MappedReactionNodeGeometry.id))
-            .limit(get_settings().mcp_export.units_ts_export_page_size)
-        )
-        if last_binding_id is not None:
-            statement = statement.where(col(MappedReactionNodeGeometry.id) > last_binding_id)
-        async with session_factory() as session:
-            rows = (await session.exec(statement)).all()
-        if not rows:
-            break
-
-        for binding, mapped_reaction, geometry, mapping in rows:
-            if binding.id is None:
-                skip_reasons["missing_geometry_binding_id"] += 1
-                skipped_count += 1
-                continue
-            last_binding_id = binding.id
-            if mapping is None:
-                skip_reasons["missing_atom_mapping"] += 1
-                skipped_count += 1
-                continue
-            if not mapping.verified:
-                skip_reasons["unverified_atom_mapping"] += 1
-                skipped_count += 1
-                continue
-            try:
-                geometry_atom_map_numbers = list(mapping.geometry_atom_map_numbers)
-                sample = make_units_ts_sample(
-                    geometry=geometry,
-                    mapped_reaction=mapped_reaction,
-                    geometry_atom_map_numbers=geometry_atom_map_numbers,
-                    binding_id=binding.id,
-                )
-                samples.append(
-                    _make_multidatasetv2_raw_record(
+            if not rows:
+                break
+            for binding, mapped_reaction, geometry, mapping in rows:
+                if binding.id is None:
+                    skip_reasons["missing_geometry_binding_id"] += 1
+                    skipped_count += 1
+                    continue
+                last_binding_id = binding.id
+                if mapping is None:
+                    skip_reasons["missing_atom_mapping"] += 1
+                    skipped_count += 1
+                    continue
+                if not mapping.verified:
+                    skip_reasons["unverified_atom_mapping"] += 1
+                    skipped_count += 1
+                    continue
+                try:
+                    geometry_atom_map_numbers = list(mapping.geometry_atom_map_numbers)
+                    sample = make_units_ts_sample(
+                        geometry=geometry,
+                        mapped_reaction=mapped_reaction,
+                        geometry_atom_map_numbers=geometry_atom_map_numbers,
+                        binding_id=binding.id,
+                    )
+                    record = _make_multidatasetv2_raw_record(
                         sample,
                         geometry=geometry,
                         mapped_reaction=mapped_reaction,
                         geometry_atom_map_numbers=geometry_atom_map_numbers,
                         binding_id=binding.id,
                     )
-                )
-            except (IndexError, RuntimeError, ValueError) as error:
-                reason = str(error).split(":", maxsplit=1)[0].strip() or "invalid_geometry"
-                skip_reasons[reason[:160]] += 1
-                skipped_count += 1
+                except (IndexError, RuntimeError, ValueError) as error:
+                    reason = str(error).split(":", maxsplit=1)[0].strip() or "invalid_geometry"
+                    skip_reasons[reason[:160]] += 1
+                    skipped_count += 1
+                    continue
+                yield record
+                sample_count += 1
+            anyio.from_thread.run(
+                _save_job_progress, claimed, sample_count, skipped_count, dict(skip_reasons)
+            )
 
-        await _save_job_progress(
-            claimed,
-            len(samples),
-            skipped_count,
-            dict(skip_reasons),
-        )
-
-    if not samples:
-        if skipped_count:
+    count = write_units_npy(destination, records())
+    if not count:
+        if skip_reasons:
             reasons = ", ".join(
                 f"{reason}={count}" for reason, count in skip_reasons.most_common(5)
             )
             raise ValueError(f"no exportable TS geometries; skipped: {reasons}")
         raise ValueError("no transition-state geometry bindings found in this project")
+    return count, sum(skip_reasons.values()), dict(skip_reasons)
 
-    dataset = np.empty(len(samples), dtype=object)
-    for index, record in enumerate(samples):
-        dataset[index] = record
-    with destination.open("wb") as output:
-        np.save(output, dataset, allow_pickle=True)
-    return len(samples), skipped_count, dict(skip_reasons)
+
+async def build_units_ts_dataset_file(
+    claimed: ClaimedUnitsDatasetExportJob,
+    destination: Path,
+) -> tuple[int, int, dict[str, int]]:
+    """Keep the event loop free to renew the lease throughout the export."""
+    return await anyio.to_thread.run_sync(_write_units_dataset, claimed, destination)
 
 
 def _numpy_json_value(value: object) -> Any:
@@ -982,42 +1041,7 @@ async def iter_units_ts_dataset_jsonl(
     last_binding_id = after_binding_id
     emitted_records = 0
     while True:
-        statement = (
-            select(
-                MappedReactionNodeGeometry,
-                MappedReaction,
-                Geometry,
-                MappedReactionNodeGeometryMapping,
-            )
-            .join(
-                MappedReactionNode,
-                col(MappedReactionNode.id)
-                == col(MappedReactionNodeGeometry.mapped_reaction_node_id),
-            )
-            .join(
-                MappedReaction,
-                col(MappedReaction.id) == col(MappedReactionNode.mapped_reaction_id),
-            )
-            .join(Geometry, col(Geometry.id) == col(MappedReactionNodeGeometry.geometry_id))
-            .join(
-                MappedReactionNodeGeometryMapping,
-                col(MappedReactionNodeGeometryMapping.mapped_reaction_node_geometry_id)
-                == col(MappedReactionNodeGeometry.id),
-            )
-            .where(
-                col(MappedReaction.project_id) == project_id,
-                col(MappedReactionNode.role) == MappedReactionNodeRole.TRANSITION_STATE,
-                col(Geometry.project_id) == project_id,
-                col(MappedReactionNodeGeometryMapping.verified).is_(True),
-            )
-            .order_by(col(MappedReactionNodeGeometry.id))
-            .limit(get_settings().mcp_export.units_ts_export_page_size)
-        )
-        if last_binding_id is not None:
-            statement = statement.where(col(MappedReactionNodeGeometry.id) > last_binding_id)
-
-        async with session_factory() as session:
-            rows = (await session.exec(statement)).all()
+        rows = await _read_units_page(project_id, last_binding_id, True)
         if not rows:
             break
 
@@ -1025,6 +1049,8 @@ async def iter_units_ts_dataset_jsonl(
             if binding.id is None:
                 continue
             last_binding_id = binding.id
+            if mapping is None:
+                continue
             try:
                 sample = make_units_ts_sample(
                     geometry=geometry,
@@ -1059,6 +1085,7 @@ async def process_units_ts_dataset_export_job(
         f"dataset-exports/units-ts/{claimed.project_id}/{claimed.job_id}/{claimed.lease_id}.npy"
     )
     settings = RustFSSettings()
+    renewal = asyncio.create_task(_renew_export_lease(claimed))
     try:
         with tempfile.TemporaryDirectory(prefix="units-ts-export-") as directory:
             path = Path(directory) / "units_ts_dataset.npy"
@@ -1067,6 +1094,8 @@ async def process_units_ts_dataset_export_job(
                 path,
             )
             content_sha256, size_bytes = await asyncio.to_thread(_sha256_file, path)
+            await _save_job_progress(claimed)
+            record_progress("busy")
             metadata = await asyncio.to_thread(
                 _put_export_file,
                 settings,
@@ -1102,6 +1131,9 @@ async def process_units_ts_dataset_export_job(
             skipped_count,
             skip_reasons,
         )
+    finally:
+        renewal.cancel()
+        await asyncio.gather(renewal, return_exceptions=True)
 
 
 def _list_legacy_units_ts_dataset_objects(

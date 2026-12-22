@@ -1299,11 +1299,18 @@ def _load_geometry_candidates(
     if not keys:
         return
     geometry_columns = cast(Any, Geometry)
+    # Include the trusted owner in each input key. During a bulk import the
+    # project can grow from a handful of rows to tens of thousands before
+    # ANALYZE. A standalone owner constant can then cost both joins as a
+    # one-row scan of the entire project, ignoring the other index keys.
+    owner = str(context.project_id) if context.project_id is not None else None
     exact_inputs = (
         text(
             """
-            SELECT topology_id, canonicalization_version, geometry_hash, charge, multiplicity
+            SELECT project_id, topology_id, canonicalization_version,
+                   geometry_hash, charge, multiplicity
             FROM jsonb_to_recordset(CAST(:payload AS jsonb)) AS input(
+                project_id uuid,
                 topology_id uuid,
                 canonicalization_version text,
                 geometry_hash text,
@@ -1316,6 +1323,7 @@ def _load_geometry_candidates(
             payload=json.dumps(
                 [
                     {
+                        "project_id": owner,
                         "topology_id": str(topology_id),
                         "canonicalization_version": canonicalization_version,
                         "geometry_hash": geometry_hash,
@@ -1333,6 +1341,7 @@ def _load_geometry_candidates(
             )
         )
         .columns(
+            project_id=PG_UUID(as_uuid=True),
             topology_id=PG_UUID(as_uuid=True),
             canonicalization_version=String,
             geometry_hash=String,
@@ -1361,7 +1370,11 @@ def _load_geometry_candidates(
                 geometry_columns.multiplicity == exact_inputs.c.multiplicity,
             ),
         )
-        .where(_project_owner_predicate(geometry_columns.project_id, context.project_id))
+        .where(
+            geometry_columns.project_id == exact_inputs.c.project_id
+            if owner is not None
+            else geometry_columns.project_id.is_(None)
+        )
     ).all()
     for exact_geometry, has_frequency in rows:
         if has_frequency:
@@ -1390,6 +1403,7 @@ def _load_geometry_candidates(
         key_by_input[input_key] = match_key
         input_rows.append(
             {
+                "project_id": owner,
                 "input_key": input_key,
                 "has_exact": exact is not None,
                 "topology_id": str(key[0]),
@@ -1412,6 +1426,7 @@ def _load_geometry_candidates(
             FROM jsonb_to_recordset(CAST(:payload AS jsonb)) AS input(
                 input_key text,
                 has_exact boolean,
+                project_id uuid,
                 topology_id uuid,
                 canonicalization_version text,
                 charge smallint,
@@ -1429,7 +1444,7 @@ def _load_geometry_candidates(
          AND geometry.canonicalization_version = inputs.canonicalization_version
          AND geometry.charge = inputs.charge
          AND geometry.multiplicity = inputs.multiplicity
-         AND geometry.project_id = :project_id
+         AND geometry.project_id = inputs.project_id
         LEFT JOIN project_geometry_catalog AS catalog
           ON catalog.project_id = geometry.project_id AND catalog.geometry_id = geometry.id
         WHERE (NOT inputs.has_exact OR catalog.has_frequency_data)
@@ -1462,7 +1477,6 @@ def _load_geometry_candidates(
             statement,
             {
                 "payload": json.dumps(chunk, separators=(",", ":")),
-                "project_id": context.project_id,
             },
         ).all()
         for input_key, geometry_id, has_frequency in matches:

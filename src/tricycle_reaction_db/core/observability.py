@@ -7,6 +7,26 @@ DATABASE_POOL_CONNECTIONS = Gauge(
     "SQLAlchemy connection pool state for this API worker.",
     ("state",),
 )
+DATABASE_SERVICE_CONNECTIONS = Gauge(
+    "tricycle_database_service_connections",
+    "PostgreSQL client connections by known application name.",
+    ("service", "state"),
+)
+WORKER_QUEUE_ROWS = Gauge(
+    "tricycle_worker_queue_rows",
+    "Durable queue rows by status. Expired leases are a subset of processing.",
+    ("queue", "state"),
+)
+WORKER_QUEUE_AGE = Gauge(
+    "tricycle_worker_queue_oldest_wait_seconds",
+    "Age of the oldest staged or scheduled job whose availability time has arrived.",
+    ("queue",),
+)
+WORKSPACE_ARTIFACT_COUNTS = Counter(
+    "tricycle_workspace_artifact_counts_total",
+    "Unfiltered workspace file counts computed or shared in the same snapshot.",
+    ("source",),
+)
 ARTIFACT_STORAGE_ROWS = Gauge(
     "tricycle_artifact_storage_rows",
     "Artifact rows by durable storage status.",

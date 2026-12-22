@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import numpy as np
@@ -54,6 +55,51 @@ def _mapped_reaction() -> SimpleNamespace:
         id=REACTION_ID,
         mapped_reaction_smiles="[CH3:2][OH:1]>>[CH2:2]=[O:1]",
     )
+
+
+@pytest.mark.asyncio
+async def test_units_npy_streams_pages_and_preserves_the_six_field_contract(monkeypatch, tmp_path):
+    mapping = SimpleNamespace(verified=True, geometry_atom_map_numbers=[2, 1])
+    pages = [
+        [(SimpleNamespace(id=BINDING_ID), _mapped_reaction(), _geometry(), None)],
+        [
+            (SimpleNamespace(id=UUID(int=i)), _mapped_reaction(), _geometry(), mapping)
+            for i in range(1, 12)
+        ],
+        [(SimpleNamespace(id=UUID(int=12)), _mapped_reaction(), _geometry(), mapping)],
+        [],
+    ]
+    read_page = AsyncMock(side_effect=pages)
+    save = AsyncMock()
+    monkeypatch.setattr(units_export, "_read_units_page", read_page)
+    monkeypatch.setattr(units_export, "_save_job_progress", save)
+    claimed = units_export.ClaimedUnitsDatasetExportJob(BINDING_ID, GEOMETRY_ID, REACTION_ID)
+    destination = tmp_path / "units.npy"
+    result = await units_export.build_units_ts_dataset_file(claimed, destination)
+    assert result == (12, 1, {"missing_atom_mapping": 1})
+    assert [c.args[1] for c in save.await_args_list] == [0, 11, 12]
+    assert [c.args[1] for c in read_page.await_args_list] == [
+        None,
+        BINDING_ID,
+        UUID(int=11),
+        UUID(int=12),
+    ]
+    assert b"tricycle_reaction_db" not in destination.read_bytes()
+    with destination.open("rb") as stream:
+        assert np.lib.format.read_magic(stream) == (1, 0)
+        assert np.lib.format.read_array_header_1_0(stream) == ((12,), False, np.dtype(object))
+    dataset = np.load(destination, allow_pickle=True)
+    assert dataset.shape == (12,) and dataset.dtype == object
+    for record in dataset:
+        assert type(record) is tuple and len(record) == 6
+        atoms, coordinates, features, molecule, fragments, reactive = record
+        np.testing.assert_array_equal(atoms, [8, 6])
+        np.testing.assert_array_equal(coordinates, [[20, 3, 4], [10, 1, 2]])
+        assert coordinates.dtype == np.float32
+        assert len(features) == 6 and features[0].shape == (2, 10)
+        assert [atom.GetAtomMapNum() for atom in molecule.GetAtoms()] == [1, 2]
+        assert fragments == ((0, 1),)
+        np.testing.assert_array_equal(reactive, [0, 1])
 
 
 @pytest.mark.asyncio

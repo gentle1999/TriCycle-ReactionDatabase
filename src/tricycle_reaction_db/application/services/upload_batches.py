@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, case, cast, func, or_, update
+from sqlalchemy import and_, case, cast, func, or_, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import IntegrityError
 from sqlmodel import col, select
@@ -271,6 +271,60 @@ def _mark_ingestion_processing(
     ingestion.worker_lease_expires_at = lease_expires_at
     ingestion.error_code = None
     ingestion.error_message = None
+
+
+async def _lease_ingestions(
+    session: AsyncSession,
+    leases: dict[UUID, UUID],
+    *,
+    now: datetime,
+    expires_at: datetime,
+) -> None:
+    """Lease by unique artifact ID and publish all visibility changes before commit."""
+    artifact_id = col(ArtifactIngestion.artifact_file_id)
+    bulk = len(leases) > 1
+    if bulk:
+        # Otherwise the row trigger replans the visibility graph once per
+        # status change, even for new files with no frames. This transaction
+        # owns the locked ingestions and never commits a deferred refresh.
+        await session.execute(text("SET LOCAL tricycle.defer_profile_source_visibility = 'on'"))
+    await session.exec(
+        update(ArtifactIngestion)
+        .where(artifact_id.in_(leases))
+        .values(
+            status=ArtifactIngestionStatus.PROCESSING,
+            started_at=now,
+            completed_at=None,
+            processing_attempt_count=col(ArtifactIngestion.processing_attempt_count) + 1,
+            worker_lease_id=case(
+                leases, value=artifact_id, else_=col(ArtifactIngestion.worker_lease_id)
+            ),
+            worker_lease_expires_at=expires_at,
+            error_code=None,
+            error_message=None,
+        )
+    )
+    if bulk:
+        await session.execute(text("SET LOCAL tricycle.defer_profile_source_visibility = 'off'"))
+        # Same reverse dependencies as the ingestion trigger, across every
+        # revision. A shared profile only needs one evaluation. Avoid calling
+        # the SQL function at all when none of the files has a profile.
+        await session.execute(
+            text(
+                """
+                SELECT refresh_thermodynamic_profile_source_visibility(
+                    array_agg(DISTINCT source.profile_id)
+                )
+                FROM parse_revision revision
+                JOIN calculation_frame frame ON frame.parse_revision_id = revision.id
+                JOIN mapped_reaction_thermodynamic_profile_source source
+                    ON source.calculation_frame_id = frame.id
+                WHERE revision.artifact_file_id = ANY(CAST(:artifacts AS uuid[]))
+                HAVING count(*) > 0
+                """
+            ),
+            {"artifacts": list(leases)},
+        )
 
 
 def _reset_ingestion_to_pending(ingestion: ArtifactIngestion) -> None:
@@ -2010,7 +2064,7 @@ class UploadBatchService:
         jobs: list[PendingIngestionJob] = []
         async with session_factory() as session:
             rows = (await session.exec(statement)).all()
-            lease_by_ingestion_id: dict[UUID, UUID] = {}
+            lease_by_artifact_id: dict[UUID, UUID] = {}
             lease_expires_at = now + timedelta(
                 seconds=settings.ingestion.upload_worker_lease_seconds
             )
@@ -2018,7 +2072,7 @@ class UploadBatchService:
                 ingestion_id = _required_uuid(ingestion.id, "ArtifactIngestion")
                 artifact_id = _required_uuid(artifact.id, "ArtifactFile")
                 lease_id = uuid4()
-                lease_by_ingestion_id[ingestion_id] = lease_id
+                lease_by_artifact_id[artifact_id] = lease_id
                 jobs.append(
                     PendingIngestionJob(
                         project_id=artifact.project_id,
@@ -2030,25 +2084,8 @@ class UploadBatchService:
                     )
                 )
             if jobs:
-                await session.exec(
-                    update(ArtifactIngestion)
-                    .where(col(ArtifactIngestion.id).in_(lease_by_ingestion_id))
-                    .values(
-                        status=ArtifactIngestionStatus.PROCESSING,
-                        started_at=now,
-                        completed_at=None,
-                        processing_attempt_count=(
-                            col(ArtifactIngestion.processing_attempt_count) + 1
-                        ),
-                        worker_lease_id=case(
-                            lease_by_ingestion_id,
-                            value=col(ArtifactIngestion.id),
-                            else_=col(ArtifactIngestion.worker_lease_id),
-                        ),
-                        worker_lease_expires_at=lease_expires_at,
-                        error_code=None,
-                        error_message=None,
-                    )
+                await _lease_ingestions(
+                    session, lease_by_artifact_id, now=now, expires_at=lease_expires_at
                 )
                 await session.commit()
         return jobs
@@ -2225,9 +2262,12 @@ class UploadBatchService:
 
         settings = get_settings()
         resolved_limit = limit or settings.ingestion.upload_worker_concurrency
-        await cls.reconcile_completed_staged_items(limit=max(512, resolved_limit))
         now = datetime.now(UTC)
         jobs: list[UploadProcessingJob] = []
+        claimable = or_(
+            col(ArtifactIngestion.id).is_(None),
+            ~completed_staged_ingestion_predicate(),
+        )
         statement = (
             select(UploadBatchItem, UploadBatch)
             .join(UploadBatch, col(UploadBatch.id) == col(UploadBatchItem.batch_id))
@@ -2236,10 +2276,6 @@ class UploadBatchService:
                 col(ArtifactIngestion.artifact_file_id) == col(UploadBatchItem.artifact_file_id),
             )
             .where(
-                or_(
-                    col(ArtifactIngestion.id).is_(None),
-                    ~completed_staged_ingestion_predicate(),
-                ),
                 or_(
                     col(ArtifactIngestion.id).is_(None),
                     col(ArtifactIngestion.status) != ArtifactIngestionStatus.PROCESSING,
@@ -2254,7 +2290,30 @@ class UploadBatchService:
             .with_for_update(skip_locked=True, of=(UploadBatchItem, UploadBatch))
         )
         async with session_factory() as session:
-            rows = (await session.exec(statement)).all()
+            # Inspect just the locked FIFO refill page. Ordinary pending files
+            # never need the multi-table reconciliation and batch recount.
+            page = (await session.execute(statement.add_columns(claimable))).all()
+            if not page:
+                return []
+            if all(ready for _, _, ready in page):
+                rows = [(item, batch) for item, batch, _ in page]
+            else:
+                # A sibling already finished. Recheck under the ingestion lock,
+                # then re-read the batch counters changed by the SQL update.
+                # The startup sweep still recovers interrupted older work.
+                await reconcile_completed_staged_items(
+                    session, limit=max(512, resolved_limit), now=now, scan_all=True
+                )
+                rows = list(
+                    (
+                        await session.exec(
+                            statement.where(claimable).execution_options(populate_existing=True)
+                        )
+                    ).all()
+                )
+                if not rows:
+                    await session.commit()
+                    return []
             artifact_ids = {
                 item.artifact_file_id for item, _batch in rows if item.artifact_file_id is not None
             }
@@ -2272,7 +2331,7 @@ class UploadBatchService:
                 and _source_metadata_has_authoritative_atom_order(metadata)
             }
             await session.exec(
-                select(ArtifactIngestion)
+                select(col(ArtifactIngestion.id))
                 .where(col(ArtifactIngestion.artifact_file_id).in_(artifact_ids))
                 .with_for_update()
             )
@@ -2428,27 +2487,9 @@ class UploadBatchService:
                     )
                 )
 
-            ingestion_artifact_ids = list(lease_by_artifact_id)
-            if ingestion_artifact_ids:
-                await session.exec(
-                    update(ArtifactIngestion)
-                    .where(col(ArtifactIngestion.artifact_file_id).in_(ingestion_artifact_ids))
-                    .values(
-                        status=ArtifactIngestionStatus.PROCESSING,
-                        started_at=now,
-                        completed_at=None,
-                        processing_attempt_count=(
-                            col(ArtifactIngestion.processing_attempt_count) + 1
-                        ),
-                        worker_lease_id=keyed_case(
-                            col(ArtifactIngestion.worker_lease_id),
-                            lease_by_artifact_id,
-                            key_column=col(ArtifactIngestion.artifact_file_id),
-                        ),
-                        worker_lease_expires_at=lease_expires_at,
-                        error_code=None,
-                        error_message=None,
-                    )
+            if lease_by_artifact_id:
+                await _lease_ingestions(
+                    session, lease_by_artifact_id, now=now, expires_at=lease_expires_at
                 )
 
             batch_ids = list(batch_deltas)

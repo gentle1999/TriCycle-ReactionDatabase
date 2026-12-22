@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
@@ -191,3 +194,99 @@ async def test_dataset_worker_purges_legacy_exports_when_it_starts(
     await dataset_worker.UnitsTsDatasetWorker().run(stop_event)
 
     assert calls == ["purge", "expire", "claim", "dispose"]
+
+
+@pytest.mark.asyncio
+async def test_expiry_drains_a_backlog_then_skips_empty_polls(monkeypatch: pytest.MonkeyPatch):
+    stop_event = asyncio.Event()
+    polls = 0
+
+    async def claim_job() -> None:
+        nonlocal polls
+        polls += 1
+        if polls == 5:
+            stop_event.set()
+
+    settings = _settings(mcp_export={"units_dataset_worker_poll_interval_seconds": 0.001})
+    purge = AsyncMock(return_value=0)
+    expire = AsyncMock(side_effect=[1, 1, 0])
+    monkeypatch.setattr(dataset_worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(dataset_worker, "purge_legacy_units_ts_dataset_exports", purge)
+    monkeypatch.setattr(dataset_worker, "expire_units_ts_dataset_exports", expire)
+    monkeypatch.setattr(dataset_worker, "claim_units_ts_dataset_export_job", claim_job)
+    monkeypatch.setattr(dataset_worker, "dispose_engine", AsyncMock())
+
+    await asyncio.wait_for(dataset_worker.UnitsTsDatasetWorker().run(stop_event), timeout=3)
+
+    assert polls == 5
+    assert expire.await_count == 3
+    purge.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_export_renews_lease_during_upload_and_stops_after_completion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claimed = dataset_export.ClaimedUnitsDatasetExportJob(
+        CURRENT_JOB_ID, PROJECT_ID, CURRENT_LEASE_ID
+    )
+    settings = _settings(mcp_export={"units_ts_job_lease_seconds": 0.03})
+    uploading = threading.Event()
+    renewed = threading.Event()
+    renewal_tasks = []
+
+    async def build(job, path: Path):
+        assert job == claimed
+        path.write_bytes(b"test")
+        return 4, 0, {}
+
+    async def save(job):
+        assert job == claimed
+        if uploading.is_set():
+            renewal_tasks.append(asyncio.current_task())
+            renewed.set()
+
+    def put(_settings, _key, _path, _digest, size, _job_id):
+        uploading.set()
+        assert renewed.wait(timeout=3)
+        return SimpleNamespace(bucket="test", size=size)
+
+    complete = AsyncMock(return_value=True)
+    failed = AsyncMock()
+    monkeypatch.setattr(dataset_export, "get_settings", lambda: settings)
+    monkeypatch.setattr(dataset_export, "RustFSSettings", _Settings)
+    monkeypatch.setattr(dataset_export, "build_units_ts_dataset_file", build)
+    monkeypatch.setattr(dataset_export, "_save_job_progress", save)
+    monkeypatch.setattr(dataset_export, "_put_export_file", put)
+    monkeypatch.setattr(dataset_export, "_mark_job_completed", complete)
+    monkeypatch.setattr(dataset_export, "_mark_job_failed", failed)
+
+    await dataset_export.process_units_ts_dataset_export_job(claimed)
+
+    complete.assert_awaited_once()
+    failed.assert_not_awaited()
+    assert renewal_tasks and all(task.cancelled() for task in renewal_tasks)
+
+
+@pytest.mark.asyncio
+async def test_lost_export_lease_stops_progress_and_does_not_reset_page_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claimed = dataset_export.ClaimedUnitsDatasetExportJob(
+        CURRENT_JOB_ID, PROJECT_ID, CURRENT_LEASE_ID
+    )
+    session = _Session([])
+
+    @asynccontextmanager
+    async def factory():
+        yield session
+
+    monkeypatch.setattr(dataset_export, "session_factory", factory)
+    monkeypatch.setattr(dataset_export, "get_settings", _settings)
+    with pytest.raises(dataset_export._ExportLeaseLost):
+        await dataset_export._save_job_progress(claimed)
+    statement = str(session.statements[0])
+    assert "lease_id" in statement and "lease_expires_at" in statement
+    assert all(
+        field not in statement for field in ("sample_count", "skipped_count", "skip_reasons")
+    )

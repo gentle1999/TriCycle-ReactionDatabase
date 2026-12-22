@@ -1,8 +1,10 @@
 """Bounded dependency audits recover refresh work even when no queue row exists."""
 
 from dataclasses import dataclass
+from typing import Any, cast
 from uuid import UUID
 
+from sqlalchemy.orm import load_only
 from sqlmodel import Session, col, select
 
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics import (
@@ -39,7 +41,22 @@ def recover_profile_refresh_dependencies(
     """
     if batch_size < 1:
         raise ValueError("batch_size must be positive")
-    statement = select(MappedReaction).order_by(col(MappedReaction.id)).limit(batch_size)
+    # The full mapped structures are large. Only affected reactions need the
+    # locked re-read performed by enqueue_mapped_reaction_profile_refresh.
+    reaction_orm = cast(Any, MappedReaction)
+    statement = (
+        select(MappedReaction)
+        .options(
+            load_only(
+                reaction_orm.id,
+                reaction_orm.thermodynamic_profile_generation,
+                reaction_orm.thermodynamic_profile_materialized_generation,
+                reaction_orm.thermodynamic_profile_policy_version,
+            )
+        )
+        .order_by(col(MappedReaction.id))
+        .limit(batch_size)
+    )
     if after_id is not None:
         statement = statement.where(col(MappedReaction.id) > after_id)
     page = session.exec(statement).all()

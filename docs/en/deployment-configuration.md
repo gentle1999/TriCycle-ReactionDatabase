@@ -178,6 +178,9 @@ the previous legacy bulk bypass.
 Run the independent `profile-refresh-worker` to consume the durable profile queue.
 It also audits all mapped reactions in ID-ordered pages, including when the queue
 is empty. `TRICYCLE_PROFILE_REFRESH_WORKER_AUDIT_BATCH_SIZE` defaults to 256.
+After a complete sweep the next audit waits 300 seconds by default. Set
+`TRICYCLE_PROFILE_REFRESH_WORKER_AUDIT_PAUSE_SECONDS=0` to disable this pause.
+Queued jobs continue on their usual polling schedule throughout the pause.
 Canonical-equivalent legacy topology references, unmaterialized generations, and
 outdated policy versions recover missing queue entries. Each iteration processes
 at most four refresh microbatches (32 reactions each by default), then waits for
@@ -197,6 +200,28 @@ TS inference endpoints and path node bindings all keep a topology active. Retire
 the catalog entry and detail while preserving its ID and history. Adding evidence restores
 visibility in the same transaction. See the [worker settings](environment/ingestion-workers.md)
 for the batch size, polling interval and grace period.
+
+**Connection limits and worker progress**
+
+Compose caps each API process at 36 pool connections, the upload process at 32
+and each maintenance process at 3. Configure these with
+`TRICYCLE_API_DATABASE_CONNECTION_BUDGET`, `TRICYCLE_UPLOAD_DATABASE_CONNECTION_BUDGET`
+and `TRICYCLE_MAINTENANCE_DATABASE_CONNECTION_BUDGET`. Each pool uses the smaller
+of its role budget and the sum of `TRICYCLE_DATABASE_POOL_SIZE` and
+`TRICYCLE_DATABASE_MAX_OVERFLOW`. One API, one upload process and three
+maintenance processes have a combined ceiling of 77. Account for each
+additional process or replica and reserve connections for administration,
+migrations and other clients.
+
+All four workers publish a container-local timestamp after a successful poll
+or progress on a task. Probes read it without connecting to PostgreSQL. The
+default thresholds are 90 seconds idle and 300 seconds busy, extended for long
+poll intervals. An unhealthy probe is diagnostic and leaves work running.
+Check tasks, locks and logs before deciding to restart. Internal metrics
+`tricycle_worker_queue_rows` and `tricycle_worker_queue_oldest_wait_seconds`
+cover upload, profile and UniTS queues. Use cursor progress and full-cycle logs
+for topology audits. `tricycle_database_service_connections` groups database
+connections by service.
 
 This model recommends exactly one `upload-worker` instance in production: it is
 the boundary for the shared MolOP process pool and the single active persistence

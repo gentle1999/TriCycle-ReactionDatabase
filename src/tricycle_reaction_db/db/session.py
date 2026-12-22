@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlmodel.ext.asyncio.session import AsyncSession
 
 from tricycle_reaction_db.application.query_cost import QueryStatementTimeout
-from tricycle_reaction_db.core.config import get_settings
+from tricycle_reaction_db.core.config import RuntimeSettings, get_settings
 from tricycle_reaction_db.core.observability import STATEMENT_TIMEOUTS
 
 
@@ -19,13 +19,20 @@ class DatabaseStatus(TypedDict):
     rdkit_extension_version: str
 
 
+def _pool_limits(runtime: RuntimeSettings) -> tuple[int, int]:
+    """Apply a per-process ceiling without increasing either operator limit."""
+    size = min(runtime.database_pool_size, runtime.database_connection_budget)
+    return size, min(runtime.database_max_overflow, runtime.database_connection_budget - size)
+
+
 settings = get_settings()
 logger = logging.getLogger(__name__)
+_pool_size, _max_overflow = _pool_limits(settings.runtime)
 engine = create_async_engine(
     settings.runtime.database_url,
     pool_pre_ping=True,
-    pool_size=settings.runtime.database_pool_size,
-    max_overflow=settings.runtime.database_max_overflow,
+    pool_size=_pool_size,
+    max_overflow=_max_overflow,
     pool_timeout=settings.runtime.database_pool_timeout_seconds,
     connect_args={"options": f"-c statement_timeout={settings.runtime.query_statement_timeout_ms}"},
 )

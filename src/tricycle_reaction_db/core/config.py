@@ -70,6 +70,7 @@ class RuntimeSettings(_TricycleSettingsBase):
     # configured to process more than the conservative default batch.
     database_pool_size: int = Field(default=5, ge=1, le=256)
     database_max_overflow: int = Field(default=10, ge=0, le=512)
+    database_connection_budget: int = Field(default=768, ge=1, le=768)
     database_pool_timeout_seconds: float = Field(default=30.0, gt=0.0, le=600.0)
     query_statement_timeout_ms: int = Field(default=15_000, ge=100, le=300_000)
     slow_query_threshold_ms: int = Field(default=500, ge=1, le=300_000)
@@ -214,6 +215,7 @@ class IngestionWorkerSettings(_TricycleSettingsBase):
         le=300.0,
     )
     profile_refresh_worker_audit_batch_size: int = Field(default=256, ge=1, le=2_048)
+    profile_refresh_worker_audit_pause_seconds: float = Field(default=300, ge=0, le=86_400)
     topology_retirement_worker_poll_interval_seconds: float = Field(default=2.0, gt=0.05, le=300)
     topology_retirement_worker_batch_size: int = Field(default=512, ge=1, le=2_048)
     topology_retirement_grace_seconds: int = Field(default=60, ge=0, le=86_400)
@@ -667,6 +669,9 @@ class ComposeBuildSettings(BaseSettings):
     )
     tricycle_compose_rustfs_endpoint_url: str = "http://rustfs:9000"
     tricycle_upload_worker_statement_timeout_ms: int = Field(default=120_000, ge=100, le=300_000)
+    tricycle_api_database_connection_budget: int = Field(default=36, ge=1, le=768)
+    tricycle_upload_database_connection_budget: int = Field(default=32, ge=1, le=768)
+    tricycle_maintenance_database_connection_budget: int = Field(default=3, ge=1, le=768)
     tricycle_profile_refresh_statement_timeout_ms: int = Field(default=120_000, ge=100, le=300_000)
     tricycle_units_dataset_worker_statement_timeout_ms: int = Field(
         default=120_000, ge=100, le=300_000

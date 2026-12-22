@@ -71,3 +71,34 @@ async def test_worker_audits_without_queue_and_bounds_draining(monkeypatch, fail
     assert limits == [128, 128]
     assert len(commits) == (1 if fail_first_audit else 2)
     worker.dispose_engine.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_audit_pause_does_not_pause_job_consumption(monkeypatch):
+    stop = asyncio.Event()
+    session = AsyncMock()
+    session.run_sync.return_value = ProfileDependencyAudit(2, 0, 0, None)
+    context = AsyncMock()
+    context.__aenter__.return_value = session
+    drains = 0
+
+    async def drain(**kwargs):
+        nonlocal drains
+        drains += 1
+        if drains == 4:
+            stop.set()
+        return True
+
+    settings = _settings(
+        ingestion={
+            "profile_refresh_worker_poll_interval_seconds": 0.001,
+            "profile_refresh_worker_audit_pause_seconds": 300,
+        }
+    )
+    monkeypatch.setattr(worker, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker, "session_factory", lambda: context)
+    monkeypatch.setattr(worker, "refresh_pending_mapped_reaction_profiles", drain)
+    monkeypatch.setattr(worker, "dispose_engine", AsyncMock())
+    await asyncio.wait_for(worker.ThermodynamicProfileRefreshWorker().run(stop), 2)
+    session.commit.assert_awaited_once()
+    assert drains == 4

@@ -8,10 +8,11 @@ from hashlib import sha256
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, event
 from sqlalchemy.ext.asyncio import async_sessionmaker
 from sqlmodel import col, select
 from sqlmodel.ext.asyncio.session import AsyncSession
+from test_domain_query_filters import _create_domain_sample
 
 from tricycle_reaction_db.application.dtos import ArtifactUploadResult
 from tricycle_reaction_db.application.services import upload_batches as module
@@ -23,6 +24,8 @@ from tricycle_reaction_db.application.services.upload_batches import (
 from tricycle_reaction_db.db.models import (
     ArtifactFile,
     ArtifactIngestion,
+    MappedReactionThermodynamicProfile,
+    MappedReactionThermodynamicProfileSource,
     ParseRevision,
     UploadBatch,
     UploadBatchItem,
@@ -34,6 +37,7 @@ from tricycle_reaction_db.domain.enums import (
     ParseStatus,
     SourceFormat,
     StorageStatus,
+    ThermodynamicProfileSourceVisibility,
     UploadBatchItemStatus,
     UploadBatchStatus,
 )
@@ -243,6 +247,102 @@ async def test_a_completed_old_result_does_not_suppress_required_reparse(monkeyp
             current = await session.get(ArtifactIngestion, ingestion.id)
             assert current.status is ArtifactIngestionStatus.PROCESSING
             assert current.worker_lease_id == jobs[0].lease_id
+
+
+@pytest.mark.asyncio
+async def test_pending_queue_skips_recount_and_empty_refill(monkeypatch):
+    async def unexpected(*args, **kwargs):
+        pytest.fail("a pending-only queue must not run the reconciliation update")
+
+    monkeypatch.setattr(module, "reconcile_completed_staged_items", unexpected)
+    async with queue_case(monkeypatch, status=ArtifactIngestionStatus.PENDING) as case:
+        _, artifact, *_ = case
+        jobs = await UploadBatchService.claim_processing(limit=24)
+        assert [job.artifact_file_id for job in jobs] == [artifact.id]
+        assert not await UploadBatchService.claim_processing(limit=24)
+
+
+@pytest.mark.asyncio
+async def test_bulk_claim_hides_reparsed_profile_and_restores_row_triggers(monkeypatch):
+    profile = MappedReactionThermodynamicProfile
+    async with queue_case(
+        monkeypatch, status=ArtifactIngestionStatus.PENDING, copies=2, with_revision=False
+    ) as case:
+        factory, artifact, _, _, items, _ = case
+        async with factory() as session:
+            samples = [await session.run_sync(_create_domain_sample) for _ in range(2)]
+            profile_ids = []
+            for sample in samples:
+                row = (
+                    await session.exec(
+                        select(profile).where(col(profile.mapped_reaction_id) == sample[6].id)
+                    )
+                ).one()
+                row.source_evidence_complete = True
+                await session.flush()
+                session.add(
+                    MappedReactionThermodynamicProfileSource(
+                        profile_id=row.id, calculation_frame_id=sample[1].id
+                    )
+                )
+                profile_ids.append(row.id)
+            # Only the first existing artifact is requested for reparse.
+            item = await session.get(UploadBatchItem, items[1].id)
+            item.artifact_file_id = samples[0][10].id
+            item.updated_at = datetime.now(UTC)
+            await session.commit()
+
+        async def visibility():
+            async with factory() as session:
+                return [
+                    (await session.get(profile, key)).source_visibility_status
+                    for key in profile_ids
+                ]
+
+        visible = ThermodynamicProfileSourceVisibility.VISIBLE
+        assert await visibility() == [visible, visible]
+        jobs = await UploadBatchService.claim_processing(limit=2)
+        assert {job.artifact_file_id for job in jobs} == {artifact.id, samples[0][10].id}
+        assert await visibility() == [ThermodynamicProfileSourceVisibility.HIDDEN, visible]
+        async with factory() as session:
+            ingestion = await session.get(ArtifactIngestion, samples[0][9].id)
+            ingestion.status = ArtifactIngestionStatus.SUCCEEDED
+            ingestion.completed_at = datetime.now(UTC)
+            await session.commit()
+        assert await visibility() == [visible, visible]
+
+
+@pytest.mark.asyncio
+async def test_bulk_compatibility_claim_rolls_back_on_visibility_failure(monkeypatch):
+    async with queue_case(monkeypatch, status=ArtifactIngestionStatus.PENDING) as case:
+        factory, *_ = case
+        async with factory() as session:
+            samples = [await session.run_sync(_create_domain_sample) for _ in range(2)]
+            for sample in samples:
+                ingestion = sample[9]
+                ingestion.status = ArtifactIngestionStatus.PENDING
+                ingestion.started_at = ingestion.completed_at = None
+            await session.commit()
+
+        def fail_refresh(conn, cursor, statement, parameters, context, executemany):
+            if "SELECT refresh_thermodynamic_profile_source_visibility(" in statement:
+                raise RuntimeError("simulated visibility failure")
+
+        conn = factory.kw["bind"].sync_connection
+        event.listen(conn, "before_cursor_execute", fail_refresh)
+        try:
+            with pytest.raises(RuntimeError, match="simulated visibility failure"):
+                await UploadBatchService.claim_pending_ingestions(limit=2)
+        finally:
+            event.remove(conn, "before_cursor_execute", fail_refresh)
+        async with factory() as session:
+            for sample in samples:
+                ingestion = await session.get(ArtifactIngestion, sample[9].id)
+                assert ingestion.status is ArtifactIngestionStatus.PENDING
+                assert ingestion.worker_lease_id is None
+        jobs = await UploadBatchService.claim_pending_ingestions(limit=2)
+        assert {job.ingestion_id for job in jobs} == {sample[9].id for sample in samples}
+        assert len({job.lease_id for job in jobs}) == 2
 
 
 @pytest.mark.asyncio

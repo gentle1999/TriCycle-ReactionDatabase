@@ -492,6 +492,7 @@ def test_exact_geometry_preload_does_not_issue_per_row_field_queries():
                             assert geometry.multiplicity in (1, 3, 5)
                             assert geometry.mol.GetNumAtoms() == molecule.GetNumAtoms()
                         assert len(statements) == 1
+                        assert "exact_geometry_inputs.project_id" in statements[0]
                     finally:
                         event.remove(engine, "before_cursor_execute", capture)
             finally:

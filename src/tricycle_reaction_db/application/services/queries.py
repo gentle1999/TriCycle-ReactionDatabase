@@ -92,6 +92,12 @@ from tricycle_reaction_db.application.query_cost import (
 from tricycle_reaction_db.application.services.artifact_content import (
     artifact_preview_available,
 )
+from tricycle_reaction_db.application.services.artifact_counts import (
+    artifact_count_expression,
+    can_share_artifact_count,
+    deduplicate_artifacts,
+    workspace_artifact_count,
+)
 from tricycle_reaction_db.application.services.authorization import ProjectPermission
 from tricycle_reaction_db.application.services.geometry_energy import (
     GeometryEnergyComposite,
@@ -620,9 +626,6 @@ def _logical_reaction_totals_statement(
         .where(
             col(MappedReactionNode.mapped_reaction_id).in_(select(matched_mapped_ids.c.id)),
             col(MappedReactionNode.role) == "transition_state",
-            geometry_has_thermodynamic_property_predicate(
-                col(MappedReactionNodeGeometry.geometry_id)
-            ),
         )
     )
     if scope.uses_project_owned_fast_path:
@@ -634,10 +637,16 @@ def _logical_reaction_totals_statement(
         transition_state_count = transition_state_count.join(
             ProjectGeometryCatalog,
             col(ProjectGeometryCatalog.geometry_id) == col(MappedReactionNodeGeometry.geometry_id),
-        ).where(scope.owns(col(ProjectGeometryCatalog.project_id)))
+        ).where(
+            scope.owns(col(ProjectGeometryCatalog.project_id)),
+            col(ProjectGeometryCatalog.has_thermodynamic_property),
+        )
     else:
         transition_state_count = transition_state_count.where(
-            geometry_id_is_visible(scope, col(MappedReactionNodeGeometry.geometry_id))
+            geometry_id_is_visible(scope, col(MappedReactionNodeGeometry.geometry_id)),
+            geometry_has_thermodynamic_property_predicate(
+                col(MappedReactionNodeGeometry.geometry_id)
+            ),
         )
     return select(
         logical_count.scalar_subquery(),
@@ -1716,19 +1725,6 @@ def _ordered_sort_expression(expression: Any, direction: str) -> Any:
 _ARTIFACT_RUNTIME_PROBE_LIMIT = 10_000
 
 
-def _deduplicate_artifacts(scope: QueryVisibilityScope) -> bool:
-    # The project/digest unique constraint already covers single-project views.
-    return scope.workspace and len(scope.project_ids) > 1
-
-
-def artifact_count_expression(scope: QueryVisibilityScope) -> Any:
-    # SHA-256 is lowercase ASCII. Locale-aware comparisons add cost without
-    # changing either digest equality or the user-selected file order.
-    if _deduplicate_artifacts(scope):
-        return func.count(func.distinct(col(ArtifactFile.content_sha256).collate("C")))
-    return func.count()
-
-
 class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
     """Browse immutable calculation and manifest artifacts."""
 
@@ -1837,7 +1833,7 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
                 col(ArtifactFile.original_filename).ilike(f"%{original_filename_contains}%")
             )
 
-        deduplicate = _deduplicate_artifacts(scope)
+        deduplicate = deduplicate_artifacts(scope)
         count_statement = sqlmodel_select(artifact_count_expression(scope)).select_from(
             ArtifactFile
         )
@@ -1857,11 +1853,13 @@ class ArtifactQueryService(UseCaseService):  # type: ignore[misc]
         cursor_mode = cursor is not None
         decoded_cursor = _decode_artifact_cursor(cursor) if cursor else None
         async with session_factory() as session:
-            total = (
-                -1
-                if cursor_mode
-                else int((await session.exec(count_statement.where(*filters))).one())
-            )
+            if cursor_mode:
+                total = -1
+            elif len(filters) == 1 and can_share_artifact_count(scope):
+                await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
+                total = await workspace_artifact_count(session, scope)
+            else:
+                total = int((await session.exec(count_statement.where(*filters))).one())
             if not cursor_mode and offset >= total:
                 return ArtifactPage(
                     items=[], page=PageInfo(total=total, limit=limit, offset=offset)
@@ -2776,7 +2774,37 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
                 counts["thermodynamic_geometry_count"],
                 counts["conformer_count"],
             )
-        statement = projection.where(*predicates).order_by(*order_by).offset(offset).limit(limit)
+        if (
+            scope.uses_project_owned_fast_path
+            and thermodynamic_only is not None
+            and sort_by == "created_at"
+            and filter_expression is None
+            and not indexed
+            and not computed
+            and similarity_fingerprint is None
+        ):
+            # The non-null formula FK and migration 0036 guarantee a single
+            # formula with the same owner. Sort narrow keys first, and defer
+            # the wide formula, descriptor and display-count work to this page.
+            keys = sqlmodel_select(col(MolecularTopology.id)).where(
+                scope.owns(col(MolecularTopology.project_id)),
+                col(MolecularTopology.retired_at).is_(None),
+            )
+            if thermodynamic_only:
+                keys = with_counts(keys).where(
+                    col(TopologyGeometryCount.thermodynamic_geometry_count) > 0
+                )
+            count_statement = keys.with_only_columns(func.count(), maintain_column_froms=True)
+            page_ids = keys.order_by(*order_by).offset(offset).limit(limit).subquery()
+            statement = (
+                projection.join(page_ids, page_ids.c.id == col(MolecularTopology.id))
+                .where(*predicates)
+                .order_by(*order_by)
+            )
+        else:
+            statement = (
+                projection.where(*predicates).order_by(*order_by).offset(offset).limit(limit)
+            )
         async with session_factory() as session:
             if similarity_threshold_setting is not None and search.minimum_similarity is not None:
                 await session.exec(
@@ -2799,7 +2827,7 @@ class MolecularTopologyQueryService(UseCaseService):  # type: ignore[misc]
             if candidate_count is not None and len(predicates) == len(candidate_predicates):
                 total = candidate_count
             else:
-                total = int((await session.exec(count_statement)).one())
+                total = int((await session.execute(count_statement)).scalar_one())
             rows = (await session.exec(statement)).all()
         return rows, PageInfo(total=total, limit=limit, offset=offset)
 

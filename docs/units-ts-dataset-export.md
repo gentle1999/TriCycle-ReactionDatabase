@@ -32,9 +32,19 @@ streaming exports, use the REST JSONL endpoint below.
 The API only enqueues work. The `units-ts-dataset-worker` Compose service claims
 the durable job, builds the NPY file, and uploads it to RustFS. Apply the
 `0059_units_ts_dataset_export` migration and run that service alongside the API
-to enable exports. The NPY download itself is streamed from RustFS, but the NPY
-dataset is fully assembled by the worker before that download link becomes
-available. This is required by the current UniTS object-array export.
+to enable exports. The worker reads one database page at a time, serializes
+records incrementally and finalizes the NPY header with the accepted sample
+count. It renews the job lease during conversion, checksum calculation and
+upload. The download link becomes usable after the upload completes.
+
+Allow enough temporary space for the complete file. The writer omits pickle
+memoization for the independent, acyclic UniTS records, so repeated values can
+make files larger. The reader still loads the full object array in memory.
+Use the JSONL endpoint below for bounded-memory consumption.
+
+The worker checks for expired exports once a minute while the cleanup queue is
+empty and drains pending deletions on successive polls. Download authorization
+enforces the expiration time independently of object deletion.
 
 On startup and every five minutes, the worker also removes historical exports
 from the obsolete flat-key layout

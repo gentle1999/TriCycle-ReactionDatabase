@@ -4,6 +4,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import pytest
@@ -43,6 +44,71 @@ def _job(
         lease_id=UUID(f"00000000-0000-7000-0004-{item_id:012d}"),
         source_atom_order_authoritative=source_atom_order_authoritative,
     )
+
+
+@pytest.mark.asyncio
+async def test_idle_backoff_resets_as_soon_as_work_arrives(monkeypatch):
+    settings = application_settings(
+        _env_file=None, ingestion={"upload_worker_poll_interval_seconds": 0.1}
+    )
+    worker = UploadBatchWorker()
+    delays = []
+    cycles = iter([False] * 6 + [True, False, False])
+
+    async def cycle(stop):
+        return next(cycles)
+
+    async def sleep(delay):
+        delays.append(delay)
+        if len(delays) == 8:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(UploadBatchService, "recover_stale", AsyncMock(return_value=0))
+    monkeypatch.setattr(
+        UploadBatchService, "reconcile_completed_staged_items", AsyncMock(return_value=0)
+    )
+    monkeypatch.setattr(worker, "_run_streaming_cycle", cycle)
+    monkeypatch.setattr(worker_module.asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await worker.run()
+    assert delays == [0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 0.1, 0.2]
+
+
+@pytest.mark.asyncio
+async def test_idle_cycle_has_no_background_tasks_or_empty_info_logs(monkeypatch, caplog):
+    worker = UploadBatchWorker()
+    monkeypatch.setattr(worker, "_claim_stream_jobs", AsyncMock(return_value=[]))
+    renew = AsyncMock()
+    monkeypatch.setattr(worker, "_renew_stream_leases", renew)
+    with caplog.at_level("INFO"):
+        assert not await worker._run_streaming_cycle()
+    renew.assert_not_called()
+    assert "parsed files=0" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_background_statistics_do_not_lose_concurrent_uploads(monkeypatch):
+    worker = UploadBatchWorker()
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+    batches = []
+
+    async def refresh(project_ids, *, reason):
+        batches.append(set(project_ids))
+        entered.set()
+        await resume.wait()
+        return True
+
+    monkeypatch.setattr(worker_module, "refresh_project_statistics", refresh)
+    worker._mark_statistics_dirty([PROJECT_A])
+    task = asyncio.create_task(worker._flush_statistics())
+    await asyncio.wait_for(entered.wait(), 1)
+    worker._mark_statistics_dirty([PROJECT_A, PROJECT_B])
+    resume.set()
+    await task
+    await worker._flush_statistics()
+    assert batches == [{PROJECT_A}, {PROJECT_A, PROJECT_B}]
 
 
 @pytest.mark.asyncio

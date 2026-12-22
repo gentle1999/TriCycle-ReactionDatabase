@@ -1,7 +1,9 @@
 """Read-only queries for normalized geometry and ingestion provenance."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from datetime import datetime
 from typing import Any, cast
 from uuid import UUID
 
@@ -10,10 +12,11 @@ from molalchemy.rdkit.functions import dice_sml, mol_from_smiles, morganbv_fp, t
 from molalchemy.types import CString
 from nexusx import UseCaseService, query  # type: ignore[import-untyped]
 from rdkit import Chem
-from sqlalchemy import Text, and_, desc, func, literal, not_, or_, select, true
+from sqlalchemy import Text, and_, desc, func, literal, not_, or_, select, true, union_all
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.orm import defer, selectinload
 from sqlmodel import col
+from sqlmodel.ext.asyncio.session import AsyncSession
 
 from tricycle_reaction_db.application.dtos import (
     ArtifactIngestionPage,
@@ -114,6 +117,7 @@ from tricycle_reaction_db.db.models import (
     MolecularTopologyDerivation,
     ParseRevision,
     ProjectGeometryCatalog,
+    ProjectGeometryCatalogCount,
     ScientificArray,
     ScientificArrayAssignment,
     TopologyGeometryCount,
@@ -301,6 +305,112 @@ def _transition_state_geometry_ids(scope: Any) -> Any:
             mapped_reaction_id_is_visible(scope, col(MappedReactionNode.mapped_reaction_id))
         )
     return statement.distinct()
+
+
+_MAX_CATALOG_STREAMS = 64
+
+
+def _catalog_page_projects(
+    bounds: Sequence[tuple[UUID, int, datetime, datetime]], offset: int, limit: int
+) -> tuple[frozenset[UUID], int, int]:
+    """Drop only projects provably before or after the page, including timestamp ties."""
+    owners = set()
+    skipped = retained = 0
+    for owner, count, first, last in bounds:
+        # At most this many rows can sort at or before our last timestamp.
+        if sum(n for _, n, lo, _ in bounds if lo <= last) <= offset:
+            skipped += count
+        # Strict inequality keeps all possible UUID tie breakers in the merge.
+        elif sum(n for _, n, _, hi in bounds if hi < first) < offset + limit:
+            owners.add(owner)
+            retained += count
+    return frozenset(owners), retained, offset - skipped
+
+
+async def _nonthermal_page_window(
+    session: AsyncSession, scope: QueryVisibilityScope, total: int, offset: int, limit: int
+) -> tuple[QueryVisibilityScope, int, int]:
+    """Use per-project index endpoints to avoid scanning unrelated import periods."""
+    if (
+        not scope.workspace
+        or not scope.uses_project_geometry_catalog
+        or not 1 < len(scope.project_ids) <= _MAX_CATALOG_STREAMS
+        or min(offset, total - offset - limit) < 4096
+    ):
+        return scope, total, offset
+    owner = col(ProjectGeometryCatalogCount.project_id)
+    same_owner = col(ProjectGeometryCatalog.project_id) == owner
+    thermal = col(ProjectGeometryCatalog.has_thermodynamic_property)
+    created = col(ProjectGeometryCatalog.geometry_created_at)
+    edge = select(created).where(same_owner, ~thermal).limit(1)
+    thermal_count = select(func.count()).where(same_owner, thermal).scalar_subquery()
+    rows = await session.execute(
+        select(
+            owner,
+            col(ProjectGeometryCatalogCount.geometry_count) - thermal_count,
+            edge.order_by(created.asc()).scalar_subquery(),
+            edge.order_by(created.desc()).scalar_subquery(),
+        ).where(scope.owns(owner))
+    )
+    bounds = [
+        (pid, int(count), first, last)
+        for pid, count, first, last in rows
+        if count > 0 and first is not None and last is not None
+    ]
+    if sum(row[1] for row in bounds) != total:
+        return scope, total, offset
+    owners, retained, adjusted = _catalog_page_projects(bounds, offset, limit)
+    return replace(scope, project_ids=owners), retained, adjusted
+
+
+def _catalog_page_ids(
+    scope: QueryVisibilityScope,
+    predicates: Sequence[Any],
+    rank: Any,
+    *,
+    descending: bool,
+    total: int,
+    offset: int,
+    limit: int,
+) -> Any:
+    """Read the nearer end of a non-null (rank, geometry_id) catalog index."""
+    size = max(0, min(limit, total - offset))
+    if not size:
+        return select(col(ProjectGeometryCatalog.geometry_id)).limit(0)
+    tail = total - offset - size
+    reverse = tail < offset
+    skip = tail if reverse else offset
+
+    def order(key: Any, geometry_id: Any) -> tuple[Any, Any]:
+        if descending != reverse:
+            return key.desc(), geometry_id.desc()
+        return key.asc(), geometry_id.asc()
+
+    gid = col(ProjectGeometryCatalog.geometry_id)
+    owner = col(ProjectGeometryCatalog.project_id)
+    # Every page index starts with project_id. A multi-project IN followed
+    # by a global ORDER BY sorts millions of rows. Merge ordered index scans
+    # instead, bounding both the branch count and each project's contribution.
+    if (
+        scope.uses_project_owned_fast_path
+        and scope.workspace
+        and 1 < len(scope.project_ids) <= _MAX_CATALOG_STREAMS
+    ):
+        streams = union_all(
+            *(
+                select(gid, rank.label("page_rank"))
+                .where(owner == project_id, *predicates)
+                .order_by(*order(rank, gid))
+                .limit(skip + size)
+                for project_id in sorted(scope.project_ids)
+            )
+        ).subquery()
+        page = select(streams.c.geometry_id).order_by(
+            *order(streams.c.page_rank, streams.c.geometry_id)
+        )
+    else:
+        page = select(gid).where(scope.owns(owner), *predicates).order_by(*order(rank, gid))
+    return page.offset(skip).limit(size)
 
 
 def _transition_state_catalog_page(
@@ -1132,7 +1242,19 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                 topology_predicates.append(col(MolecularTopology.atom_count) >= minimum_atom_count)
             if maximum_atom_count is not None:
                 topology_predicates.append(col(MolecularTopology.atom_count) <= maximum_atom_count)
-        if uses_catalog_summary:
+        if (
+            uses_catalog_summary
+            and not predicates
+            and not topology_predicates
+            and not requires_geometry_count_join
+            and not requires_topology_count_join
+        ):
+            # The transactionally maintained counts use the same ownership
+            # and retirement boundary as the unfiltered directory.
+            count_statement = select(
+                func.coalesce(func.sum(col(ProjectGeometryCatalogCount.geometry_count)), 0)
+            ).where(scope.owns(col(ProjectGeometryCatalogCount.project_id)))
+        elif uses_catalog_summary:
             # The catalog is the project-owned directory.  The old count
             # joined every catalog row to Geometry even when the only filter
             # was a catalog summary flag; on the production project this made
@@ -1237,7 +1359,16 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
             and not topology_predicates
             and similarity_fingerprint is None
         )
+        catalog_column_sort = (
+            uses_catalog_summary
+            and sort_by in {"created_at", "calculation_count"}
+            and not topology_predicates
+            and not requires_geometry_count_join
+        )
         async with session_factory() as session:
+            if (fast_catalogue_page and uses_catalog_summary) or catalog_column_sort:
+                # The reverse offset and page must refer to the same snapshot.
+                await session.connection(execution_options={"isolation_level": "REPEATABLE READ"})
             ts_page_geometry_ids = None
             if (
                 uses_catalog_summary
@@ -1271,66 +1402,47 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                     ).all()
                 )
             elif fast_catalogue_page and uses_catalog_summary:
-                # Page the narrow catalogue index first. Joining Geometry before
-                # applying OFFSET makes PostgreSQL sort/scan the multi-GB table
-                # for deep pages.
-                thermodynamic_catalog = (
-                    select(col(ProjectGeometryCatalog.geometry_id))
-                    .where(
-                        scope.owns(col(ProjectGeometryCatalog.project_id)),
-                        col(ProjectGeometryCatalog.has_thermodynamic_property),
-                    )
-                    .order_by(
-                        col(ProjectGeometryCatalog.geometry_created_at),
-                        col(ProjectGeometryCatalog.geometry_id),
-                    )
-                )
-                non_thermodynamic_catalog = (
-                    select(col(ProjectGeometryCatalog.geometry_id))
-                    .where(
-                        scope.owns(col(ProjectGeometryCatalog.project_id)),
-                        ~col(ProjectGeometryCatalog.has_thermodynamic_property),
-                    )
-                    .order_by(
-                        col(ProjectGeometryCatalog.geometry_created_at),
-                        col(ProjectGeometryCatalog.geometry_id),
-                    )
-                )
-                thermodynamic_total = int(
-                    (
-                        await session.execute(
-                            select(func.count())
-                            .select_from(ProjectGeometryCatalog)
-                            .where(
-                                scope.owns(col(ProjectGeometryCatalog.project_id)),
-                                col(ProjectGeometryCatalog.has_thermodynamic_property),
+                thermal = col(ProjectGeometryCatalog.has_thermodynamic_property)
+                thermal_total = total
+                if not thermodynamic_only and offset < total:
+                    thermal_total = int(
+                        (
+                            await session.execute(
+                                select(func.count())
+                                .select_from(ProjectGeometryCatalog)
+                                .where(scope.owns(col(ProjectGeometryCatalog.project_id)), thermal)
                             )
-                        )
-                    ).scalar_one()
-                )
-                if offset < thermodynamic_total:
-                    page_ids = thermodynamic_catalog.offset(offset).limit(limit)
-                    thermodynamic_statement = filtered_statement.where(
-                        col(Geometry.id).in_(page_ids)
-                    ).order_by(*catalogue_order_by)
-                    rows = list((await session.execute(thermodynamic_statement)).all())
-                    remaining = limit - len(rows)
-                    if remaining and not thermodynamic_only:
-                        page_ids = non_thermodynamic_catalog.limit(remaining)
-                        non_thermodynamic_statement = filtered_statement.where(
-                            col(Geometry.id).in_(page_ids)
-                        ).order_by(*catalogue_order_by)
-                        rows.extend((await session.execute(non_thermodynamic_statement)).all())
-                elif thermodynamic_only:
-                    rows = []
-                else:
-                    page_ids = non_thermodynamic_catalog.offset(offset - thermodynamic_total).limit(
-                        limit
+                        ).scalar_one()
                     )
-                    non_thermodynamic_statement = filtered_statement.where(
-                        col(Geometry.id).in_(page_ids)
-                    ).order_by(*catalogue_order_by)
-                    rows = list((await session.execute(non_thermodynamic_statement)).all())
+                # Preserve thermal-first ordering across the boundary. Each
+                # partition has its own partial index and its own tail offset.
+                rows = []
+                for start, end, condition in (
+                    (0, thermal_total, thermal),
+                    (thermal_total, total, ~thermal),
+                ):
+                    first = max(offset, start)
+                    size = min(offset + limit, end) - first
+                    if size <= 0:
+                        continue
+                    page_scope, count, skip = scope, end - start, first - start
+                    if start == thermal_total and not thermodynamic_only:
+                        page_scope, count, skip = await _nonthermal_page_window(
+                            session, scope, count, skip, size
+                        )
+                    page_ids = _catalog_page_ids(
+                        page_scope,
+                        [condition],
+                        col(ProjectGeometryCatalog.geometry_created_at),
+                        descending=False,
+                        total=count,
+                        offset=skip,
+                        limit=size,
+                    )
+                    page_rows = filtered_statement.where(col(Geometry.id).in_(page_ids)).order_by(
+                        *catalogue_order_by
+                    )
+                    rows.extend((await session.execute(page_rows)).all())
             elif fast_catalogue_page:
                 thermodynamic_geometry_ids = geometry_ids_with_thermodynamic_property(
                     frame_id_is_visible(scope, col(CalculationFrame.id))
@@ -1392,52 +1504,28 @@ class GeometryQueryService(UseCaseService):  # type: ignore[misc]
                         )
                     ).all()
                 )
-            elif (
-                uses_catalog_summary
-                and sort_by in {"created_at", "calculation_count"}
-                and not topology_predicates
-                and not requires_geometry_count_join
-            ):
-                page_order = (
-                    (
-                        col(ProjectGeometryCatalog.geometry_created_at)
-                        if sort_by == "created_at"
-                        else col(ProjectGeometryCatalog.frame_count)
-                    ).asc()
-                    if sort_direction == "asc"
-                    else (
-                        col(ProjectGeometryCatalog.geometry_created_at)
-                        if sort_by == "created_at"
-                        else col(ProjectGeometryCatalog.frame_count)
-                    )
-                    .desc()
-                    .nulls_last()
+            elif catalog_column_sort:
+                rank = (
+                    col(ProjectGeometryCatalog.geometry_created_at)
+                    if sort_by == "created_at"
+                    else col(ProjectGeometryCatalog.frame_count)
                 )
-                page_id_order = (
-                    col(ProjectGeometryCatalog.geometry_id).asc()
-                    if sort_direction == "asc"
-                    else col(ProjectGeometryCatalog.geometry_id).desc()
+                gid = col(ProjectGeometryCatalog.geometry_id)
+                descending = sort_direction == "desc"
+                page_ids = _catalog_page_ids(
+                    scope,
+                    predicates,
+                    rank,
+                    descending=descending,
+                    total=total,
+                    offset=offset,
+                    limit=limit,
                 )
-                page_ids = (
-                    select(col(ProjectGeometryCatalog.geometry_id))
-                    .where(
-                        scope.owns(col(ProjectGeometryCatalog.project_id)),
-                        *predicates,
-                    )
-                    .order_by(page_order, page_id_order)
-                    .offset(offset)
-                    .limit(limit)
+                page_rows = filtered_statement.where(col(Geometry.id).in_(page_ids)).order_by(
+                    rank.desc() if descending else rank.asc(),
+                    gid.desc() if descending else gid.asc(),
                 )
-                rows = list(
-                    (
-                        await session.execute(
-                            filtered_statement.where(col(Geometry.id).in_(page_ids)).order_by(
-                                page_order,
-                                page_id_order,
-                            )
-                        )
-                    ).all()
-                )
+                rows = list((await session.execute(page_rows)).all())
             elif sort_by == "default":
                 thermodynamic_sort = (
                     col(ProjectGeometryCatalog.has_thermodynamic_property)

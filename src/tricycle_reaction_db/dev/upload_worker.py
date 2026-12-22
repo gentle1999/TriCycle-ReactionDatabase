@@ -28,6 +28,7 @@ from tricycle_reaction_db.application.services.upload_batches import (
     UploadProcessingJob,
 )
 from tricycle_reaction_db.core.config import get_settings
+from tricycle_reaction_db.core.worker_health import record_progress
 from tricycle_reaction_db.db.session import dispose_engine
 
 logger = logging.getLogger(__name__)
@@ -58,17 +59,19 @@ class UploadBatchWorker:
         if not self._statistics_dirty_project_ids or self._statistics_refresh_failed:
             return
         project_ids = tuple(self._statistics_dirty_project_ids)
-        refreshed = await refresh_project_statistics(
-            project_ids,
-            reason="upload-worker-queue-drained",
-        )
-        if refreshed:
-            self._statistics_dirty_project_ids.clear()
-        else:
-            # Do not retry a failed maintenance operation on every idle poll.
-            # A new claimed job resets this flag and creates another natural
-            # retry boundary.
-            self._statistics_refresh_failed = True
+        # A new file can arrive for the same project while ANALYZE runs.
+        # Take the dirty set up front so its new entry survives the refresh.
+        self._statistics_dirty_project_ids.clear()
+        refreshed = False
+        try:
+            refreshed = await refresh_project_statistics(
+                project_ids,
+                reason="upload-worker-queue-drained",
+            )
+        finally:
+            if not refreshed:
+                self._statistics_refresh_failed = not self._statistics_dirty_project_ids
+                self._statistics_dirty_project_ids.update(project_ids)
 
     @staticmethod
     def _stream_prefetch_limit() -> int:
@@ -286,6 +289,8 @@ class UploadBatchWorker:
                         )
                     active_jobs.pop(pending_job.artifact_file_id, None)
 
+            record_progress("busy")
+
         async def consume_results() -> None:
             nonlocal buffered_result_count
             while True:
@@ -344,8 +349,8 @@ class UploadBatchWorker:
             await result_queue.put((job, task))
 
         finished = asyncio.Event()
-        heartbeat = asyncio.create_task(self._renew_stream_leases(active_jobs, finished))
-        consumer = asyncio.create_task(consume_results())
+        heartbeat: asyncio.Task[None] | None = None
+        consumer: asyncio.Task[None] | None = None
         parser_tasks: set[asyncio.Task[None]] = set()
         prefer_processing = True
 
@@ -373,7 +378,13 @@ class UploadBatchWorker:
                     )
                     prefer_processing = not prefer_processing
                     if jobs:
+                        if consumer is None:
+                            heartbeat = asyncio.create_task(
+                                self._renew_stream_leases(active_jobs, finished)
+                            )
+                            consumer = asyncio.create_task(consume_results())
                         had_work = True
+                        record_progress("busy")
                         self._mark_statistics_dirty(job.project_id for job in jobs)
                         clear_errors = await self._clear_claimed_parse_state(
                             jobs,
@@ -399,46 +410,49 @@ class UploadBatchWorker:
                 break
             while parser_tasks:
                 await wait_for_parser_task()
-            await result_queue.put(None)
-            await consumer
-            logger.info(
-                "upload worker cycle parsed files=%d parse_wall_ms=%.1f parse_sum_ms=%.1f "
-                "parse_overlap=%.2f buffered_results=%d",
-                parse_file_count,
-                (
+            if consumer is not None:
+                await result_queue.put(None)
+                await consumer
+                parse_wall_ms = (
                     (parse_phase_finished_at - parse_phase_started_at) * 1000
                     if parse_phase_started_at is not None and parse_phase_finished_at is not None
                     else 0.0
-                ),
-                parse_file_sum_ms,
-                parse_file_sum_ms
-                / max(
-                    (parse_phase_finished_at - parse_phase_started_at) * 1000
-                    if parse_phase_started_at is not None and parse_phase_finished_at is not None
-                    else 1.0,
-                    1.0,
-                ),
-                buffered_result_count,
-            )
+                )
+                logger.info(
+                    "upload worker cycle parsed files=%d parse_wall_ms=%.1f parse_sum_ms=%.1f "
+                    "parse_overlap=%.2f buffered_results=%d",
+                    parse_file_count,
+                    parse_wall_ms,
+                    parse_file_sum_ms,
+                    parse_file_sum_ms / max(parse_wall_ms, 1.0),
+                    buffered_result_count,
+                )
         except BaseException:
             for task in parser_tasks:
                 task.cancel()
             if parser_tasks:
                 await asyncio.gather(*parser_tasks, return_exceptions=True)
-            consumer.cancel()
-            await asyncio.gather(consumer, return_exceptions=True)
+            if consumer is not None:
+                consumer.cancel()
+                await asyncio.gather(consumer, return_exceptions=True)
             raise
         finally:
             self._stream_active = False
             finished.set()
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
         return had_work
 
     async def run(self, stop_event: asyncio.Event | None = None) -> None:
         settings = get_settings()
         recovery_limit = max(1, min(512, self._stream_prefetch_limit()))
         startup_recovery_complete = False
+        base_interval = settings.ingestion.upload_worker_poll_interval_seconds
+        interval = base_interval
+        max_interval = max(base_interval, 1.0)
+        statistics: asyncio.Task[None] | None = None
+        refresh_after = 0.0
         try:
             while stop_event is None or not stop_event.is_set():
                 try:
@@ -485,8 +499,22 @@ class UploadBatchWorker:
                         startup_recovery_complete = False
                         raise
                     if had_work:
+                        interval = base_interval
+                        refresh_after = perf_counter() + 2.0
                         continue
-                    await self._flush_statistics()
+                    if statistics is not None and statistics.done():
+                        statistics.result()
+                        statistics = None
+                    # Never block a new claim on maintenance. Coalesce short
+                    # pauses between uploads and allow only one refresh at once.
+                    if (
+                        statistics is None
+                        and self._statistics_dirty_project_ids
+                        and not self._statistics_refresh_failed
+                        and perf_counter() >= refresh_after
+                    ):
+                        statistics = asyncio.create_task(self._flush_statistics())
+                    record_progress("idle", poll_seconds=max_interval)
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -496,14 +524,17 @@ class UploadBatchWorker:
                     logger.exception("upload worker poll failed")
 
                 if stop_event is None:
-                    await asyncio.sleep(settings.ingestion.upload_worker_poll_interval_seconds)
+                    await asyncio.sleep(interval)
                 else:
                     with suppress(TimeoutError):
                         await asyncio.wait_for(
                             stop_event.wait(),
-                            timeout=settings.ingestion.upload_worker_poll_interval_seconds,
+                            timeout=interval,
                         )
+                interval = min(interval * 2, max_interval)
         finally:
+            if statistics is not None:
+                await statistics
             await self._flush_statistics()
 
 

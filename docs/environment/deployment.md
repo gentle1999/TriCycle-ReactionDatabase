@@ -32,6 +32,7 @@
 | `POSTGRES_PORT` | `5432` | Compose |
 | `POSTGRES_USER` | `example_user` | Compose |
 | `TRICYCLE_ACCEPTANCE_BEARER_TOKEN` | `未设置` | 脚本/进程 |
+| `TRICYCLE_API_DATABASE_CONNECTION_BUDGET` | `36` | Compose |
 | `TRICYCLE_API_IMAGE` | `未设置` | Compose |
 | `TRICYCLE_CADDY_IMAGE` | `未设置` | Compose |
 | `TRICYCLE_COMPOSE_CA_DIRECTORY` | `/etc/reaction-database/ca` | Compose |
@@ -40,11 +41,13 @@
 | `TRICYCLE_DEBIAN_MIRROR` | `https://mirrors.zju.edu.cn/debian` | Compose |
 | `TRICYCLE_DEBIAN_SECURITY_MIRROR` | `https://mirrors.zju.edu.cn/debian-security` | Compose |
 | `TRICYCLE_FRONTEND_IMAGE` | `未设置` | Compose |
+| `TRICYCLE_MAINTENANCE_DATABASE_CONNECTION_BUDGET` | `3` | Compose |
 | `TRICYCLE_NGINX_BASE_IMAGE` | `registry.example/nginx:1.28-alpine@sha256:...` | Compose |
 | `TRICYCLE_NODE_BASE_IMAGE` | `registry.example/node:22-bookworm-slim@sha256:...` | Compose |
 | `TRICYCLE_NPM_REGISTRY` | `https://registry.npmmirror.com` | Compose |
 | `TRICYCLE_PYPI_INDEX_URL` | `https://mirrors.zju.edu.cn/pypi/web/simple` | Compose |
 | `TRICYCLE_PYTHON_BASE_IMAGE` | `registry.example/python:3.12-slim-bookworm@sha256:...` | Compose |
+| `TRICYCLE_UPLOAD_DATABASE_CONNECTION_BUDGET` | `32` | Compose |
 | `UV_VERSION` | `未设置` | Compose |
 | `http_proxy` | `未设置` | Compose |
 | `https_proxy` | `未设置` | Compose |

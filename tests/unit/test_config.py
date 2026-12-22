@@ -91,7 +91,7 @@ def test_application_settings_domains_load_independently() -> None:
         StorageClientSettings,
     )
     field_sets = [set(domain.model_fields) for domain in domains]
-    assert sum(map(len, field_sets)) == len(set.union(*field_sets)) == 156
+    assert sum(map(len, field_sets)) == len(set.union(*field_sets)) == 158
     application = load_application_settings(_env_file=None)
     assert isinstance(application, ApplicationSettings)
     assert not hasattr(application, "database_url")
@@ -254,6 +254,22 @@ def test_operational_limits_can_be_overridden_from_environment(
             if name in type(getattr(settings, domain)).model_fields
         )
         assert getattr(getattr(settings, domain), name) == value
+
+
+@pytest.mark.parametrize(
+    "size, overflow, ceiling, expected",
+    [(24, 24, 32, (24, 8)), (24, 24, 3, (3, 0)), (2, 1, 36, (2, 1)), (1, 0, 1, (1, 0))],
+)
+def test_per_service_budget_never_increases_configured_limits(size, overflow, ceiling, expected):
+    from tricycle_reaction_db.db.session import _pool_limits
+
+    runtime = RuntimeSettings(
+        _env_file=None,
+        database_pool_size=size,
+        database_max_overflow=overflow,
+        database_connection_budget=ceiling,
+    )
+    assert _pool_limits(runtime) == expected
 
 
 def test_database_pool_settings_can_match_worker_concurrency() -> None:

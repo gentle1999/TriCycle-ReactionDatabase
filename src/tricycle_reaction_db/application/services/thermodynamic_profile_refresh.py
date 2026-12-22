@@ -22,6 +22,7 @@ from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics_pe
     refresh_mapped_reactions_thermodynamics,
 )
 from tricycle_reaction_db.core.config import get_settings
+from tricycle_reaction_db.core.worker_health import record_progress
 from tricycle_reaction_db.db.models import (
     MappedReaction,
     MappedReactionThermodynamicProfile,
@@ -116,7 +117,7 @@ async def _claim_profile_refresh_jobs(
 
         rows = (
             await session.exec(
-                select(MappedReactionThermodynamicProfileRefreshJob, MappedReaction)
+                select(MappedReactionThermodynamicProfileRefreshJob)
                 .join(
                     MappedReaction,
                     col(MappedReaction.id)
@@ -137,7 +138,7 @@ async def _claim_profile_refresh_jobs(
             return ()
 
         jobs: list[ClaimedProfileRefreshJob] = []
-        for job, _reaction in rows:
+        for job in rows:
             job.status = ThermodynamicProfileRefreshJobStatus.PROCESSING
             job.lease_id = lease_id
             job.lease_expires_at = lease_expires_at
@@ -418,6 +419,7 @@ async def refresh_pending_mapped_reaction_profiles(
             )
             if not claimed:
                 break
+            record_progress("busy")
             await _process_profile_refresh_jobs(claimed)
             processed += len(claimed)
             batches += 1
@@ -431,14 +433,16 @@ async def refresh_pending_mapped_reaction_profiles(
         )
         return False
 
-    logger.info(
-        "thermodynamic profiles refreshed reason=%s projects=%s jobs=%d batches=%d elapsed_ms=%.1f",
-        reason,
-        ",".join(str(project_id) for project_id in normalized_project_ids or ()) or "all",
-        processed,
-        batches,
-        (perf_counter() - started_at) * 1000,
-    )
+    if processed:
+        logger.info(
+            "thermodynamic profiles refreshed reason=%s projects=%s "
+            "jobs=%d batches=%d elapsed_ms=%.1f",
+            reason,
+            ",".join(str(project_id) for project_id in normalized_project_ids or ()) or "all",
+            processed,
+            batches,
+            (perf_counter() - started_at) * 1000,
+        )
     return True
 
 

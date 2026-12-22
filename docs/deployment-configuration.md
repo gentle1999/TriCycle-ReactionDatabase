@@ -465,8 +465,9 @@ OpenMP/BLAS 线程，不能用增大 native thread 数代替文件级并发。�
 
 持久化微批不会在 upload-worker 内重建 thermodynamic profile；受影响的 mapped reaction 只会递增 generation 并写入持久化刷新队列。upload-worker 不执行 profile 计算，因此大型 profile 刷新不会阻塞 MolOP 解析、数据库微批提交或租约心跳。标准 Compose 部署会同时运行独立的 `profile-refresh-worker`，默认按 32 个 reaction 的独立微批消费队列，失败任务会按租约和退避策略恢复；该值可通过 `TRICYCLE_UPLOAD_WORKER_PROFILE_REFRESH_BATCH_SIZE` 调整，建议保持在 16–32。它不是可省略的服务，否则新入库的 source evidence 只会停留在待刷新队列。单独启动或恢复该服务可执行 `docker compose up -d profile-refresh-worker`，或运行 `tricycle-profile-refresh-worker`。
 
-该 worker 每轮还按 ID 游标巡检一页映射反应，默认 256 条，可通过
-`TRICYCLE_PROFILE_REFRESH_WORKER_AUDIT_BATCH_SIZE` 调整。巡检覆盖全库后从头继续，
+该 worker 按 ID 游标每轮巡检一页映射反应，默认 256 条，可通过
+`TRICYCLE_PROFILE_REFRESH_WORKER_AUDIT_BATCH_SIZE` 调整。完整巡检后默认暂停 300 秒再从头开始。
+`TRICYCLE_PROFILE_REFRESH_WORKER_AUDIT_PAUSE_SECONDS=0` 可取消暂停。暂停期间仍按原间隔领取队列任务。
 即使队列为空也会检查 canonical 等价旧拓扑引用、未物化 generation 和过期策略版本，
 为缺失的刷新任务补入持久队列。每轮最多处理四个刷新微批，再等待轮询间隔（默认 2 秒），
 避免持续入库饿死巡检。日志记录整轮扫描量、补入任务和失败重试；扫描失败保留游标重试，
@@ -480,6 +481,22 @@ OpenMP/BLAS 线程，不能用增大 native thread 数代替文件级并发。�
 成功推断的 TS 前后体和路径节点绑定均可保留拓扑。退役只隐藏目录和详情中的记录，
 保留历史数据及原 ID。新增上述关联时同一事务内恢复可见性。
 批量大小、轮询间隔和缓冲时间见[导入与后台进程配置](environment/ingestion-workers.md)。
+
+**连接数与进度检查**
+
+Compose 为每个 API 进程、上传进程和各维护进程分别设置 36、32、3 的连接上限。
+对应变量为 `TRICYCLE_API_DATABASE_CONNECTION_BUDGET`、
+`TRICYCLE_UPLOAD_DATABASE_CONNECTION_BUDGET` 和 `TRICYCLE_MAINTENANCE_DATABASE_CONNECTION_BUDGET`。
+每个进程的实际池上限取角色预算与 `TRICYCLE_DATABASE_POOL_SIZE` 加
+`TRICYCLE_DATABASE_MAX_OVERFLOW` 两者中的较小值。单 API、单上传和三个维护进程合计最多
+77 条池连接。增加进程或副本时，按实例数累加并给管理、迁移和其他客户端预留连接。
+
+四个 worker 在轮询成功或处理取得进展后更新容器内的时间戳。健康检查读取该时间戳，
+不连接数据库。默认空闲 90 秒或忙碌 300 秒未推进会触发探测失败，较长轮询间隔会自动放宽阈值。
+Docker 标记为 unhealthy 时先检查任务、数据库锁和日志，探测本身不会终止作业。
+内部指标 `tricycle_worker_queue_rows` 和 `tricycle_worker_queue_oldest_wait_seconds`
+覆盖上传、热力学和 UniTS 队列。拓扑巡检通过游标进展和整轮日志检查。
+`tricycle_database_service_connections` 按服务统计数据库连接。
 
 Voyager 使用 NexusX 6.3 及以上版本的 `ComposedErManager` member cluster/color。当前所有数据库实体
 属于同一个 PostgreSQL 逻辑 engine，因此配置中只有一个数据库 cluster；即使

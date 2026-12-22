@@ -10,6 +10,7 @@ from tricycle_reaction_db.application.services.topology_retirement import (
     reconcile_topology_retirement,
 )
 from tricycle_reaction_db.core.config import get_settings
+from tricycle_reaction_db.core.worker_health import record_progress
 from tricycle_reaction_db.db.session import dispose_engine, session_factory
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,10 @@ class TopologyRetirementWorker:
                         await session.commit()
                     cursor = audit.next_cursor
                     scanned += audit.scanned
+                    record_progress(
+                        "busy" if audit.retired or audit.restored else "idle",
+                        poll_seconds=settings.topology_retirement_worker_poll_interval_seconds,
+                    )
                     if audit.retired or audit.restored:
                         logger.info(
                             "topology audit retired=%d restored=%d", audit.retired, audit.restored
