@@ -29,7 +29,7 @@ RustFS 暂存 + UploadBatch 状态 = staged
             微批写入 PostgreSQL
                     |
                     v
-            队列排空：profile 刷新 + 项目级 ANALYZE
+            刷新任务入队 → profile-refresh-worker
 ```
 
 `UploadBatch` 只是客户端的上传和进度边界，不是解析或数据库事务边界。单文件上传也必须先
@@ -38,6 +38,21 @@ RustFS 暂存 + UploadBatch 状态 = staged
 生产环境建议只运行一个 `upload-worker` 副本。每个副本都会创建自己的 MolOP 进程池、领取器
 和持久化消费者；横向增加副本不会自动合并进程池，反而会增加 CPU、数据库会话和锁竞争。
 API 可以横向扩展，但解析 worker 应作为独立的专用算力服务运行。
+
+### 临时端点计算
+
+在本机 compute 部署上，离线端点检查可以复用运行中的上传镜像。用独立容器运行脚本，
+避免宿主机上的 `docker exec` 客户端退出后，计算仍在上传 worker 中占用 CPU。
+
+```bash
+scripts/run_isolated_probe.sh 300 - < endpoint_check.py
+scripts/run_isolated_probe.sh 30 -c 'from rdkit import rdBase; print(rdBase.rdkitVersion)'
+```
+
+第一个参数为超时秒数，其余参数传给 Python。容器只使用一个 CPU 核，无网络、项目凭据
+或宿主机挂载。通过标准输入传入脚本或数据，从标准输出保存结果。`/tmp` 仅在本次运行中
+可写。即使客户端断开，容器内的计时器也会在到期时终止计算，5 秒后强制结束仍在运行的
+进程。Docker 在容器退出时自动将其删除。
 
 ## 2. 已验证的高吞吐起始配置
 
@@ -222,9 +237,11 @@ segment 边界、frame role、source locator、source span 和 block hash 是查
 SET LOCAL tricycle.defer_profile_source_visibility = 'on';
 ```
 
-这样不会对每个 frame、ingestion 或 profile source 立即重算完整 profile 图；事务结束后由统一
-worker 在队列排空时刷新 dirty thermodynamic profiles，并执行项目级 `ANALYZE`。不要直接删除
-触发器或永久关闭可见性更新，否则会留下旧 profile 状态。
+上传 worker 在写入计算帧的同一事务中，为受影响的映射反应合并刷新任务。
+已有节点绑定的构型收到新单点时也会触发刷新，包括含虚频的过渡态。虚频筛选仍用于
+反应物和产物的绑定。`profile-refresh-worker` 独立领取已到执行时间的任务，批量更新
+profile 和来源可见性。上传队列排空后的项目级 `ANALYZE` 由上传 worker 负责。
+不要删除触发器或永久关闭可见性更新。
 
 ### 4.3 统计信息
 
@@ -316,7 +333,7 @@ MolOP 子进程数量和容器 CPU。
 | 超时或 `max_locks_per_transaction` | 微批过大或帧过密 | 降到 32/1024 或 16/512 |
 | geometry 等价匹配很慢 | 索引和统计信息 | 先 ANALYZE，再检查执行计划 |
 | RustFS 占据端到端时间 | 网络、磁盘、PUT 并发 | 先修对象存储，再提高 PUT slots |
-| profile 刷新占据队列尾部 | dirty profile 数量 | 保持排空时批量刷新 |
+| profile 刷新延迟 | 刷新队列长度、最早待执行时间 | 检查 profile-refresh-worker 的健康状态和重试记录 |
 | 失败率升高 | MolOP、内存、statement timeout | 保留 evidence；降低微批或提高文件 timeout |
 
 每次只改变一个变量，并用同一类冷文件重复测试。吞吐提高但失败率、查询延迟或数据完整性

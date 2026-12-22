@@ -29,7 +29,7 @@ one upload-worker
             PostgreSQL microbatch
                     |
                     v
-            queue drain: profile refresh + project ANALYZE
+            queued profile jobs → profile-refresh-worker
 ```
 
 `UploadBatch` is a client upload/progress boundary, not a parser or database
@@ -41,6 +41,25 @@ pool, claim loop, and persistence consumer. Additional replicas do not merge
 pools; they increase CPU use, database connections, and lock contention. The API
 can scale horizontally while the parser worker remains a dedicated compute
 service.
+
+### One-off endpoint calculations
+
+For offline checks on the local compute deployment, run a separate container
+using the deployed upload image. A `docker exec` client can disconnect while
+its calculation continues to consume CPU inside the upload worker.
+
+```bash
+scripts/run_isolated_probe.sh 300 - < endpoint_check.py
+scripts/run_isolated_probe.sh 30 -c 'from rdkit import rdBase; print(rdBase.rdkitVersion)'
+```
+
+The first argument sets the timeout in seconds. Python receives the remaining
+arguments. The container has a one-CPU limit, temporary workspace in `/tmp`,
+and no network, project credentials, or host mounts. Pass code or data on
+standard input and capture results from standard output. The timer runs inside
+the container even if the client disconnects. At the deadline it terminates the
+calculation and allows five seconds before forcing it to exit. Docker removes
+the container on exit.
 
 ## 2. Validated high-throughput starting point
 
@@ -221,10 +240,13 @@ Migration `0055_defer_profile_visibility` provides a transaction-scoped switch:
 SET LOCAL tricycle.defer_profile_source_visibility = 'on';
 ```
 
-The worker avoids rebuilding the whole profile graph for every frame, ingestion,
-or profile-source row. At queue drain it refreshes dirty thermodynamic profiles
-and runs project-level `ANALYZE`. Do not drop the triggers or permanently disable
-visibility updates.
+The upload worker coalesces refresh jobs for affected mappings in the same
+transaction as the new frames. A new single point on an already bound geometry
+also triggers a refresh, including for a transition state with an imaginary
+frequency. The frequency filter still applies when binding reactants and
+products. The dedicated `profile-refresh-worker` claims ready jobs and updates
+profiles and source visibility in batches. The upload worker runs project-level
+`ANALYZE` when uploads drain. Keep the visibility triggers enabled.
 
 ### 4.3 Statistics
 
@@ -321,7 +343,7 @@ count, and container CPU.
 | Timeout or `max_locks_per_transaction` | microbatch too large/dense | Reduce to 32/1024 or 16/512 |
 | Geometry equivalence queries are slow | indexes and statistics | Run ANALYZE, then inspect plans |
 | RustFS dominates end-to-end time | network, disk, PUT concurrency | Fix object storage, then raise PUT slots |
-| Profile refresh dominates the tail | dirty profile count | Keep refresh batched at queue drain |
+| Profiles are slow to refresh | Queue depth and oldest available job | Check profile-refresh-worker health and retries |
 | Failure rate rises | MolOP, memory, statement timeout | Keep evidence; reduce batch or raise file timeout |
 
 Change one variable at a time and repeat with the same cold-file class. A faster
