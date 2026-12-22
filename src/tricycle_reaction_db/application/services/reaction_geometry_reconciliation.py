@@ -1549,6 +1549,36 @@ def _endpoint_compatible_mapped_reactions(
     return tuple(reactions)
 
 
+def mapped_reactions_bound_to_geometries(
+    session: Session,
+    geometry_ids: set[UUID],
+    *,
+    project_id: UUID,
+) -> dict[UUID, MappedReaction]:
+    """Find existing profile dependencies independently of endpoint eligibility.
+
+    A late single point can change the energy or runtime of a bound TS even
+    though its imaginary frequency prevents it from being an endpoint.
+    """
+    if not geometry_ids:
+        return {}
+    bound_ids = (
+        select(MappedReactionNode.mapped_reaction_id)
+        .join(
+            MappedReactionNodeGeometry,
+            col(MappedReactionNodeGeometry.mapped_reaction_node_id) == col(MappedReactionNode.id),
+        )
+        .where(col(MappedReactionNodeGeometry.geometry_id).in_(geometry_ids))
+    )
+    reactions = session.exec(
+        select(MappedReaction).where(
+            col(MappedReaction.project_id) == project_id,
+            col(MappedReaction.id).in_(bound_ids),
+        )
+    )
+    return {_require_id(reaction, label="MappedReaction"): reaction for reaction in reactions}
+
+
 def reconcile_geometry_with_reactions(
     session: Session,
     geometry: Geometry,
@@ -1559,7 +1589,7 @@ def reconcile_geometry_with_reactions(
     cache: ReconciliationBatchCache | None = None,
     refresh_thermodynamics: bool = True,
 ) -> ReactionGeometryReconciliationResult:
-    """Bind a converged Geometry to every matching reaction endpoint.
+    """Refresh existing bindings and bind eligible geometries to matching endpoints.
 
     A caller that owns a later reconciliation barrier can disable the derived
     profile rebuild.  This is deliberately independent of ``cache``: a
@@ -1577,10 +1607,18 @@ def reconcile_geometry_with_reactions(
             and geometry_has_no_imaginary_frequency(session, geometry)
         )
         thermodynamic_property_verified = eligibility
+    # The MolOP barrier collects existing bindings once for the whole batch.
+    affected_reactions = (
+        mapped_reactions_bound_to_geometries(
+            session, {_require_id(geometry, label="Geometry")}, project_id=project_id
+        )
+        if cache is None
+        else {}
+    )
+    participants: tuple[MappedReactionParticipant, ...] | None
     if not eligibility:
-        return ReactionGeometryReconciliationResult(node_geometry_ids=())
-
-    if participants_by_topology is not None:
+        participants = ()
+    elif participants_by_topology is not None:
         participants = participants_by_topology.get(geometry.topology_id)
         if participants is None:
             participants = tuple(
@@ -1646,7 +1684,6 @@ def reconcile_geometry_with_reactions(
             ).all()
         )
     node_geometries: list[MappedReactionNodeGeometry] = []
-    affected_reactions: dict[UUID, MappedReaction] = {}
     for participant in participants:
         mapped_reaction = (
             mapped_reactions_by_id.get(participant.mapped_reaction_id)
@@ -1678,7 +1715,7 @@ def reconcile_geometry_with_reactions(
         if mapped_reaction is not None:
             affected_reactions[participant.mapped_reaction_id] = mapped_reaction
 
-    if not source_atom_mapping_is_authoritative(session):
+    if eligibility and not source_atom_mapping_is_authoritative(session):
         # A Geometry may be the source-compatible concrete member for a mapped
         # participant whose strict topology was reconstructed only from a TS
         # endpoint.  Such a mapping has no exact participant binding by design,
@@ -2481,6 +2518,7 @@ __all__ = [
     "ReactionGeometryReconciliationResult",
     "bind_transition_state_frame",
     "ensure_transition_state_path",
+    "mapped_reactions_bound_to_geometries",
     "reconcile_geometry_with_reactions",
     "reconcilable_geometry_ids",
     "preload_reconciliation_context",

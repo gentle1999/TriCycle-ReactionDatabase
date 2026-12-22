@@ -68,6 +68,7 @@ from tricycle_reaction_db.application.services.molecular_geometry import (
 )
 from tricycle_reaction_db.application.services.reaction_geometry_reconciliation import (
     ReconciliationBatchCache,
+    mapped_reactions_bound_to_geometries,
     preload_reconciliation_context,
     reconcilable_geometry_ids,
     reconcile_geometry_with_reactions,
@@ -966,11 +967,11 @@ def _reconcile_molop_geometry_context_impl(
     _attach_pending_entities(session)
     _flush_if_needed(session)
 
-    reconcilable_ids = reconcilable_geometry_ids(
-        session,
-        set(context.geometries_to_reconcile),
-        project_id=project_id,
+    geometry_ids = set(context.geometries_to_reconcile)
+    reconciliation_cache.affected_reactions_by_id.update(
+        mapped_reactions_bound_to_geometries(session, geometry_ids, project_id=project_id)
     )
+    reconcilable_ids = reconcilable_geometry_ids(session, geometry_ids, project_id=project_id)
 
     reconciliation_cache.thermodynamic_property_geometry_ids.update(reconcilable_ids)
     preload_reconciliation_context(

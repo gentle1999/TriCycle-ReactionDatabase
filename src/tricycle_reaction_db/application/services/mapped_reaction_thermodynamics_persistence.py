@@ -801,23 +801,21 @@ def enqueue_mapped_reaction_profile_refresh(
     # still be serialized per reaction. This lock is held only for the
     # increment/queue upsert; the expensive profile calculation never runs
     # while it is held.
-    persisted_reactions = session.exec(
-        select(MappedReaction)
+    # Read scalar values under the lock. An ORM entity may already be in the
+    # identity map from before a concurrent upload advanced the generation.
+    locked_generations = session.exec(
+        select(col(MappedReaction.id), col(MappedReaction.thermodynamic_profile_generation))
         .where(col(MappedReaction.id).in_(mapped_reaction_ids))
         .order_by(col(MappedReaction.id))
         # Only generation fields change. FOR UPDATE would conflict with the
         # KEY SHARE locks taken by concurrent profile/source foreign keys.
         .with_for_update(key_share=True)
     ).all()
-    persisted_by_id = {
-        mapped_reaction.id: mapped_reaction
-        for mapped_reaction in persisted_reactions
-        if isinstance(mapped_reaction.id, UUID)
-    }
-    for mapped_reaction_id, canonical in tuple(canonical_by_id.items()):
-        managed = persisted_by_id.get(mapped_reaction_id, canonical)
-        managed.thermodynamic_profile_generation += 1
-        canonical_by_id[mapped_reaction_id] = managed
+    generation_by_id = dict(locked_generations)
+    for mapped_reaction_id, reaction in canonical_by_id.items():
+        reaction.thermodynamic_profile_generation = (
+            generation_by_id.get(mapped_reaction_id, reaction.thermodynamic_profile_generation) + 1
+        )
     now = datetime.now(UTC)
     available_at = now
     if not immediate:
@@ -838,6 +836,7 @@ def enqueue_mapped_reaction_profile_refresh(
             )
             .order_by(col(MappedReactionThermodynamicProfileRefreshJob.mapped_reaction_id))
             .with_for_update()
+            .execution_options(populate_existing=True)
         ).all()
     }
     new_jobs: list[MappedReactionThermodynamicProfileRefreshJob] = []

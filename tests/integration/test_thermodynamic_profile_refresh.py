@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from threading import Event, Thread
 from uuid import UUID, uuid4
@@ -21,10 +22,23 @@ from tricycle_reaction_db.application.services import (
 from tricycle_reaction_db.application.services.mapped_reaction_thermodynamics_persistence import (
     MAPPED_REACTION_THERMODYNAMICS_POLICY_VERSION,
     enqueue_mapped_reaction_profile_refresh,
+    refresh_mapped_reactions_thermodynamics,
+)
+from tricycle_reaction_db.application.services.molecular_geometry import GeometryPersistenceContext
+from tricycle_reaction_db.application.services.molop_artifact_ingestion import (
+    reconcile_molop_geometry_context,
+)
+from tricycle_reaction_db.application.services.reaction_geometry_reconciliation import (
+    ensure_transition_state_path,
+    mapped_reactions_bound_to_geometries,
+    reconcilable_geometry_ids,
+    reconcile_geometry_with_reactions,
 )
 from tricycle_reaction_db.core.config import get_settings
 from tricycle_reaction_db.db.models import (
     CalculationFrame,
+    CalculationProtocol,
+    CalculationSegment,
     LogicalReaction,
     LogicalReactionParticipant,
     MappedReaction,
@@ -137,6 +151,192 @@ async def _delete_lock_test_graph(
         await session.exec(delete(Project).where(col(Project.id) == project_id))
         await session.exec(delete(Organization).where(col(Organization.id) == organization_id))
         await session.commit()
+
+
+@pytest.fixture
+def profile_session() -> Iterator[Session]:
+    """Roll back sample commits, including additional single-point segments."""
+    engine = create_engine(get_settings().runtime.database_url)
+    try:
+        with engine.connect() as connection:
+            connection.begin()
+            with Session(
+                connection, join_transaction_mode="create_savepoint", expire_on_commit=False
+            ) as session:
+                yield session
+    finally:
+        engine.dispose()
+
+
+def _add_single_point(
+    session: Session, frame: CalculationFrame, protocol: CalculationProtocol
+) -> CalculationFrame:
+    """Reuse the TS coordinates for a higher-level electronic calculation."""
+    single_point = CalculationProtocol(
+        project_id=protocol.project_id,
+        protocol_hash=_hash(str(uuid4())),
+        qm_software=protocol.qm_software,
+        qm_software_version=protocol.qm_software_version,
+        method_family="DFT",
+        functional="WB97M-V",
+        basis_set="DEF2-TZVPP",
+        task_requests=["single_point"],
+    )
+    session.add(single_point)
+    session.flush()
+    new_segment = CalculationSegment(
+        parse_revision_id=frame.parse_revision_id,
+        protocol_id=single_point.id,
+        segment_index=1,
+        source_block_sha256=_hash(str(uuid4())),
+    )
+    session.add(new_segment)
+    session.flush()
+    new_frame = CalculationFrame(
+        **{
+            **frame.model_dump(exclude={"created_at"}),
+            "id": uuid4(),
+            "segment_id": new_segment.id,
+            "file_frame_index": 1,
+            "source_block_sha256": new_segment.source_block_sha256,
+            "optimization_status": OptimizationStatus.NOT_REQUESTED,
+            "frequency_count": None,
+            "negative_frequency_count": None,
+            "lowest_frequency_cm1": None,
+            "electronic_total_energy_hartree": -1.2,
+            "selected_energy_hartree": -1.2,
+        }
+    )
+    session.add(new_frame)
+    session.flush()
+    return new_frame
+
+
+@pytest.mark.parametrize("mode", ["deferred", "immediate", "direct"])
+def test_late_single_point_refreshes_bound_transition_state(
+    profile_session: Session, mode: str
+) -> None:
+    """A TS can gain electronic evidence without becoming an eligible endpoint."""
+    session = profile_session
+    sample = _create_domain_sample(session)
+    frame, _, protocol, geometry = sample[1:5]
+    reaction = sample[6]
+    frame.optimization_status = OptimizationStatus.CONVERGED
+    protocol.functional = "B3LYP"
+    protocol.basis_set = "DEF2SVP"
+    thermal = session.exec(
+        select(ThermochemistryResult).where(ThermochemistryResult.frame_id == frame.id)
+    ).one()
+    thermal.enthalpy_hartree = -0.95
+    thermal.entropy_cal_mol_k = 10.0
+    thermal.thermal_enthalpy_correction_hartree = 0.05
+    thermal.thermal_gibbs_correction_hartree = 0.1
+    ts_node = ensure_transition_state_path(session, mapped_reaction=reaction)
+    (initial,) = refresh_mapped_reactions_thermodynamics(session, [reaction])
+    assert len(initial.profiles) == 1
+    assert "B3LYP" in initial.profiles[0].electronic_level
+    session.commit()
+
+    new_frame = _add_single_point(session, frame, protocol)
+    assert not reconcilable_geometry_ids(session, {geometry.id}, project_id=reaction.project_id)
+    if mode == "direct":
+        reconcile_geometry_with_reactions(session, geometry)
+    else:
+        context = GeometryPersistenceContext(
+            project_id=reaction.project_id,
+            source_atom_order_authoritative=mode == "deferred",
+        )
+        context.geometries_to_reconcile[geometry.id] = geometry
+        assert reconcile_molop_geometry_context(
+            session, context, refresh_thermodynamics=mode == "immediate"
+        ) == {reaction.id}
+    if mode == "deferred":
+        job = session.get(MappedReactionThermodynamicProfileRefreshJob, reaction.id)
+        assert job is not None
+        assert job.requested_generation == reaction.thermodynamic_profile_generation == 1
+        refresh_mapped_reactions_thermodynamics(session, [reaction])
+
+    profiles = session.exec(
+        select(MappedReactionThermodynamicProfile).where(
+            MappedReactionThermodynamicProfile.mapped_reaction_id == reaction.id
+        )
+    ).all()
+    assert len(profiles) == 2
+    (composite,) = [p for p in profiles if "WB97M-V" in p.electronic_level]
+    assert "B3LYP" in composite.thermochemistry_level
+    assert composite.transition_state_gibbs_free_energy_hartree == pytest.approx(-1.1)
+    assert composite.reactants is None and composite.products is None
+    sources = session.exec(
+        select(MappedReactionThermodynamicProfileSource.calculation_frame_id).where(
+            MappedReactionThermodynamicProfileSource.profile_id == composite.id
+        )
+    ).all()
+    assert set(sources) == {frame.id, new_frame.id}
+    (source,) = composite.transition_state["topologies"]
+    assert source["electronic_source_frame_id"] == str(new_frame.id)
+    assert source["thermochemistry_source_frame_id"] == str(frame.id)
+    assert (
+        session.exec(
+            select(MappedReactionNodeGeometry.mapped_reaction_node_id).where(
+                MappedReactionNodeGeometry.geometry_id == geometry.id
+            )
+        ).one()
+        == ts_node.id
+    )
+
+
+def test_bound_geometry_refresh_is_scoped_to_touched_project_reactions(
+    profile_session: Session,
+) -> None:
+    session = profile_session
+    touched = _create_domain_sample(session)
+    untouched = _create_domain_sample(session)
+    geometry, reaction = touched[4], touched[6]
+    assert not mapped_reactions_bound_to_geometries(session, {geometry.id}, project_id=uuid4())
+
+    context = GeometryPersistenceContext(project_id=reaction.project_id)
+    context.geometries_to_reconcile[geometry.id] = geometry
+    # An inference and a late frame can both point to the same mapping.
+    context.mapped_reactions_to_reconcile[reaction.id] = reaction
+    assert reconcile_molop_geometry_context(session, context, refresh_thermodynamics=False) == {
+        reaction.id
+    }
+    assert reaction.thermodynamic_profile_generation == 1
+    assert session.get(MappedReactionThermodynamicProfileRefreshJob, untouched[6].id) is None
+
+
+@pytest.mark.asyncio
+async def test_overlapping_uploads_advance_the_locked_profile_generation() -> None:
+    """The second upload may already hold a stale ORM identity before taking the lock."""
+    engine = create_engine(get_settings().runtime.database_url)
+    organization_id, project_id, logical_reaction_id, reaction_id = _create_lock_test_graph(engine)
+    try:
+        with Session(engine, expire_on_commit=False, autoflush=False) as second:
+            stale = second.get(MappedReaction, reaction_id)
+            assert stale is not None and stale.thermodynamic_profile_generation == 1
+            stale_job = second.get(MappedReactionThermodynamicProfileRefreshJob, reaction_id)
+            assert stale_job is not None and stale_job.priority == 0
+            with Session(engine) as first:
+                reaction = first.get(MappedReaction, reaction_id)
+                assert reaction is not None
+                enqueue_mapped_reaction_profile_refresh(
+                    first, [reaction], immediate=True, priority=80
+                )
+                first.commit()
+
+            enqueue_mapped_reaction_profile_refresh(
+                second, [stale, stale], immediate=True, priority=10
+            )
+            second.commit()
+        with Session(engine) as session:
+            current = session.get(MappedReaction, reaction_id)
+            job = session.get(MappedReactionThermodynamicProfileRefreshJob, reaction_id)
+            assert current is not None and job is not None
+            assert current.thermodynamic_profile_generation == job.requested_generation == 3
+            assert job.priority == 80
+    finally:
+        await _delete_lock_test_graph(organization_id, project_id, logical_reaction_id)
+        engine.dispose()
 
 
 @pytest.mark.asyncio
