@@ -160,10 +160,7 @@ vendor-audit:
 	uv run --frozen python scripts/audit_vendored_assets.py
 
 audit: vendor-audit
-	uv export --frozen --no-dev --no-emit-project --no-hashes \
-		--format requirements-txt --output-file /tmp/tricycle-runtime-requirements.txt
-	uvx --from pip-audit==2.10.1 pip-audit --disable-pip --no-deps \
-		-r /tmp/tricycle-runtime-requirements.txt
+	uv run --frozen python scripts/audit_python_lock.py
 	npm --prefix frontend audit --audit-level=high --registry=https://registry.npmjs.org
 
 check: frontend-check lint type test
