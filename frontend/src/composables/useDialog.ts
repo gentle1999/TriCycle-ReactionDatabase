@@ -1,6 +1,7 @@
-import { watch, type Ref } from "vue";
+import { computed, shallowReactive, watch, type Ref } from "vue";
 
-const openPanels: HTMLElement[] = [];
+const openPanels = shallowReactive<HTMLElement[]>([]);
+export const activeDialog = computed(() => openPanels.at(-1));
 const focusable = "button, a[href], input, select, textarea, [tabindex], [contenteditable=true]";
 
 // Panels share the document scroll lock. Only the top panel owns Escape and

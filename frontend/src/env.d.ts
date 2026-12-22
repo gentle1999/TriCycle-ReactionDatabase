@@ -47,6 +47,27 @@ interface ChemDoodleInteractionTarget {
   keyup?(event: Event): void;
 }
 
+interface ChemDoodleViewer3D extends ChemDoodleViewer, ChemDoodleInteractionTarget {
+  pixelRatio: number;
+  shadowTextureSize: number;
+  isSupportDeferred(): boolean;
+  setupScene(): void;
+  rotationMatrix: number[];
+}
+
+interface ChemDoodleMovie extends ChemDoodleViewer3D {
+  frames: Array<{ mols: ChemDoodleMoleculeModel[]; shapes: unknown[] }>;
+  frameNumber: number;
+  playMode: number;
+  timeout: number;
+  nextFrame(elapsed: number): void;
+  addFrame(molecules: ChemDoodleMoleculeModel[], shapes: unknown[]): void;
+  startAnimation(): void;
+  stopAnimation(): void;
+  isRunning(): boolean;
+  dblclick(): void;
+}
+
 interface ChemDoodleMonitor {
   CANVAS_DRAGGING: ChemDoodleInteractionTarget | undefined;
   CANVAS_OVER: ChemDoodleInteractionTarget | undefined;
@@ -67,13 +88,17 @@ interface ChemDoodleAtom {
 
 interface ChemDoodleMoleculeModel {
   atoms: ChemDoodleAtom[];
+  labelMesh?: unknown;
 }
 
 interface ChemDoodleApi {
-  _Canvas3D: { PRESERVE_DRAWING_BUFFER: boolean };
   monitor: ChemDoodleMonitor;
   ViewerCanvas: new (id: string, width: number, height: number) => ChemDoodleViewer;
-  TransformCanvas3D: new (id: string, width: number, height: number) => ChemDoodleViewer;
+  TransformCanvas3D: new (id: string, width: number, height: number) => ChemDoodleViewer3D;
+  MovieCanvas3D?: {
+    new (id: string, width: number, height: number): ChemDoodleMovie;
+    PLAY_LOOP: number;
+  };
   readMOL(content: string, coordinateMultiplier?: number): ChemDoodleMoleculeModel;
 }
 

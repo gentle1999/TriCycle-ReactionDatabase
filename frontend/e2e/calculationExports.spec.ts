@@ -1,4 +1,5 @@
 import { expect, test, type Locator } from "@playwright/test";
+import { expectFullWidthArtifactPanel } from "./artifactTable";
 
 test("file and frame metadata download separately for records, selections and scope", async ({ page }) => {
   const project = "00000000-0000-7000-8000-000000000881";
@@ -80,6 +81,7 @@ test("file and frame metadata download separately for records, selections and sc
   expect(frameQuery.get("artifact_file_id")).toBe(files[0].id);
   expect(frameQuery.get("project_id")).toBe(project);
   await expect(page.locator(".artifact-frames-panel .frame-list-row")).toHaveCount(2);
+  await expectFullWidthArtifactPanel(page);
   await page.goto("/exports?scope=project&project_id=" + project);
   const scoped = await download(button("导出文件信息"), "files", "scope", []);
   expect(scoped.get("project_id")).toBe(project);

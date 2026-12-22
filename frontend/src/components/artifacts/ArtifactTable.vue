@@ -31,6 +31,7 @@ const emit = defineEmits<{
 
 const route = useRoute();
 const { projectAccess, isAuthenticated } = useSession();
+const columnCount = computed(() => isAuthenticated.value ? 12 : 11);
 const { catalogScope, projectNames } = useProjectContext();
 const { canDownload, canDelete, canReparse, operationOwners, runSingle } = useArtifactActions();
 const expandedArtifactId = shallowRef<string | null>(null);
@@ -152,10 +153,10 @@ watch(
       </thead>
       <tbody>
         <tr v-if="loading && !artifacts.length">
-          <td :colspan="isAuthenticated ? 11 : 10"><div class="table-loading">{{ ui('loadingFiles') }}</div></td>
+          <td :colspan="columnCount"><div class="table-loading">{{ ui('loadingFiles') }}</div></td>
         </tr>
         <tr v-else-if="!artifacts.length">
-          <td :colspan="isAuthenticated ? 11 : 10"><div class="compact-empty">{{ ui('noMatchingFiles') }}</div></td>
+          <td :colspan="columnCount"><div class="compact-empty">{{ ui('noMatchingFiles') }}</div></td>
         </tr>
         <template v-for="artifact in artifacts" v-else :key="artifact.id">
           <tr class="artifact-row" :class="{ 'is-expanded': artifact.id === expandedArtifactId }" @click="toggleFrames(artifact.id)">
@@ -264,7 +265,7 @@ watch(
             </td>
           </tr>
           <tr v-if="artifact.id === expandedArtifactId" class="artifact-frames-row">
-            <td :colspan="isAuthenticated ? 11 : 10">
+            <td :colspan="columnCount">
               <ArtifactFramesPanel :artifact-id="artifact.id" :project-id="artifact.project_id" />
             </td>
           </tr>

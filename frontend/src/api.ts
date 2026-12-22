@@ -1,3 +1,4 @@
+import { shareMolfileRequests } from "@/chem/molfileRequests";
 import { scopeOrganization } from "@/browseScope";
 import type {
   ArtifactPreview,
@@ -614,8 +615,10 @@ export function getTopologyMolfile(topologyId: string, projectId?: string, signa
   return getDepictionMolfile(`topology/${encodeURIComponent(topologyId)}`, projectId, signal);
 }
 
+const get3DMolfile = shareMolfileRequests(getDepictionMolfile);
+
 export function getGeometryMolfile(geometryId: string, projectId?: string, signal?: AbortSignal): Promise<string> {
-  return getDepictionMolfile(`geometry/${encodeURIComponent(geometryId)}`, projectId, signal);
+  return get3DMolfile(`geometry/${encodeURIComponent(geometryId)}`, projectId, signal);
 }
 
 export function getTransitionStateAnchorMolfile(
@@ -624,7 +627,7 @@ export function getTransitionStateAnchorMolfile(
   projectId?: string,
   signal?: AbortSignal,
 ): Promise<string> {
-  return getDepictionMolfile(
+  return get3DMolfile(
     `calculation-frame/${encodeURIComponent(frameId)}/transition-state/${anchor}`, projectId, signal,
   );
 }

@@ -1,4 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
+import { expectFullWidthArtifactPanel } from "./artifactTable";
 
 async function mockFrameDetails(page: Page) {
   const project = "00000000-0000-7000-8000-000000000301";
@@ -147,6 +148,7 @@ test("reuses artifact data across pages and refreshes frames on reparse", async 
   await page.goto(`/artifacts?project_id=${artifact.project_id}`);
   await page.locator(".artifact-name-button").click();
   await expect(page.locator(".artifact-frames-panel .frame-list-row")).toBeVisible();
+  await expectFullWidthArtifactPanel(page);
   await page.getByRole("button", { name: "预览文件" }).click();
   await expect(page.locator(".artifact-preview-drawer .artifact-preview-text")).toContainText("sample");
   await page.locator(".artifact-preview-drawer").getByRole("button", { name: "关闭" }).click();

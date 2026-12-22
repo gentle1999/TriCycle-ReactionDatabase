@@ -184,6 +184,7 @@
   "openFrameById": "Open calculation frame {0} on a separate page",
   "movieRendererMissing": "ChemDoodle MovieCanvas3D is unavailable",
   "couldNotCreateTheWebglCanvas": "Could not create the WebGL canvas",
+  "activate3D": "Activate 3D",
   "webglContextUnavailable": "WebGL context unavailable",
   "noPlayableGeometriesInThisFile": "No playable geometries in this file",
   "couldNotParseMolDataForFrame": "Could not parse MOL data for frame {0}",

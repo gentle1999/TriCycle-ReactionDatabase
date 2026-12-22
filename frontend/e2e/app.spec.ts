@@ -155,6 +155,8 @@ async function forceWebGlRecovery(renderer: Locator): Promise<void> {
   await expect(renderer).toHaveAttribute("data-webgl-state", "ready", { timeout: 10_000 });
   await expect(renderer.locator("canvas")).not.toHaveAttribute("id", previousCanvasId ?? "");
   expect(await webGlCanvasHasDrawing(renderer)).toBe(true);
+  // A visible molecule can still have invalid label buffers from the old context.
+  expect(await canvas.evaluate((el: HTMLCanvasElement) => el.getContext("webgl")?.getError())).toBe(0);
 }
 
 async function findArtifactWithMultipleFrames(page: import("@playwright/test").Page): Promise<{ id: string }> {
@@ -479,7 +481,8 @@ test("reaction cards render paths and open mapped/frame detail", async ({ page }
   await expect(page.locator('.detail-drawer .drawer-header a[aria-label="在独立页面打开计算帧"]')).toHaveAttribute("href", /\/calculations\//);
   await expect(
     page.locator('.detail-drawer [data-renderer="chemdoodle-transform-3d"]'),
-  ).toHaveCount(1);
+  ).toHaveAttribute("data-webgl-state", "ready");
+  await expect(page.locator('[data-webgl-state="loading"]')).toHaveCount(0);
   await expect(page.locator(".detail-drawer .molecule-state")).toHaveCount(0);
   expect(await allCanvasesHaveDrawing(page)).toBe(true);
   const convergenceTable = page.getByRole("table", { name: "优化收敛性指标" });
@@ -659,6 +662,10 @@ test("TS frame detail interpolates persisted signed mode anchors", async ({ page
     `mode ${positiveDisplacementRatio.toFixed(3)}`,
   );
   await forceWebGlRecovery(modeRenderer);
+  await expect(modeRenderer.locator(".frame-movie-position")).toHaveText(
+    `mode ${positiveDisplacementRatio.toFixed(3)}`,
+  );
+  await expect(modeRenderer.getByRole("button", { name: "播放动画" })).toBeVisible();
   expect(await webGlCanvasHasDrawing(modeRenderer)).toBe(true);
   expect(runtimeErrors).toEqual([]);
   await mappedReactionLink.click();
@@ -792,6 +799,102 @@ test("3D reaction geometry recovers its WebGL context and releases offscreen car
   const revivedRenderer = cards.first().locator('[data-renderer="chemdoodle-transform-3d"]');
   await expect(revivedRenderer).toHaveAttribute("data-webgl-state", "ready", { timeout: 10_000 });
   expect(await webGlCanvasHasDrawing(revivedRenderer)).toBe(true);
+});
+
+test("dense reaction cards limit WebGL contexts and promote a static preview on demand", async ({ page }) => {
+  await mockReactionCatalog(page, 12);
+  await page.setViewportSize({ width: 1700, height: 1400 });
+  const warnings: string[] = [];
+  page.on("console", message => {
+    if (message.text().includes("Too many active WebGL contexts")) warnings.push(message.text());
+  });
+  await page.goto("/");
+  // Keep the same twelve cards in the viewport at both breakpoints.
+  await page.addStyleTag({ content: `
+    .reaction-card-list { position: fixed; inset: 0; z-index: 100; background: white;
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .reaction-path-card { min-width: 0; height: 265px; overflow: hidden; }
+    .reaction-path-strip { grid-template-columns: 1fr 12px 140px 12px 1fr; }
+  ` });
+  const active = page.locator('.reaction-path-card [data-webgl-state="ready"]');
+  const waiting = page.locator('.reaction-path-card [data-webgl-state="waiting"]');
+  await expect(active).toHaveCount(6);
+  await expect(waiting).toHaveCount(6);
+  await expect(waiting.locator("canvas")).toHaveCount(0);
+  const card = page.locator(".reaction-path-card").filter({ has: page.locator('[data-webgl-state="waiting"]') }).first();
+  const label = await card.locator("h3").innerText();
+  const promoted = page.locator(".reaction-path-card").filter({
+    has: page.getByRole("heading", { name: label, exact: true }),
+  });
+  await expect.poll(() => promoted.locator(".webgl-status img").evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+  await promoted.getByRole("button", { name: "启用 3D" }).click();
+  await expect(promoted.locator('[data-webgl-state="ready"]')).toHaveCount(1);
+  await expect(active).toHaveCount(6);
+  expect(await webGlCanvasHasDrawing(promoted.locator(".geometry-canvas-3d"))).toBe(true);
+
+  await page.setViewportSize({ width: 850, height: 1400 });
+  await expect(active).toHaveCount(4);
+  await expect(waiting).toHaveCount(8);
+  const context = await active.first().locator("canvas").evaluateHandle((el: HTMLCanvasElement) => el.getContext("webgl"));
+  await page.locator(".reaction-card-list").evaluate(el => { el.style.display = "none"; });
+  await expect(page.locator(".geometry-canvas-3d canvas")).toHaveCount(0);
+  expect(await context.evaluate(gl => gl?.isContextLost())).toBe(true);
+  await context.dispose();
+  expect(warnings).toEqual([]);
+});
+
+test("unavailable WebGL stops retrying and manual recovery reuses the geometry", async ({ page }) => {
+  await mockReactionCatalog(page, 1);
+  let loads = 0;
+  page.on("request", request => {
+    if (/\/depictions\/geometry\/.*\.mol/.test(request.url())) loads++;
+  });
+  await page.addInitScript(() => {
+    HTMLCanvasElement.prototype.getContext = new Proxy(HTMLCanvasElement.prototype.getContext, {
+      apply(target, canvas: HTMLCanvasElement, args) {
+        if (canvas.id.startsWith("chemdoodle-geometry-") && args[0].includes("webgl")) {
+          const data = document.documentElement.dataset;
+          if (!data.allowWebgl) {
+            if (args[0] === "webgl") data.attempts = String(Number(data.attempts ?? 0) + 1);
+            return null;
+          }
+        }
+        return Reflect.apply(target, canvas, args);
+      },
+    });
+  });
+  await page.goto("/");
+  const renderer = page.locator(".reaction-path-card .geometry-canvas-3d");
+  await expect(renderer).toHaveAttribute("data-webgl-state", "error", { timeout: 10_000 });
+  await expect(renderer.locator("canvas")).toHaveCount(0);
+  await expect(page.locator("html")).toHaveAttribute("data-attempts", "4");
+  await page.evaluate(() => { document.documentElement.dataset.allowWebgl = "true"; });
+  await renderer.getByRole("button", { name: "重试" }).click();
+  await expect(renderer).toHaveAttribute("data-webgl-state", "ready");
+  expect(await webGlCanvasHasDrawing(renderer)).toBe(true);
+  expect(loads).toBe(1);
+});
+
+test.describe("high density displays", () => {
+  test.use({ deviceScaleFactor: 3 });
+  test("3D buffers stay bounded and visible after resizing", async ({ page }) => {
+    await mockReactionCatalog(page, 1);
+    await page.goto("/");
+    const renderer = page.locator(".reaction-path-card .geometry-canvas-3d");
+    await expect(renderer).toHaveAttribute("data-webgl-state", "ready");
+    const canvas = renderer.locator("canvas");
+    const original = await canvas.getAttribute("id");
+    for (const width of [250, 1200]) {
+      await renderer.evaluate((element, width) => {
+        element.style.width = width + "px";
+        element.style.height = "400px";
+      }, width);
+      await expect.poll(() => canvas.evaluate((el: HTMLCanvasElement) => el.width))
+        .toBe(Math.floor(width * Math.min(2, Math.sqrt(1_000_000 / (width * 400)))));
+      await expect(canvas).toHaveAttribute("id", original!);
+      expect(await webGlCanvasHasDrawing(renderer)).toBe(true);
+    }
+  });
 });
 
 test("mobile reaction workspace has no page-level overflow", async ({ page }, testInfo) => {
@@ -2016,7 +2119,8 @@ test("expanded artifact shows an equal-height all-frame 3D movie", async ({ page
   const moviePane = page.locator('[data-renderer="chemdoodle-movie-3d"]');
   await expect(listPane).toBeVisible();
   await expect(moviePane).toBeVisible();
-  await expect(moviePane.locator(".molecule-state")).toHaveCount(0, { timeout: 20_000 });
+  await expect(moviePane).toHaveAttribute("data-webgl-state", "ready", { timeout: 20_000 });
+  await expect(moviePane.locator(".molecule-state")).toHaveCount(0);
   const frameCount = await listPane.locator(".frame-list-row").count();
   expect(frameCount).toBeGreaterThan(1);
   await expect(moviePane).toHaveAttribute("data-frame-count", String(frameCount));
@@ -2036,12 +2140,35 @@ test("expanded artifact shows an equal-height all-frame 3D movie", async ({ page
   await forceWebGlRecovery(moviePane);
   await expect(moviePane.locator(".frame-movie-position")).toHaveText(pausedPosition ?? "");
   await expect(moviePane.getByRole("button", { name: "播放动画" })).toBeVisible();
+  const oldGl = await movieCanvas.evaluateHandle((el: HTMLCanvasElement) => el.getContext("webgl"));
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+  await expect(moviePane).toHaveAttribute("data-webgl-state", "idle");
+  expect(await oldGl.evaluate(gl => gl?.isContextLost())).toBe(true);
+  await oldGl.dispose();
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })));
+  await expect(moviePane).toHaveAttribute("data-webgl-state", "ready");
+  await expect(moviePane.locator(".frame-movie-position")).toHaveText(pausedPosition ?? "");
+  await expect(moviePane).toHaveAttribute("data-webgl-recovery-count", "1");
   await moviePane.getByRole("button", { name: "播放动画" }).click();
   await expect(moviePane.getByRole("button", { name: "暂停动画" })).toBeVisible();
   await page.screenshot({ path: testInfo.outputPath("desktop-artifact-frame-movie.png") });
 
+  await listPane.locator(".frame-list-row").first().click();
+  await expect(page.locator('.detail-drawer [data-renderer="chemdoodle-transform-3d"]')).toHaveAttribute("data-webgl-state", "ready");
+  const position = moviePane.locator(".frame-movie-position");
+  const covered = await position.textContent();
+  // Observe more than two playback intervals while the drawer is in front.
+  await page.waitForTimeout(350);
+  await expect(position).toHaveText(covered ?? "");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".detail-drawer")).toHaveCount(0);
+  await expect(position).not.toHaveText(covered ?? "");
+
   await page.setViewportSize({ width: 390, height: 844 });
   await moviePane.scrollIntoViewIfNeeded();
+  await expect(moviePane).toHaveAttribute("data-webgl-state", "ready");
+  expect(await webGlCanvasHasDrawing(moviePane)).toBe(true);
+  await expect(moviePane.locator(".frame-movie-position")).not.toHaveText(pausedPosition ?? "");
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   const mobileMovieBox = await moviePane.boundingBox();
   expect(mobileMovieBox?.width ?? Infinity).toBeLessThanOrEqual(390);

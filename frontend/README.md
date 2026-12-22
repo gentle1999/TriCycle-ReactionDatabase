@@ -41,6 +41,20 @@ Docker Compose 部署在仓库根目录的 `.env` 中设置，直接运行 Vite 
 - [usePaginatedQuery](src/composables/usePaginatedQuery.ts) 使用同一组参数生成查询键和请求函数，当前页与预取页共用这套逻辑。[catalogKey](src/catalogCache.ts) 区分单项目与跨项目数据。跨项目预览中的 `project_id` 只指定详情所属项目。写操作完成后，`invalidateCatalogs` 只刷新包含变更项目的目录。
 - [api.ts](src/api.ts) 是页面和组合式函数调用的 API 入口。[client/](src/client/) 集中处理请求、CSRF、文件传输与下载。各页面通过组合式函数管理异步请求及清理工作。
 
+## WebGL 资源管理
+
+几何构象、文件帧动画和过渡态虚频动画都通过 [useChem3D](src/chem/useChem3D.ts) 管理。单页最多同时使用 6 个上下文，视口宽度不超过 900 px 时最多使用 4 个。[调度器](src/chem/useWebGLSlot.ts) 优先照顾最上层弹窗、可见视图和最近操作的画布。每个浏览器动画帧最多初始化一个新视图，快速滚出时会取消排队任务。名额不足时可点“启用 3D”切换交互视图。几何构象目录仍使用静态 SVG。
+
+动画离屏或被弹窗遮挡时暂停。离开 320 px 预加载范围后，空闲名额可保留 250 ms，以减少布局切换时的重建。页面隐藏或组件卸载会释放上下文。组件仍在时，重新显示可复用分子数据并恢复旋转方向、当前帧和播放选择。切换数据源或项目会取消旧请求并清空模型。
+
+[渲染适配层](src/chem/chem3DViewer.ts) 使用前向渲染，绘图缓冲区像素比最高为 2，单画布最多约 100 万像素。当前视图不使用阴影、环境光遮蔽和轮廓后处理。启用这些效果或升级 ChemDoodle 时，需复核 `ForwardCanvas` 的场景初始化和 `labelMesh` 清理。
+
+调试时查看元素的 `data-webgl-state` 和 `data-webgl-recovery-count`。正常回收不会增加丢失计数。连续故障时自动重试 3 次，间隔依次为 200、400、800 ms，之后可手动重试。使用开发测试 API 和示例数据运行以下回归测试，覆盖上下文数量、恢复后的像素和 WebGL 错误、播放状态及高分屏缩放。
+
+```bash
+npm --prefix frontend run test:e2e -- -g 'WebGL|3D buffers|TS frame detail|expanded artifact|reaction cards render'
+```
+
 ## 上传批次
 
 [UploadView.vue](src/views/UploadView.vue) 组合文件选择、队列和历史记录。`useUploadBatch` 管理批次及文件关联，`useUploadTransfer` 管理开始、暂停、重试与取消，`useUploadProgress` 同步服务端解析进度。文件分组、进度计算和重试逻辑位于 [uploads/](src/uploads/)。
