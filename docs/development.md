@@ -1016,17 +1016,17 @@ payload hash 和 metadata。
 
 ## 依赖约束
 
-MolOP `>=0.2.23,<0.3` 与 MolGR `>=0.1.12` 直接从官方 PyPI 安装；`pyproject.toml` 声明
+MolOP `>=0.2.25,<0.3` 与 MolGR `>=0.1.12` 直接从官方 PyPI 安装；`pyproject.toml` 声明
 兼容版本，`uv.lock` 记录当前解析版本。项目不再使用内网 Git source 或
 `override-dependencies`。
 
-### MolOP 0.2.23 数据适配协议
+### MolOP 0.2.25 数据适配协议
 
-当前锁定版本为 `0.2.23`。上游导出格式仍为 `molop-calculation-export-v1`；
+当前锁定版本为 `0.2.25`。上游导出格式仍为 `molop-calculation-export-v1`；
 本地映射版本为 `molop-calculation-mapping-v4`，数组 metadata 版本为
 `molop-array-source-v2`。解析版本的身份同时包含上游版本和本地映射版本，
 不能仅凭上游 schema 字符串判断语义兼容性。
-MolOP 0.2.23 将转换到输入坐标系的 Gaussian 振型标记为 `input`，再次校验同一帧时保持位移向量不变。
+MolOP 0.2.25 将转换到输入坐标系的 Gaussian 振型标记为 `input`，再次校验同一帧时保持位移向量不变。
 共享解析键包含 MolOP 版本，升级后新解析的文件使用独立缓存，已入库的历史帧不会自动重算。
 v4 保留可信 MolGR 重建结果中的立体化学标记。共享解析键包含映射版本，首次使用新映射时会重新解析，既有修订保留原始来源。
 本地映射版本同时写入 `parser_provenance.tricycle_ingestion_mapping_version`，

@@ -362,5 +362,5 @@
     "hexadecapole": 14,
     "orbital_beta_energies": 14
   },
-  "expected_molop_version": "0.2.23"
+  "expected_molop_version": "0.2.25"
 }

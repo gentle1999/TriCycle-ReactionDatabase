@@ -899,7 +899,7 @@ wheels = [
 
 [[package]]
 name = "molop"
-version = "0.2.23"
+version = "0.2.25"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "click" },
@@ -916,9 +916,9 @@ dependencies = [
     { name = "tabulate" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3a/05/5504c436d77676e8730a6e347669cc912546a2a335536f8b2a44797fcf63/molop-0.2.23.tar.gz", hash = "sha256:4ffebba2644feb3464b5f93ecdc2caaadf14e20e12456889acbd3d2afe6a472f", size = 379773, upload-time = "2026-12-15T06:34:33.926Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/9e/db/0d12a352d740ad29c34fad043928f37e06b395611b0de53b0f27bdccf247/molop-0.2.25.tar.gz", hash = "sha256:a5583a1c9d5a04aee5db5a61a87718f739a13d5ab2e77a5164d97030e2e76d8e", size = 626270, upload-time = "2026-12-23T07:22:45.173Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/19/95/c47f98a97120b86c6cd8d15f8fd5dc62b83f7a4280bfb61a31bf3151b6c6/molop-0.2.23-py3-none-any.whl", hash = "sha256:4e1fbf8485011f3c50011ba5bcc9a2e3d180fd61502d5630107b8d1e800057a3", size = 471215, upload-time = "2026-12-15T06:34:32.441Z" },
+    { url = "https://files.pythonhosted.org/packages/24/22/01f52033a8ab714b6a95f1e47a80d087d048a151d72f745fb92d8e78dd0c/molop-0.2.25-py3-none-any.whl", hash = "sha256:5a74e8c51c0590e0d9ba10acd66a2491307860f800c2d6b7e2e654569d8914b1", size = 801114, upload-time = "2026-12-23T07:22:43.971Z" },
 ]
 
 [[package]]
@@ -1840,7 +1840,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "molalchemy", specifier = "==0.0.7" },
     { name = "molgr", specifier = ">=0.1.12" },
-    { name = "molop", specifier = ">=0.2.23,<0.3" },
+    { name = "molop", specifier = ">=0.2.25,<0.3" },
     { name = "nexusx", specifier = ">=6.3" },
     { name = "numpy", specifier = ">=2.2,<3" },
     { name = "pint", specifier = ">=0.25,<1" },
